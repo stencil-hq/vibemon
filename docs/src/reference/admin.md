@@ -235,7 +235,7 @@ Every `ci` command calls the CI admin API of a driver (`/driver/v1/ci…` with `
 
 | Command | Description |
 |---|---|
-| (none) | The app, the dashboard URL, setup problems (no app, an app or installation lacking Administration: write or Actions: read, uninstalled or unlinked accounts, team limits below a size, a team cap under 6 h 10 min, an unresolvable `--ci-template`), accounts, last-7-day statistics (jobs, succeeded, failed, cancelled, refused, wait p50/p95, runner minutes), and the newest 20 jobs. |
+| (none) | The app, the dashboard URL, setup problems (no app, an app or installation lacking Administration: write, Actions: read, or Contents: read (needed only to share caches between tag pushes), uninstalled or unlinked accounts, team limits below a size, a team cap under 6 h 10 min, an unresolvable `--ci-template`), accounts, last-7-day statistics (jobs, succeeded, failed, cancelled, refused, wait p50/p95, runner minutes), and the newest 20 jobs. |
 | `jobs [--account <ACCOUNT>] [--repo <REPO>] [--state all\|active\|failed\|refused] [--limit <N>]` | Jobs, newest first (default 20): ID, state (the conclusion once completed), size, repository, job name, wait, run time, reason. `--repo` matches `owner/name` or `name`. |
 | `job <JOB_ID>` | One job: labels, size, template, state, sandbox and node, times, and its history (each state change with its reason or conclusion). |
 | `logs <JOB_ID>` | The job's GitHub log; fails with `the job log is available once the job completes` while it runs. |

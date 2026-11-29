@@ -490,6 +490,12 @@ fn missing_permissions(granted: &std::collections::BTreeMap<String, String>) -> 
 	(!missing.is_empty()).then(|| missing.join(" and "))
 }
 
+/// Whether `granted` lets vmon confirm tag pushes (Contents: read), whose
+/// jobs share their repository's tag cache scope.
+fn reads_contents(granted: &std::collections::BTreeMap<String, String>) -> bool {
+	matches!(granted.get("contents").map(String::as_str), Some("read" | "write"))
+}
+
 /// Setup problems an operator has to fix.
 async fn problems(
 	state: &AppState,
@@ -504,6 +510,17 @@ async fn problems(
 	if let Some(missing) = app.permissions.as_ref().and_then(missing_permissions) {
 		problems.push(format!(
 			"the GitHub App {} does not request {missing}; vmon CI cannot work until it does",
+			app.slug
+		));
+	}
+	if app
+		.permissions
+		.as_ref()
+		.is_some_and(|granted| !reads_contents(granted))
+	{
+		problems.push(format!(
+			"the GitHub App {} does not request Contents: read; tag pushes cannot share the tag \
+			 cache scope",
 			app.slug
 		));
 	}
@@ -528,6 +545,16 @@ async fn problems(
 				} else {
 					"job status and logs cannot be read"
 				}
+			));
+		}
+		if account
+			.permissions
+			.as_ref()
+			.is_some_and(|granted| !reads_contents(granted))
+		{
+			problems.push(format!(
+				"installation {} lacks Contents: read; its tag pushes cannot share the tag cache scope",
+				account.login
 			));
 		}
 		let Some(team_id) = &account.team_id else {
@@ -1029,6 +1056,7 @@ async fn manifest(
 		"default_permissions": {
 			"actions": "read",
 			"administration": "write",
+			"contents": "read",
 			"metadata": "read",
 		},
 		"default_events": ["workflow_job"],

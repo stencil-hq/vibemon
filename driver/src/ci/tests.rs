@@ -359,6 +359,8 @@ async fn missing_permissions_are_setup_problems() {
 		"{problems}"
 	);
 	assert!(problems.contains("does not request Administration: write"), "{problems}");
+	assert!(problems.contains("does not request Contents: read"), "{problems}");
+	assert!(problems.contains("installation acme lacks Contents: read"), "{problems}");
 	h.finish().await;
 }
 

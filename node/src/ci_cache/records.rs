@@ -34,7 +34,8 @@ pub struct CacheScope {
 	/// `owner/name` when the scope was resolved (display only).
 	pub repo:    String,
 	/// The ref the job writes to: `refs/heads/<branch>`,
-	/// `refs/pull/<n>/merge`, `refs/tags/<tag>`, or an isolated
+	/// `refs/pull/<n>/merge`, `refs/tags/*` (shared by the repository's tag
+	/// runs), or an isolated
 	/// `refs/vmon/runs/<run id>` when the run's ref could not be determined.
 	pub write:   String,
 	/// Refs searched on restore, in order; starts with `write`, then the pull

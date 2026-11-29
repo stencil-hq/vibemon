@@ -1660,7 +1660,8 @@ secret" is whichever signs what vmon receives.
   (`X-GitHub-Delivery`) is marked in `db/ci_delivery` for 25 h. App and
   installation permissions (`GET /app`, installations, installation
   webhooks) are stored; lacking Administration: write or Actions: read is a
-  setup problem, never a refusal of `PUT /admin/ci/app`. Labels
+  setup problem, never a refusal of `PUT /admin/ci/app`, and so is lacking
+  Contents: read (tag pushes then keep branch cache scopes). Labels
   (`ci::labels`): exactly one `vmon[-size][/opt…]`
   label plus at most `self-hosted`/`linux`/`x64`; sizes `vmon-small` 2/4096,
   `vmon` 4/8192, `vmon-large` 8/16384, `vmon-xlarge` 16/32768 (vCPU/MiB);
@@ -1769,12 +1770,18 @@ secret" is whichever signs what vmon receives.
   every pass (the scope of the job GitHub reported on the runner, never of
   the job it was provisioned for) and resolves each runner's job's
   `CacheScope` into `CiJobRow.cache_scope` (`GET …/actions/runs/{id}`:
-  event, head branch, pull
+  event, head branch, head sha, pull
   requests; fork PRs through `GET …/pulls?head=`; repository id/default
   branch from the webhook or `GET /repos/{r}`): `pull_request*` writes
   `refs/pull/<n>/merge` and reads it, the base branch, then the default
-  branch; `pull_request_target` writes the base branch; `release` writes
-  `refs/tags/<tag>`; other events write `refs/heads/<head_branch>` and read
+  branch; `pull_request_target` writes the base branch; tag runs, i.e.
+  `release` and a `push` whose head branch GitHub confirms is a tag peeling
+  to the head sha (`GET …/git/ref/tags/{tag}`, then `GET …/git/tags/{sha}`
+  per annotation; Contents: read; 404 or another sha: a branch push; a
+  transient error retries), all write one per-repository `refs/tags/*` (no
+  real ref contains `*`) and read it, then the default branch, so a release
+  restores the newest entry any earlier tag saved and only tag runs read
+  it; other events write `refs/heads/<head_branch>` and read
   it, then the default branch; an unknown ref writes an isolated
   `refs/vmon/runs/<run>`. Cache calls wait ≤ 20 s for the scope (then 503,
   which the toolkit retries). `CreateCacheEntry` reserves

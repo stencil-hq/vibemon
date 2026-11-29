@@ -1,11 +1,12 @@
 //! GitHub REST client of vmon CI: app JWTs (RS256), cached installation
 //! tokens, JIT runner configs, runners, jobs, runs, app webhook deliveries,
-//! installations, users, and manifest conversions.
+//! installations, users, tags, and manifest conversions.
 
 use std::{collections::BTreeMap, fmt, time::Duration};
 
 use chrono::{DateTime, Utc};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -19,6 +20,16 @@ const MAX_PAGES: u32 = 20;
 /// Installation tokens are renewed this long before they expire.
 const TOKEN_MARGIN: chrono::Duration = chrono::Duration::minutes(5);
 const API_VERSION: &str = "2022-11-28";
+/// Annotated tags peeled at most (a tag of a tag of … a commit).
+const MAX_TAG_PEEL: usize = 8;
+/// Characters of a ref name escaped in a URL path: all but unreserved ones and
+/// `/`, which separates the ref's own path segments.
+const REF_PATH: &AsciiSet = &NON_ALPHANUMERIC
+	.remove(b'-')
+	.remove(b'.')
+	.remove(b'_')
+	.remove(b'~')
+	.remove(b'/');
 
 /// A failed GitHub call.
 #[derive(Clone, Debug)]
@@ -164,6 +175,26 @@ pub struct PullRef {
 #[derive(Debug, Deserialize)]
 pub struct HeadRepository {
 	pub owner: Login,
+}
+
+/// `GET /repos/{repo}/git/ref/{ref}`, `GET /repos/{repo}/git/tags/{sha}`:
+/// the object a ref or an annotated tag points to.
+#[derive(Debug, Deserialize)]
+struct Pointer {
+	object: GitObject,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitObject {
+	/// `commit`, `tag` (an annotated tag), `tree`, `blob`.
+	#[serde(rename = "type")]
+	kind: String,
+	sha:  String,
+}
+
+/// API path of tag `tag` of `repo` (`GET …/git/ref/tags/{tag}`).
+fn tag_ref_path(repo: &str, tag: &str) -> String {
+	format!("/repos/{repo}/git/ref/tags/{}", utf8_percent_encode(tag, REF_PATH))
 }
 
 /// A workflow job as the webhooks and the jobs API carry it.
@@ -558,6 +589,38 @@ impl Github {
 			.await
 	}
 
+	/// The commit tag `tag` of `repo` points to, annotated tags peeled
+	/// (`GET …/git/ref/tags/{tag}`, then `GET …/git/tags/{sha}` per
+	/// annotation; Contents: read). `None`: `repo` has no such tag, or it
+	/// names no commit.
+	pub async fn tag_commit(
+		&self,
+		installation_id: u64,
+		repo: &str,
+		tag: &str,
+	) -> Result<Option<String>> {
+		let auth = Auth::Installation(installation_id);
+		let mut object = match self
+			.json::<Pointer>(auth, Method::GET, &tag_ref_path(repo, tag), None)
+			.await
+		{
+			Ok(found) => found.object,
+			Err(error) if error.is(StatusCode::NOT_FOUND) => return Ok(None),
+			Err(error) => return Err(error),
+		};
+		for _ in 0..MAX_TAG_PEEL {
+			if object.kind != "tag" {
+				break;
+			}
+			let path = format!("/repos/{repo}/git/tags/{}", object.sha);
+			object = self
+				.json::<Pointer>(auth, Method::GET, &path, None)
+				.await?
+				.object;
+		}
+		Ok((object.kind == "commit").then_some(object.sha))
+	}
+
 	// ----------------------------------------------------------- actions
 
 	pub async fn run(&self, installation_id: u64, repo: &str, run_id: u64) -> Result<Run> {
@@ -737,6 +800,18 @@ mod tests {
 			Some("https://api.github.com/app/hook/deliveries?per_page=100&cursor=v1_9")
 		);
 		assert_eq!(next_link(r#"<https://x/y>; rel="prev""#), None);
+	}
+
+	#[test]
+	fn tag_paths_escape_all_but_unreserved_characters_and_slashes() {
+		assert_eq!(
+			tag_ref_path("acme/app", "tern-v0.9.38"),
+			"/repos/acme/app/git/ref/tags/tern-v0.9.38"
+		);
+		assert_eq!(
+			tag_ref_path("acme/app", "rel/1.0+b#2?x=%"),
+			"/repos/acme/app/git/ref/tags/rel/1.0%2Bb%232%3Fx%3D%25"
+		);
 	}
 
 	#[test]

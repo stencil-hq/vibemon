@@ -4,8 +4,11 @@
 //!
 //! A job's scope follows `GITHUB_REF`: it writes to its own ref and reads its
 //! own ref, then (pull requests) the base branch, then the default branch.
-//! It is resolved from the job's workflow run as GitHub reports it to the
-//! app, never from anything the job sends. Every pass the controller writes
+//! Tag runs are the exception: every tag of a repository shares one scope,
+//! [`TAG_SCOPE`], so a release restores what earlier releases saved. It is
+//! resolved from the job's workflow run (and, for pushes, the repository's
+//! tag of that name) as GitHub reports it to the app, never from anything
+//! the job sends. Every pass the controller writes
 //! `db/ci_cache_grant/<sandbox>` for each runner sandbox (its runner, the job
 //! GitHub reported on it, that job's scope) and deletes the grants of
 //! sandboxes no runner owns.
@@ -40,6 +43,11 @@ const SWEEP_EVERY: Duration = Duration::from_mins(10);
 
 // ------------------------------------------------------------------ scope
 
+/// The scope every tag run of a repository writes and reads first. `*`
+/// cannot occur in a git ref name, so no real ref is ever this scope; it
+/// starts with `refs/tags/`, so the Bazel cache lets tag runs write.
+pub const TAG_SCOPE: &str = "refs/tags/*";
+
 fn branch_ref(branch: &str) -> String {
 	format!("refs/heads/{branch}")
 }
@@ -68,24 +76,47 @@ pub fn run_pull(run: &Run) -> Option<&PullRequest> {
 	pull_of(run, &run.pull_requests)
 }
 
+/// Whether `run` may be a tag push: a push whose head "branch" GitHub must
+/// confirm is a tag at the run's head commit ([`Github::tag_commit`]); GitHub's
+/// run record carries no ref.
+fn maybe_tag_push(run: &Run) -> Option<&str> {
+	(run.event == "push" && !run.head_sha.is_empty())
+		.then_some(run.head_branch.as_deref())
+		.flatten()
+		.filter(|tag| !tag.is_empty())
+}
+
+/// Whether push `run` is a tag push, its head branch naming a tag that
+/// peels to `tag_commit` (`None`: no such tag).
+fn tag_at_head(run: &Run, tag_commit: Option<&str>) -> bool {
+	!run.head_sha.is_empty() && tag_commit == Some(run.head_sha.as_str())
+}
+
 /// The cache scope of a job of workflow run `run_id` (`run`, its pull
 /// request `pull`) in repository `repo_id`/`repo` whose default branch is
-/// `default_branch`, following `GITHUB_REF`:
+/// `default_branch`.
+///
+/// `pushed_tag`: GitHub confirmed the head branch of a `push` run is a tag
+/// of the repository at the run's head commit. The scope follows
+/// `GITHUB_REF`, except that all tags share one scope:
 /// - `pull_request*` (not `_target`): writes `refs/pull/<n>/merge`, reads it,
 ///   the base branch, the default branch;
 /// - `pull_request_target`: runs in the base branch's context: writes and reads
 ///   the base branch, then the default branch;
-/// - `release`: writes the tag `refs/tags/<head branch>`;
-/// - anything else (`push`, `workflow_dispatch`, `schedule`, `merge_group`, …):
-///   writes `refs/heads/<head branch>`;
+/// - `release`, and `push` with `pushed_tag`: tag runs, writing [`TAG_SCOPE`];
+/// - anything else (other `push`es, `workflow_dispatch`, `schedule`,
+///   `merge_group`, …): writes `refs/heads/<head branch>`;
 ///
-/// each reading its own ref, then the default branch. A pull request run
-/// whose pull request is unknown, or a run without a head branch, writes an
-/// isolated `refs/vmon/runs/<run id>` and reads it and the default branch.
+/// each reading its own scope, then the default branch. Only tag runs read
+/// [`TAG_SCOPE`], so what a tag run saves reaches later tag runs and nothing
+/// else. A pull request run whose pull request is unknown, or a run without
+/// a head branch, writes an isolated `refs/vmon/runs/<run id>` and reads it
+/// and the default branch.
 pub fn scope_of(
 	run_id: u64,
 	run: &Run,
 	pull: Option<&PullRequest>,
+	pushed_tag: bool,
 	default_branch: &str,
 	repo_id: u64,
 	repo: &str,
@@ -101,7 +132,8 @@ pub fn scope_of(
 			Some(pull) => (Some(format!("refs/pull/{}/merge", pull.number)), base),
 			None => (None, None),
 		},
-		"release" => (head.map(|tag| format!("refs/tags/{tag}")), None),
+		"release" => (head.map(|_| TAG_SCOPE.to_owned()), None),
+		"push" if pushed_tag => (head.map(|_| TAG_SCOPE.to_owned()), None),
 		_ => (head.map(branch_ref), None),
 	};
 	let write = write.unwrap_or_else(|| format!("refs/vmon/runs/{run_id}"));
@@ -116,9 +148,12 @@ pub fn scope_of(
 }
 
 /// Resolves `job`'s scope from GitHub: its workflow run, the repository (id
-/// and default branch, when the job record lacks them), and for pull request
-/// runs from forks (GitHub lists no pull request on those runs) the pull
-/// request whose head is the run's head commit.
+/// and default branch, when the job record lacks them), for pushes the tag
+/// named like the head branch (a tag push when it peels to the head commit),
+/// and for pull request runs from forks (GitHub lists no pull request on
+/// those runs) the pull request whose head is the run's head commit. An
+/// installation without Contents: read cannot confirm tags: its tag pushes
+/// keep their branch scope.
 async fn resolve(github: &Github, job: &CiJobRow) -> Result<CacheScope, String> {
 	let installation = job.installation_id;
 	let run = github
@@ -138,6 +173,24 @@ async fn resolve(github: &Github, job: &CiJobRow) -> Result<CacheScope, String> 
 				.ok_or_else(|| format!("GitHub reported no id for {}", job.repo))?;
 			(id, repository.default_branch.unwrap_or_default())
 		};
+	let pushed_tag = match maybe_tag_push(&run) {
+		Some(tag) => match github.tag_commit(installation, &job.repo, tag).await {
+			Ok(commit) => tag_at_head(&run, commit.as_deref()),
+			Err(error) if error.is_transient() => {
+				return Err(format!("reading tag {tag}: {error}"));
+			},
+			Err(error) => {
+				tracing::warn!(
+					repo = job.repo,
+					tag,
+					%error,
+					"cannot confirm a tag push; caching it as a branch push"
+				);
+				false
+			},
+		},
+		None => false,
+	};
 	let mut pull = run_pull(&run).cloned();
 	let fork = run
 		.head_repository
@@ -153,7 +206,7 @@ async fn resolve(github: &Github, job: &CiJobRow) -> Result<CacheScope, String> 
 			.map_err(|error| format!("finding the pull request of {owner}:{branch}: {error}"))?;
 		pull = pull_of(&run, &pulls).cloned();
 	}
-	Ok(scope_of(job.run_id, &run, pull.as_ref(), &default_branch, repo_id, &job.repo))
+	Ok(scope_of(job.run_id, &run, pull.as_ref(), pushed_tag, &default_branch, repo_id, &job.repo))
 }
 
 // ----------------------------------------------------------------- grants
@@ -362,7 +415,7 @@ mod tests {
 	}
 
 	fn scope(run: &Run, default: &str) -> CacheScope {
-		scope_of(9, run, run_pull(run), default, 77, "acme/app")
+		scope_of(9, run, run_pull(run), false, default, 77, "acme/app")
 	}
 
 	#[test]
@@ -392,8 +445,49 @@ mod tests {
 		assert_eq!(scope(&main, "main").read, ["refs/heads/main"]);
 		let dispatch = run("workflow_dispatch", Some("dev"), &pulls(5, "main", "c0ffee"));
 		assert_eq!(scope(&dispatch, "main").write, "refs/heads/dev", "only PR events use a PR");
+	}
+
+	#[test]
+	fn tag_runs_share_one_scope_read_before_the_default_branch() {
+		let tag_scope = |run: &Run, pushed_tag| {
+			let got = scope_of(9, run, None, pushed_tag, "main", 77, "acme/app");
+			(got.write, got.read)
+		};
+		let shared =
+			|| (TAG_SCOPE.to_owned(), vec![TAG_SCOPE.to_owned(), "refs/heads/main".to_owned()]);
+		// A push GitHub confirmed as tag `tern-v0.9.38` at the head commit.
+		let push = run("push", Some("tern-v0.9.38"), &json!([]));
+		assert_eq!(maybe_tag_push(&push), Some("tern-v0.9.38"));
+		assert!(tag_at_head(&push, Some("c0ffee")));
+		assert_eq!(tag_scope(&push, true), shared());
+		let next = run("push", Some("tern-v0.9.39"), &json!([]));
+		assert_eq!(tag_scope(&next, true), shared(), "every tag, one scope");
+		// The tag exists at another commit (or not at all): the branch scope.
+		assert!(!tag_at_head(&push, Some("0ther")));
+		assert!(!tag_at_head(&push, None));
+		assert_eq!(
+			tag_scope(&push, false),
+			("refs/heads/tern-v0.9.38".to_owned(), vec![
+				"refs/heads/tern-v0.9.38".to_owned(),
+				"refs/heads/main".to_owned()
+			])
+		);
+		// Releases are tag runs without a lookup.
 		let release = run("release", Some("v1.2"), &json!([]));
-		assert_eq!(scope(&release, "main").read, ["refs/tags/v1.2", "refs/heads/main"]);
+		assert_eq!(maybe_tag_push(&release), None);
+		assert_eq!(tag_scope(&release, false), shared());
+		// Only pushes are confirmed as tags; nothing else reads the tag scope.
+		for event in ["workflow_dispatch", "schedule", "pull_request_target"] {
+			let other = run(event, Some("tern-v0.9.38"), &json!([]));
+			assert_eq!(maybe_tag_push(&other), None, "{event}");
+			let (_, read) = tag_scope(&other, true);
+			assert!(!read.contains(&TAG_SCOPE.to_owned()), "{event}");
+		}
+		let pr = run("pull_request", Some("tern-v0.9.38"), &pulls(5, "main", "c0ffee"));
+		let got = scope_of(9, &pr, run_pull(&pr), true, "main", 77, "acme/app");
+		assert_eq!(got.read, ["refs/pull/5/merge", "refs/heads/main"]);
+		let headless = run("push", None, &json!([]));
+		assert_eq!(maybe_tag_push(&headless), None);
 	}
 
 	#[test]
@@ -425,7 +519,7 @@ mod tests {
 		.unwrap();
 		let pull = pull_of(&fork, &found);
 		assert_eq!(pull.map(|pull| pull.number), Some(4));
-		let got = scope_of(9, &fork, pull, "main", 77, "acme/app");
+		let got = scope_of(9, &fork, pull, false, "main", 77, "acme/app");
 		assert_eq!(got.read, ["refs/pull/4/merge", "refs/heads/main"]);
 	}
 
