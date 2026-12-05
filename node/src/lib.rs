@@ -112,6 +112,12 @@ impl Node {
 			config.vmm_user.map(|(uid, _)| uid),
 			&guest_dns,
 		)?;
+		if let Some(hook) = &config.net_hook {
+			anyhow::ensure!(hook.is_file(), "--net-hook {} is not a file", hook.display());
+			if !net.features().iter().any(|feature| feature == "net-tap") {
+				tracing::warn!("--net-hook runs only for TAP networking on Linux; it is ignored here");
+			}
+		}
 		// SAFETY: geteuid has no preconditions.
 		let root = unsafe { libc::geteuid() } == 0;
 		let isolation = match (cfg!(target_os = "linux") && root, config.vmm_user) {
@@ -180,6 +186,7 @@ impl Node {
 				lazy_resume: config.lazy_resume,
 				s3_mounts_allow_private: config.s3_mounts_allow_private,
 				gpus,
+				net_hook: config.net_hook.clone().map(net::hook::NetHook::new),
 			},
 			vms,
 			builder.clone(),

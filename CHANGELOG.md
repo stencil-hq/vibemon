@@ -29,6 +29,8 @@ All notable changes to this project are recorded here.
 ### Added
 
 - `vmon serve --guest-dns <IP>[,<IP>…]` (`VMON_GUEST_DNS`, node role) sets the DNS resolvers handed to Linux TAP guests, so a split-horizon LAN resolver can answer internal names (default `8.8.8.8,1.1.1.1`, unchanged). One to three distinct IPv4 addresses; a resolver in an always-denied private range must also be listed in `--egress-internal-allow`, which exempts it on every port. A policy with `allowOut` domains implicitly allows the configured resolvers instead of `8.8.8.8`. On user-mode networking (macOS) the flag logs a warning and is ignored
+- `vmon serve --net-hook <PATH>` (`VMON_NET_HOOK`, node role, Linux TAP networking; unset by default) runs an operator command when a sandbox's TAP attaches, before its VM starts, and detaches, after its VM stopped, so the host can set up per-sandbox routing, accounting or firewalling before the guest sends a packet. The command gets `VMON_HOOK_EVENT`, `VMON_HOOK_SANDBOX_ID`, `VMON_HOOK_TAP`, `VMON_HOOK_HOST_IP` and `VMON_HOOK_GUEST_IP`, and the attachment with the sandbox's metadata as JSON on stdin. A failing or timed-out (30 s) attach fails the start; a failing detach is logged
+- The driver passes a sandbox's metadata to its node at create and resume (`CreateSandbox.metadata`, `ResumeSandbox.metadata`), and the node keeps it with the sandbox (`SandboxMeta.metadata`)
 
 ### Fixed
 
