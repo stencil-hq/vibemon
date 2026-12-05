@@ -29,6 +29,7 @@ All notable changes to this project are recorded here.
 ### Added
 
 - `vmon serve --guest-dns <IP>[,<IP>…]` (`VMON_GUEST_DNS`, node role) sets the DNS resolvers handed to Linux TAP guests, so a split-horizon LAN resolver can answer internal names (default `8.8.8.8,1.1.1.1`, unchanged). One to three distinct IPv4 addresses; a resolver in an always-denied private range must also be listed in `--egress-internal-allow`, which exempts it on every port. A policy with `allowOut` domains implicitly allows the configured resolvers instead of `8.8.8.8`. On user-mode networking (macOS) the flag logs a warning and is ignored
+- NixOS `fromImage` templates whose image holds a system profile (`/nix/var/nix/profiles/system/init`) boot their own systemd through the system's stage-2 init instead of the agent as PID 1, so the units their configuration declares start. Provisioning installs nothing on them: the image's configuration declares the packages, the user `user` with its sudoers line, and an `envd` unit running `/usr/bin/envd`. A NixOS image without a system profile still boots the agent as PID 1
 
 ### Fixed
 
