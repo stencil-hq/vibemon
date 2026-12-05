@@ -1004,6 +1004,8 @@ under the 104-byte macOS `sun_path` limit.
   it; root without it runs VMMs with `--no-sandbox`), `egress_internal_allow`,
   `guest_dns: Vec<Ipv4Addr>` (`--guest-dns`/`VMON_GUEST_DNS`: TAP guests'
   resolvers, empty = `8.8.8.8`, `1.1.1.1`; ignored with a warning on user-net),
+  `net_hook: Option<PathBuf>` (`--net-hook`/`VMON_NET_HOOK`: command run when a
+  sandbox's TAP attaches and detaches, `node::net::hook`),
   `registry_mirror: Option<String>` (`--registry-mirror`/`VMON_REGISTRY_MIRROR`:
   Docker Hub pull-through mirror tried first for anonymous `docker.io` base
   images, falling back to Docker Hub), `object_store:
@@ -1091,6 +1093,16 @@ during recovery, get the full install) and runs concurrently with the
 guest's GC4 `net_config`, `update` replaces the chains, and release resets
 them to closed. The CA lives in `<data_dir>/egress/`.
 
+Network hook (`node::net::hook`, `--net-hook`): `SandboxManager::boot` runs
+`NetHook::attach` once the TAP lease is acquired and before `VmRuntime::launch`,
+with `Attachment{sandbox: HookSandbox{sandbox_id, team_id, template_id,
+metadata}, tap: TapLease}`; a failure runs `detach` and fails the boot. `Live`
+keeps the attachment, and `retire` runs `NetHook::detach` after the VMM is
+reaped and its egress released, before the TAP lease is released (also on a
+failed boot, and for adopted sandboxes from `SandboxMeta`). The command gets
+`VMON_HOOK_{EVENT,SANDBOX_ID,TAP,HOST_IP,GUEST_IP}` in an otherwise cleared
+environment (plus `PATH`), the attachment as JSON on stdin, and 30 s.
+
 Guest ports are never reached through the guest network: ingress uses GC4
 `tcp_connect` tunnels, so localhost-bound guest services work and no inbound
 NAT is needed on any platform.
@@ -1156,7 +1168,8 @@ pub struct ResumeSandbox { pub end_at_ms: u64, pub init: GuestInit, pub network:
     pub remote: Option<paused_store::Remote>,   // published generation (object store)
     pub meta: Option<SandboxMeta>,              // authoritative metadata for adoption
     pub artifact_sources: Vec<NodeId>,          // template holders (cold boot, RAM base)
-    pub gpus: u32 }                             // as CreateSandbox::gpus
+    pub gpus: u32,                              // as CreateSandbox::gpus
+    pub metadata: BTreeMap<String,String> }     // E2B metadata; empty keeps the node's copy
 pub struct NetworkPolicy { pub allow_out: Vec<String>, pub deny_out: Vec<String>,
     pub egress_proxy: Option<EgressProxy>, pub rules: BTreeMap<String, Vec<NetworkRule>> }
 pub struct SandboxInfo { pub sandbox_id: String, pub state: String /* running|paused */,

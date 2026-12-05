@@ -552,6 +552,7 @@ async fn create_timeout_autopause_connect_kill_and_admission_limit() {
 		assert_eq!(req.init.default_user.as_deref(), Some("user"));
 		assert_eq!(req.init.envd_access_token, state.keys.envd_token(&id));
 		assert_eq!((req.vcpus, req.memory_mb), (2, 512));
+		assert_eq!(req.metadata["owner"], "test", "the node gets the sandbox's metadata");
 	}
 	let (status, detail, _) = api.call("GET", &format!("/sandboxes/{id}"), None).await;
 	assert_eq!(status, StatusCode::OK);
@@ -591,6 +592,7 @@ async fn create_timeout_autopause_connect_kill_and_admission_limit() {
 			req.init.env_vars["SHARED"], "request",
 			"env vars are re-sent from the encrypted row"
 		);
+		assert_eq!(req.metadata["owner"], "test", "metadata is re-sent at resume");
 	}
 	let route = get_route(&cluster.kv, &id).await.unwrap().unwrap();
 	let resumed_end = route.end_at_ms;

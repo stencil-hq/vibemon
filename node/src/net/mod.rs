@@ -7,6 +7,7 @@
 
 #[cfg(target_os = "linux")]
 mod conntrack;
+pub mod hook;
 mod lease;
 #[cfg(target_os = "linux")]
 mod tap;

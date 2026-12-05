@@ -604,6 +604,7 @@ mod tests {
 			tap:               None,
 			ended_at_ms:       None,
 			gpus:              Vec::new(),
+			metadata:          Default::default(),
 		}
 	}
 

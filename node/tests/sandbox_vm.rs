@@ -288,6 +288,7 @@ async fn harness(boot_concurrency: usize, template_load: Option<&str>) -> Harnes
 			lazy_resume: false,
 			s3_mounts_allow_private: false,
 			gpus: Arc::new(vmon_node::gpu::GpuPool::empty()),
+			net_hook: None,
 		},
 		vms,
 		builder,
@@ -349,6 +350,7 @@ async fn sandbox_fork_tunnel_pause_resume_kill() {
 			s3_mounts:        Vec::new(),
 			cold_boot:        false,
 			gpus:             0,
+			metadata:         Default::default(),
 		})
 		.await
 		.expect("create sandbox");
@@ -422,6 +424,7 @@ async fn sandbox_fork_tunnel_pause_resume_kill() {
 			meta: None,
 			artifact_sources: Vec::new(),
 			gpus: 0,
+			metadata: Default::default(),
 		})
 		.await
 		.expect("resume");
@@ -455,6 +458,7 @@ async fn sandbox_fork_tunnel_pause_resume_kill() {
 			meta:             None,
 			artifact_sources: Vec::new(),
 			gpus:             0,
+			metadata:         Default::default(),
 		})
 		.await
 		.expect("second resume");
@@ -558,6 +562,7 @@ async fn sandbox_fork_tunnel_pause_resume_kill() {
 			s3_mounts:        Vec::new(),
 			cold_boot:        false,
 			gpus:             0,
+			metadata:         Default::default(),
 		})
 		.await
 		.expect("create from snapshot build");
@@ -595,6 +600,7 @@ async fn sandbox_fork_tunnel_pause_resume_kill() {
 			s3_mounts:        Vec::new(),
 			cold_boot:        false,
 			gpus:             0,
+			metadata:         Default::default(),
 		})
 		.await
 		.expect("create with volume");
@@ -675,6 +681,7 @@ async fn filesystem_pauses_resume_without_the_template_build() {
 			s3_mounts:        Vec::new(),
 			cold_boot:        false,
 			gpus:             0,
+			metadata:         Default::default(),
 		})
 		.await
 		.expect("create sandbox");
@@ -696,6 +703,7 @@ async fn filesystem_pauses_resume_without_the_template_build() {
 		meta: None,
 		artifact_sources: Vec::new(),
 		gpus: 0,
+		metadata: Default::default(),
 	};
 	for round in ["first", "second"] {
 		client
@@ -761,6 +769,7 @@ async fn cold_boots_from_a_snapshot_run_the_template_start_command() {
 		s3_mounts: Vec::new(),
 		cold_boot: false,
 		gpus: 0,
+		metadata: Default::default(),
 	};
 	// A fork inherits the template snapshot, captured without the service.
 	let source = "ie2esnapsource0000001";
@@ -843,6 +852,7 @@ async fn concurrent_forks_all_become_ready() {
 					s3_mounts: Vec::new(),
 					cold_boot: false,
 					gpus: 0,
+					metadata: Default::default(),
 				};
 				let begun = Instant::now();
 				let result = client.create_sandbox(&request).await;

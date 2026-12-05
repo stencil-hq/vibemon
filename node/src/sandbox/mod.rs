@@ -46,7 +46,10 @@ use crate::{
 	gpu::{self, GpuPool},
 	lazy_resume::{self, PageServer},
 	logs, metrics,
-	net::NetLease,
+	net::{
+		NetLease,
+		hook::{Attachment, HookSandbox, NetHook},
+	},
 	paused_store::{self, Cancellation, Remote, Store, UploadInput},
 	s3fs::{self, S3Fs, S3FsConfig},
 	server::ApiError,
@@ -118,6 +121,9 @@ pub struct ManagerConfig {
 	pub s3_mounts_allow_private: bool,
 	/// Host GPUs sandboxes reserve.
 	pub gpus:                    Arc<GpuPool>,
+	/// Operator command run when a sandbox's TAP attaches and detaches
+	/// (`--net-hook`).
+	pub net_hook:                Option<NetHook>,
 }
 
 /// A running VM and what hangs off it.
@@ -136,6 +142,9 @@ struct Live {
 	/// The guest unloaded its GPU driver (`gpu_release`): the GPUs are
 	/// reusable. Otherwise they are quarantined when the VMM stops.
 	gpus_clean: bool,
+	/// The TAP attachment the network hook's `attach` ran for; its `detach`
+	/// runs once the VMM stopped ([`SandboxManager::retire`]).
+	hooked:     Option<Attachment>,
 }
 
 impl Live {
@@ -209,6 +218,8 @@ struct BootPlan<'a> {
 	build_id:  &'a str,
 	/// Reserved GPUs to pass through (cold boots only).
 	gpus:      &'a [String],
+	/// The sandbox as the network hook sees it.
+	sandbox:   &'a HookSandbox,
 }
 
 /// Result of a successful boot.
@@ -218,6 +229,7 @@ struct Booted {
 	envd_version: Option<String>,
 	pages:        Option<PageServer>,
 	gpus:         Vec<String>,
+	hooked:       Option<Attachment>,
 }
 
 /// GPUs reserved for a boot: released on drop unless [`Self::keep`] hands
@@ -678,8 +690,9 @@ impl SandboxManager {
 			.map_err(|error| ApiError::unreachable(format!("{error:#}")))
 	}
 
-	/// Boots a VM for a sandbox: networking, volumes, launch, guest network
-	/// config, egress attach, envd `/init`. Everything is undone on failure.
+	/// Boots a VM for a sandbox: networking, the network hook's `attach`
+	/// (before the VMM starts), volumes, launch, guest network config, egress
+	/// attach, envd `/init`. Everything is undone on failure.
 	async fn boot(
 		&self,
 		id: &str,
@@ -788,6 +801,21 @@ impl SandboxManager {
 		if let Some(s3) = &s3 {
 			extra_args.extend(s3.vmm_args.iter().cloned());
 		}
+		// The hook's host-side setup is complete before the guest can send a
+		// packet; a failed attach starts nothing.
+		let hooked = match (&self.config.net_hook, net.tap()) {
+			(Some(hook), Some(tap)) => {
+				let attachment = Attachment { sandbox: plan.sandbox.clone(), tap: tap.clone() };
+				if let Err(error) = hook.attach(&attachment).await {
+					hook.detach(&attachment).await;
+					net.release().await;
+					self.s3fs.detach_now(id);
+					return Err(ApiError::internal(format!("{error:#}")));
+				}
+				Some(attachment)
+			},
+			_ => None,
+		};
 		let spec = VmSpec {
 			name: id.to_owned(),
 			boot: plan.boot.clone(),
@@ -808,25 +836,40 @@ impl SandboxManager {
 			Err(error) => {
 				// The guest may have loaded its GPU driver before it failed.
 				self.config.gpus.quarantine(id, plan.gpus);
+				self.detach_hook(hooked.as_ref()).await;
 				net.release().await;
 				self.s3fs.detach_now(id);
 				return Err(ApiError::internal(format!("{error:#}")));
 			},
 		};
 		match self.prepare_guest(id, &vm, &net, &plan, s3.as_ref()).await {
-			Ok(envd_version) => {
-				Ok(Booted { vm, net, envd_version, pages: plan.pages.take(), gpus: plan.gpus.to_vec() })
-			},
+			Ok(envd_version) => Ok(Booted {
+				vm,
+				net,
+				envd_version,
+				pages: plan.pages.take(),
+				gpus: plan.gpus.to_vec(),
+				hooked,
+			}),
 			Err(error) => {
 				self.egress.detach(id).await;
 				if !plan.gpus.is_empty() && !release_guest_gpus(id, &vm).await {
 					self.config.gpus.quarantine(id, plan.gpus);
 				}
 				vm.kill().await;
+				self.detach_hook(hooked.as_ref()).await;
 				net.release().await;
 				self.s3fs.detach_now(id);
 				Err(ApiError::internal(format!("{error:#}")))
 			},
+		}
+	}
+
+	/// Runs the network hook's `detach` for an attachment its `attach` ran
+	/// for, if any.
+	async fn detach_hook(&self, hooked: Option<&Attachment>) {
+		if let (Some(hook), Some(attachment)) = (&self.config.net_hook, hooked) {
+			hook.detach(attachment).await;
 		}
 	}
 
@@ -1029,15 +1072,17 @@ impl SandboxManager {
 	/// Takes a VM out of service without waiting for host teardown: aborts its
 	/// tasks, SIGKILLs the VMM, and forgets its egress attachment (a resume can
 	/// attach again right away). The returned, already running task releases
-	/// the egress rules, reaps the VMM, and then frees the TAP lease and the
-	/// GPUs (quarantined unless the guest released them, see
-	/// [`release_guest_gpus`]); it never touches the sandbox's paths or entry.
+	/// the egress rules, reaps the VMM, runs the network hook's `detach`, and
+	/// then frees the TAP lease and the GPUs (quarantined unless the guest
+	/// released them, see [`release_guest_gpus`]); it never touches the
+	/// sandbox's paths or entry.
 	async fn retire(&self, id: &str, mut live: Live) -> JoinHandle<()> {
 		live.stop_tasks();
 		live.vm.terminate();
 		let attachment = self.egress.take(id).await;
 		let egress = self.egress.clone();
 		let gpus = Arc::clone(&self.config.gpus);
+		let hook = self.config.net_hook.clone();
 		let id = id.to_owned();
 		tokio::spawn(async move {
 			let rules = async {
@@ -1050,6 +1095,9 @@ impl SandboxManager {
 				gpus.release(&id, &live.gpus);
 			} else {
 				gpus.quarantine(&id, &live.gpus);
+			}
+			if let (Some(hook), Some(hooked)) = (hook, &live.hooked) {
+				hook.detach(hooked).await;
 			}
 			if let Some(net) = live.net.take() {
 				net.release().await;
@@ -1112,6 +1160,7 @@ impl SandboxManager {
 			_pages: booted.pages,
 			gpus: booted.gpus,
 			gpus_clean: false,
+			hooked: booted.hooked,
 		});
 	}
 
@@ -1167,6 +1216,12 @@ impl SandboxManager {
 			Some(snapshot) => (Boot::Fork { snapshot: snapshot.clone() }, Some(snapshot)),
 			None => (self.cold_boot(&paths, &req.build_id)?, None),
 		};
+		let sandbox = HookSandbox {
+			sandbox_id:  id.clone(),
+			team_id:     req.team_id.clone(),
+			template_id: req.template_id.clone(),
+			metadata:    req.metadata,
+		};
 		let plan = BootPlan {
 			boot,
 			disk: PlanDisk::Overlay(base),
@@ -1182,6 +1237,7 @@ impl SandboxManager {
 			pages: None,
 			build_id: &req.build_id,
 			gpus: &gpus.gpus,
+			sandbox: &sandbox,
 		};
 		let booted = match self.boot(&id, &paths, plan).await {
 			Ok(booted) => booted,
@@ -1217,6 +1273,7 @@ impl SandboxManager {
 			tap:               None,
 			ended_at_ms:       None,
 			gpus:              Vec::new(),
+			metadata:          sandbox.metadata,
 		};
 		let entry = Arc::new(Entry {
 			paths,
@@ -1697,12 +1754,24 @@ impl SandboxManager {
 		sources: &[String],
 	) -> Result<SandboxInfo, ApiError> {
 		Self::join_upload(entry).await;
-		let (build_id, vcpus, memory_mb) = {
+		let (build_id, vcpus, memory_mb, sandbox) = {
 			let state = entry.state.lock();
 			if state.live.is_some() || state.meta.state != SandboxState::Paused {
 				return Err(ApiError::conflict(format!("sandbox {id} is not paused")));
 			}
-			(state.meta.build_id.clone(), state.meta.vcpus, state.meta.memory_mb)
+			let meta = &state.meta;
+			let sandbox = HookSandbox {
+				sandbox_id:  meta.sandbox_id.clone(),
+				team_id:     meta.team_id.clone(),
+				template_id: meta.template_id.clone(),
+				// The driver's copy wins; an older driver sends none.
+				metadata:    if req.metadata.is_empty() {
+					meta.metadata.clone()
+				} else {
+					req.metadata.clone()
+				},
+			};
+			(meta.build_id.clone(), meta.vcpus, meta.memory_mb, sandbox)
 		};
 		// Before fetching anything: a node without free GPUs answers `busy`.
 		let gpus = GpuLease::reserve(&self.config.gpus, id, req.gpus)?;
@@ -1722,7 +1791,7 @@ impl SandboxManager {
 		};
 		let lazily = lazy.is_some();
 		let booted = match self
-			.boot_paused(id, &paths, req, &build_id, vcpus, memory_mb, lazy, &gpus.gpus)
+			.boot_paused(id, &paths, req, &build_id, &sandbox, vcpus, memory_mb, lazy, &gpus.gpus)
 			.await
 		{
 			Err(error) if lazily => {
@@ -1743,7 +1812,9 @@ impl SandboxManager {
 					.fetch_remote(id, remote, req, sources, &paths, false)
 					.await?;
 				self
-					.boot_paused(id, &paths, req, &build_id, vcpus, memory_mb, None, &gpus.gpus)
+					.boot_paused(
+						id, &paths, req, &build_id, &sandbox, vcpus, memory_mb, None, &gpus.gpus,
+					)
 					.await?
 			},
 			result => result?,
@@ -1755,6 +1826,7 @@ impl SandboxManager {
 			state.meta.end_at_ms = req.end_at_ms;
 			state.meta.network = req.network.clone();
 			state.meta.volume_mounts.clone_from(&req.volume_mounts);
+			state.meta.metadata = sandbox.metadata;
 			state
 				.meta
 				.envd_access_token
@@ -1785,6 +1857,7 @@ impl SandboxManager {
 		paths: &SandboxPaths,
 		req: &ResumeSandbox,
 		build_id: &str,
+		sandbox: &HookSandbox,
 		vcpus: u32,
 		memory_mb: u64,
 		lazy: Option<LazyResume>,
@@ -1831,6 +1904,7 @@ impl SandboxManager {
 			pages,
 			build_id,
 			gpus,
+			sandbox,
 		};
 		self.boot(id, paths, plan).await
 	}
@@ -2124,13 +2198,15 @@ impl SandboxManager {
 						}
 						// A lazily restored RAM's page source died with the old node
 						// process (see `lazy_resume`): such a VM fails its next
-						// remote page fault.
+						// remote page fault. The network hook's `attach` ran when
+						// the VM started; its `detach` runs when the VM stops.
 						self.install_live(&id, &entry, Booted {
 							vm,
 							net,
 							envd_version: None,
 							pages: None,
 							gpus: meta.gpus.clone(),
+							hooked: self.hooked(&meta),
 						});
 						tracing::info!(sandbox = %id, "adopted running sandbox");
 						self.sandboxes.lock().insert(id, entry);
@@ -2146,6 +2222,7 @@ impl SandboxManager {
 						}
 						// Its guest never released them.
 						self.config.gpus.quarantine(&id, &meta.gpus);
+						self.detach_hook(self.hooked(&meta).as_ref()).await;
 						if let Ok(net) = self.vms.net().adopt(meta.tap.clone()) {
 							net.release().await;
 						}
@@ -2154,6 +2231,21 @@ impl SandboxManager {
 				},
 			}
 		}
+	}
+
+	/// The network hook attachment of a sandbox a previous node process
+	/// started on a TAP, when a hook is configured.
+	fn hooked(&self, meta: &SandboxMeta) -> Option<Attachment> {
+		self.config.net_hook.as_ref()?;
+		Some(Attachment {
+			sandbox: HookSandbox {
+				sandbox_id:  meta.sandbox_id.clone(),
+				team_id:     meta.team_id.clone(),
+				template_id: meta.template_id.clone(),
+				metadata:    meta.metadata.clone(),
+			},
+			tap:     meta.tap.clone()?,
+		})
 	}
 
 	/// Restarts the upload of a recovered pause this node still owns when no
@@ -2327,6 +2419,7 @@ mod tests {
 			tap:               None,
 			ended_at_ms:       None,
 			gpus:              Vec::new(),
+			metadata:          Default::default(),
 		};
 		meta::save_unsynced(&paths, &meta).unwrap();
 		fs::File::open(&paths.dir)
