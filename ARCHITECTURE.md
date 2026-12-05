@@ -1197,6 +1197,10 @@ to its gossip are skipped.
    install the profile's packages (systemd/OpenRC, sudo, chrony, ssh, curl,
    git, iptables, …), register the agent as the `envd` service, link
    `/usr/sbin/init` to the distro init. Unknown distros keep the agent as PID 1.
+   NixOS images with a system profile (`/nix/var/nix/profiles/system/init`)
+   are recorded as systemd and only get `/usr/sbin/init` linked to that
+   stage-2 init: their configuration declares the packages, users and the
+   `envd` unit, and `/etc` is generated read-only at boot.
    apt installs run `apt-get update` first; a failed install on sources using
    `deb.debian.org`/`security.debian.org` switches them to `archive.debian.org`
    (end-of-life releases) and retries once.
