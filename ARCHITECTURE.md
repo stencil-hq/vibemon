@@ -1004,6 +1004,8 @@ under the 104-byte macOS `sun_path` limit.
   it; root without it runs VMMs with `--no-sandbox`), `egress_internal_allow`,
   `guest_dns: Vec<Ipv4Addr>` (`--guest-dns`/`VMON_GUEST_DNS`: TAP guests'
   resolvers, empty = `8.8.8.8`, `1.1.1.1`; ignored with a warning on user-net),
+  `egress_tcp_proxy: bool` (`--egress-tcp-proxy`/`VMON_EGRESS_TCP_PROXY`,
+  default `true`; `false` forwards guest TCP instead of proxying it),
   `registry_mirror: Option<String>` (`--registry-mirror`/`VMON_REGISTRY_MIRROR`:
   Docker Hub pull-through mirror tried first for anonymous `docker.io` base
   images, falling back to Docker Hub), `object_store:
@@ -1075,7 +1077,8 @@ libraries with `ldconfig` before envd serves.
 | macOS | user-mode NAT (`--net user`, libslirp in the VMM) | VMM user-net packet filter (`vmon vmm --user-net-policy <json>`, replaced live by control method `set_net_policy {policy}`): CIDR allow/deny + private ranges (incl. the slirp gateway, i.e. host loopback) on new TCP flows (SYN; established flows survive updates) and per UDP/ICMP packet. `allowOut` domains: the filter snoops answers of the slirp resolver (10.0.2.3) for allowed patterns and admits the answered IPs on TCP 80/443 only, TTL-bounded (60 s–1 h) in a capped table; addresses learned from other resolvers (DoH, 8.8.8.8, …) never unlock domains. `rules` and `egressProxy` need a node with feature `egress-proxy` (Linux); placement rejects otherwise with `sandbox_no_compatible_node`. |
 
 Node hooks (`node::egress`): `Egress::start(EgressConfig{data_dir,
-internal_allow, nameservers, proxy_port})`, `features()`, `ca_bundle()` (→
+internal_allow, nameservers, proxy_port, tcp_proxy})`, `features()`,
+`ca_bundle()` (→
 `GuestInit.ca_bundle`), `user_net_args(policy_path, &policy)` (every `--net
 user` launch incl. fork/resume; also needs `--net user`), `attach(id,
 EgressNet::{User{api_sock} | Tap{tap, host_ip, guest_ip}}, &policy)`,
@@ -1090,6 +1093,10 @@ only adds the policy rules (TAPs without this process's hooks, i.e. adopted
 during recovery, get the full install) and runs concurrently with the
 guest's GC4 `net_config`, `update` replaces the chains, and release resets
 them to closed. The CA lives in `<data_dir>/egress/`.
+With `tcp_proxy: false` (`--egress-tcp-proxy false`) no proxy runs: TAPs get
+neither the `REDIRECT` nor the `INPUT` accept, the per-TAP chains filter TCP
+like UDP/ICMP, `features()` is empty (no `egress-domains`/`egress-proxy`),
+there is no CA, and `set_local_service` is a no-op.
 
 Guest ports are never reached through the guest network: ingress uses GC4
 `tcp_connect` tunnels, so localhost-bound guest services work and no inbound

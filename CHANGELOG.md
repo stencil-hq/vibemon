@@ -29,6 +29,7 @@ All notable changes to this project are recorded here.
 ### Added
 
 - `vmon serve --guest-dns <IP>[,<IP>…]` (`VMON_GUEST_DNS`, node role) sets the DNS resolvers handed to Linux TAP guests, so a split-horizon LAN resolver can answer internal names (default `8.8.8.8,1.1.1.1`, unchanged). One to three distinct IPv4 addresses; a resolver in an always-denied private range must also be listed in `--egress-internal-allow`, which exempts it on every port. A policy with `allowOut` domains implicitly allows the configured resolvers instead of `8.8.8.8`. On user-mode networking (macOS) the flag logs a warning and is ignored
+- `vmon serve --egress-tcp-proxy false` (`VMON_EGRESS_TCP_PROXY`, node role, Linux; default `true`, unchanged) starts no transparent egress proxy: guest TCP is forwarded and NATed like UDP, under the same per-sandbox CIDR chains, so connections leave with the guest's own TCP stack and host routing, NAT and firewall rules see them as the guest's packets. Such a node advertises neither `egress-domains` nor `egress-proxy`, so policies with domains, `rules` or `egressProxy` are placed on other nodes, and its guests do not reach the CI cache
 
 ### Fixed
 
