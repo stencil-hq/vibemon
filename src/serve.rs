@@ -181,6 +181,11 @@ pub struct ServeArgs {
 	/// listed in `--egress-internal-allow`, which exempts it on every port.
 	#[arg(long, env = "VMON_GUEST_DNS", value_delimiter = ',')]
 	guest_dns:               Vec<Ipv4Addr>,
+	/// Linux: send guest TCP through the transparent egress proxy. `false`
+	/// forwards it through the TAP's NAT like UDP, under the same CIDR policy;
+	/// the node then takes no policy with domains, `rules` or `egressProxy`.
+	#[arg(long, env = "VMON_EGRESS_TCP_PROXY", default_value_t = true, action = clap::ArgAction::Set)]
+	egress_tcp_proxy:        bool,
 	/// Docker Hub pull-through mirror tried first for anonymous `docker.io`
 	/// template base images, e.g. `https://mirror.gcr.io` (falls back to
 	/// Docker Hub).
@@ -345,6 +350,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
 			vmm_user:                args.vmm_user,
 			egress_internal_allow:   args.egress_internal_allow.clone(),
 			guest_dns:               args.guest_dns.clone(),
+			egress_tcp_proxy:        args.egress_tcp_proxy,
 			registry_mirror:         args.registry_mirror.clone(),
 			object_store:            object_store.clone(),
 			lazy_resume:             args.lazy_resume,

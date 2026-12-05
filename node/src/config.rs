@@ -60,6 +60,9 @@ pub struct NodeConfig {
 	/// `1.1.1.1`. Validated by [`crate::net::validate_guest_dns`]; ignored
 	/// without TAP networking.
 	pub guest_dns:               Vec<Ipv4Addr>,
+	/// Linux: guest TCP goes through the transparent egress proxy
+	/// (`--egress-tcp-proxy`); `false` forwards it like UDP.
+	pub egress_tcp_proxy:        bool,
 	/// Docker Hub pull-through mirror (`--registry-mirror`), tried first for
 	/// anonymous `docker.io` base images.
 	pub registry_mirror:         Option<String>,

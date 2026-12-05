@@ -53,14 +53,20 @@ Every pooled TAP carries these rules from creation, tagged `-m comment --comment
 
 | Table / chain | Rule |
 |---|---|
-| nat `PREROUTING` | `-i <tap> -p tcp -j REDIRECT` to the node's transparent egress proxy |
-| filter `INPUT` | accept TCP to the proxy port, drop everything else from the TAP: guests never reach host services |
-| filter `FORWARD` | jump into `vmon-e-<tap>`: always-denied ranges (with `--egress-internal-allow` exemptions), then `vmon-u-<tap>`: the sandbox's allow (`RETURN`) and deny (`DROP`) CIDRs for UDP/ICMP |
+| nat `PREROUTING` | `-i <tap> -p tcp -j REDIRECT` to the node's transparent egress proxy (not with `--egress-tcp-proxy false`) |
+| filter `INPUT` | accept TCP to the proxy port (not with `--egress-tcp-proxy false`), drop everything else from the TAP: guests never reach host services |
+| filter `FORWARD` | jump into `vmon-e-<tap>`: always-denied ranges (with `--egress-internal-allow` exemptions), then `vmon-u-<tap>`: the sandbox's allow (`RETURN`) and deny (`DROP`) CIDRs for UDP/ICMP, and for TCP too with `--egress-tcp-proxy false` |
 | ip6tables `INPUT`, `FORWARD` | drop everything from the TAP (IPv4-only networking; an `ip6tables-restore` failure logs a warning and skips these drops) |
 
 The policy chains are closed (a single `DROP`) while no sandbox is attached, so a resumed sandbox cannot reach the network before its policy is in place. Attaching a sandbox is one add-only `iptables-restore` that inserts its policy above the `DROP` and runs while the guest configures its network; a live update replaces the chains atomically; detaching resets them to closed in the background.
 
 Template build VMs get a fresh TAP without egress hooks: builds have unrestricted egress.
+
+### Forwarded TCP
+
+`vmon serve --egress-tcp-proxy false` (`VMON_EGRESS_TCP_PROXY`, Linux, default `true`) starts no transparent proxy. Guest TCP then takes the same path as UDP and ICMP: the TAP gets no `REDIRECT` and no `ACCEPT` to a proxy port, and forwarded TCP passes the same per-sandbox chains (always-denied ranges, `allowOut` and `denyOut` CIDRs) before the TAP's NAT. Connections leave as the guest opened them, with its own TCP stack, and the host's routing, NAT, accounting and firewall rules apply to them as forwarded packets of the guest's address.
+
+What needs the proxy is not available on such a node: `allowOut` domains, HTTPS header `rules`, `egressProxy`, and the CI cache on the gateway address (CI jobs fall back to GitHub's cache). The node advertises neither `egress-domains` nor `egress-proxy`, so placement puts sandboxes whose policy needs them on other nodes, or fails with 503 `sandbox_no_compatible_node` when there are none.
 
 ## macOS: user-mode NAT
 

@@ -146,6 +146,7 @@ async fn harness(boot_concurrency: usize, template_load: Option<&str>) -> Harnes
 		internal_allow: Vec::new(),
 		nameservers:    vec![vmon_node::egress::policy::DEFAULT_NAMESERVER],
 		proxy_port:     0,
+		tcp_proxy:      true,
 	})
 	.await
 	.unwrap();
