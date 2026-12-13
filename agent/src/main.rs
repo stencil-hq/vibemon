@@ -64,7 +64,7 @@ mod linux_agent {
 		entropy, envd, gpu,
 		logging::{self, Level},
 		proto::{self, Frame, Op},
-		provision, reaper,
+		provision, reaper, swap,
 		tunnel::{ConnectRequest, FrameSink, Tunnels},
 		unpack,
 	};
@@ -162,11 +162,31 @@ mod linux_agent {
 			set_child_subreaper()?;
 			init_pid1(&cmdline);
 		}
+		// Off the startup path: readiness does not wait for it.
+		thread::spawn(enable_swap);
 		// Before envd serves, so the first command already sees the GPU.
 		gpu::init();
 		match cmdline.get("vmon.agent").map(String::as_str) {
 			Some("run") => run_one_shot(&cmdline),
 			_ => serve(pid1),
+		}
+	}
+
+	fn enable_swap() {
+		match swap::enable() {
+			Ok(Some(swap)) => logging::emit(
+				Level::Info,
+				"compressed swap enabled",
+				json!({"device": swap.device, "bytes": swap.bytes}),
+			),
+			Ok(None) => {},
+			Err(err) => {
+				logging::emit(
+					Level::Warn,
+					"compressed swap unavailable",
+					json!({"error": err.to_string()}),
+				);
+			},
 		}
 	}
 

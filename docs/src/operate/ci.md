@@ -38,6 +38,8 @@ A job uses exactly one vmon label, `<size>[/<option>…]`. Besides it, only `sel
 
 Examples: `runs-on: vmon`, `runs-on: vmon-large/from=omp-ci`, `runs-on: vmon-xlarge/from=omp-ci/debug`, `runs-on: [self-hosted, vmon-small]`.
 
+Each sandbox also swaps to compressed RAM (zram, as large as its memory), so a job whose memory briefly peaks past its size slows down instead of having a compiler OOM-killed. A job that needs more memory throughout belongs on a larger size.
+
 Unknown sizes or options, a duplicate option, two vmon labels, or another label refuse the job. A size that differs from the template build's size boots the template disk fresh at that size (the start command runs again; about the template's cold boot time) instead of forking its snapshot. Workflows can detect vmon runners with `VMON_CI=1`.
 
 ## Setup

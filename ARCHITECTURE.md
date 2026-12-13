@@ -1875,6 +1875,13 @@ secret" is whichever signs what vmon receives.
   `favordynmods` (Linux 6.0+): every spawn migrates the child into a workload
   cgroup, and without it the first migration after the guest idled waits for an
   RCU grace period (~20 ms on the first command after a restore).
+- Compressed swap: at start the agent hot-adds a zram device sized to
+  `MemTotal` (compressed store capped at half of it, lzo-rle) and swaps to it
+  at priority 100, unless a zram swap is already on (agent restart, or a
+  template's own zram). A memory peak past the sandbox size then compresses
+  cold pages instead of OOM-killing the workload; the host commits nothing
+  beyond the VM's RAM. Snapshots and forks carry the device as guest memory.
+  Templates get it with the agent they are built with.
 
 ## 11. Platform matrix
 

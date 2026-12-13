@@ -101,6 +101,9 @@ any `=m` remains.
   FUSE/virtiofs, squashfs (all compressors), EROFS, XFS, Btrfs, ISO 9660,
   quota, fanotify permission events, loop, NBD, device-mapper
   (thin, snapshot, crypt).
+- **Memory**: swap and zram; the guest agent swaps to a zram device as large
+  as guest RAM, so a memory peak past the sandbox size slows down instead of
+  being OOM-killed.
 - **Introspection**: `/proc/config.gz`.
 
 Removed from `ch_defconfig`: the ktimer PPS test client and `PPS_DEBUG` (a

@@ -393,15 +393,7 @@ fn cgroup2_mount(mountinfo: &str, mount: &Path) -> Option<MountEntry> {
 
 /// Workload memory cap: total − min(total/8, 128 MiB).
 fn memory_limit() -> Option<u64> {
-	let meminfo = fs::read_to_string("/proc/meminfo").ok()?;
-	let total_kb: u64 = meminfo
-		.lines()
-		.find_map(|l| l.strip_prefix("MemTotal:"))?
-		.split_whitespace()
-		.next()?
-		.parse()
-		.ok()?;
-	let total = total_kb * 1024;
+	let total = crate::swap::mem_total()?;
 	Some(total - (total / 8).min(128 << 20))
 }
 
