@@ -37,6 +37,8 @@ All notable changes to this project are recorded here.
 - On AMD, pause, snapshot, fork, and migration succeed while the guest has AMD-V enabled but no nested VM running (for example a guest kernel that enables it at boot): `VM_HSAVE_PA` is saved with the vCPU state. A running nested VM, and VMXON on Intel, are still refused. The VMM integration tests boot their guests with `kvm.enable_virt_at_load=0`, so they pass when run inside a sandbox
 - Snapshots save and restore `IA32_FEATURE_CONTROL`, so VMs start in sandboxes forked from a template snapshot on Intel hosts. Before, the guest kernel crashed (`kvm_spurious_fault`) at the first vCPU; rebuild x86_64 templates captured by earlier releases before using `/dev/kvm` in them (on AMD such sandboxes stopped)
 - Dashboard: empty states in flush cards keep their bottom padding
+- Restarting a Linux node (`systemctl restart vmon`) keeps its running sandboxes: shutdown no longer deletes their TAPs, so the VMMs keep their network and the next start adopts them. Before, every running sandbox ended with `virtio-net backend read failed: File descriptor in bad state`
+- A second `vmon serve` with TAP networking on a host (a test stack beside a production node) refuses to start instead of deleting the running node's TAPs as leftovers, which cut its sandboxes off and broke its ready TAP pool. The startup sweep also leaves alone any TAP a VMM still holds open
 
 ## 0.4.1
 

@@ -39,9 +39,11 @@ Setting up a TAP:
 
 The node needs `ip`, `iptables`, `iptables-restore`, `ip6tables`, and `ip6tables-restore` on the host.
 
+One node per network namespace runs TAP networking: TAP names (`vmon<N>`) and the lease pool are per namespace, so a node holds the abstract socket `@vmon-tap` while it runs, and a second one refuses to start (`another vmon node runs TAP networking in this network namespace`). Run a test stack on a host without a node, or in its own network namespace.
+
 ### Ready TAP pool
 
-After restart recovery, the node removes idle `vmon<N>` TAPs that no recovered sandbox holds, then pre-creates one ready TAP per boot slot (`--boot-concurrency`), at most 32, and refills the pool in the background. Creates and resumes take a ready TAP instead of running `ip`/iptables on the request path.
+After restart recovery, the node removes idle `vmon<N>` TAPs that no recovered sandbox holds (a TAP a VMM still holds open is left alone, its lease reserved), then pre-creates one ready TAP per boot slot (`--boot-concurrency`), at most 32, and refills the pool in the background. Creates and resumes take a ready TAP instead of running `ip`/iptables on the request path.
 
 When a sandbox's VM exits, its TAP's policy chains are reset to closed, the guest's conntrack entries are flushed (one ctnetlink delete filtered by the lease's connection mark; `conntrack-tools` is not needed), and the TAP returns to the pool while the pool holds fewer than twice its target. Otherwise it is torn down: egress rules, NAT rules, and the device are removed and the mark's conntrack entries flushed. Node shutdown removes the idle TAPs.
 

@@ -94,7 +94,7 @@ Each sandbox's guest console and VMM log are kept under `sandboxes/<id>/` in the
 `vmon serve` installs its SIGINT and SIGTERM handlers before it starts the roles, so a signal during startup still shuts down cleanly. On either signal:
 
 1. The listeners stop accepting. In-flight public connections get up to 10 s to drain.
-2. The node role stops its background tasks and removes idle pre-created TAPs. Sandbox VMMs keep running: they live in their own process group, and the next start on the same data directory adopts them.
+2. The node role stops its background tasks and removes idle pre-created TAPs. Sandbox VMMs keep running with their TAPs: they live in their own process group, and the next start on the same data directory adopts them.
 3. Raft shuts down, and the process leaves gossip (state `Left`), waiting up to 2 s for the announcement.
 
 If a listener fails, for example because its port is taken, the process exits with the error without running the graceful node and cluster shutdown sequence.

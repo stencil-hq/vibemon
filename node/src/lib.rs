@@ -328,11 +328,13 @@ impl Node {
 	}
 
 	/// Stops background tasks and removes idle pre-created TAPs. Sandbox VMMs
-	/// keep running; the next `Node::start` on the same data dir adopts them.
+	/// keep running with their TAPs; the next `Node::start` on the same data
+	/// dir adopts them.
 	pub async fn shutdown(&self) {
 		for task in self.tasks.lock().drain(..) {
 			task.abort();
 		}
+		self.sandboxes.hand_over();
 		self.net.shutdown().await;
 	}
 }

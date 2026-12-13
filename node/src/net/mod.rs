@@ -100,6 +100,10 @@ impl TapLease {
 enum Backend {
 	User,
 	Tap {
+		/// This network namespace's TAPs, held for the node's lifetime
+		/// ([`tap::claim`]).
+		#[cfg(target_os = "linux")]
+		_claim:    std::os::unix::net::UnixListener,
 		pool:      Mutex<LeaseAllocator>,
 		owner_uid: Option<u32>,
 		/// Installs and removes TAP egress hooks ([`NetManager::set_egress`]).
@@ -200,6 +204,8 @@ impl NetManager {
 				let pool = LeaseAllocator::new(pool)?;
 				if has_net_admin() {
 					Backend::Tap {
+						#[cfg(target_os = "linux")]
+						_claim: tap::claim()?,
 						pool: Mutex::new(pool),
 						owner_uid,
 						egress: OnceLock::new(),
@@ -319,13 +325,14 @@ impl NetManager {
 	/// creates and resumes take a ready one instead of spawning `ip`/iptables
 	/// on the request path; released TAPs are recycled into the pool. First
 	/// tears down `vmon<N>` TAPs no sandbox holds (idle slots of a previous
-	/// process). Call once, after restart recovery re-reserved the leases of
+	/// process); one a VMM still holds open keeps its lease reserved and is
+	/// left alone. Call once, after restart recovery re-reserved the leases of
 	/// adopted sandboxes and after [`Self::set_egress`].
 	pub async fn prewarm(self: &Arc<Self>, slots: usize) {
 		let Backend::Tap { pool, slots: target, .. } = &self.backend else {
 			return;
 		};
-		let stale: Vec<TapLease> = existing_taps()
+		let (held, stale): (Vec<TapLease>, Vec<TapLease>) = existing_taps()
 			.into_iter()
 			.filter_map(|index| {
 				let mut pool = pool.lock();
@@ -335,7 +342,10 @@ impl NetManager {
 					.flatten()
 					.map(TapLease::from_block)
 			})
-			.collect();
+			.partition(|lease| tap_attached(&lease.tap));
+		for lease in &held {
+			tracing::warn!(tap = %lease.tap, "leaving a TAP a VMM this node did not adopt holds open");
+		}
 		if !stale.is_empty() {
 			tracing::info!(count = stale.len(), "removing TAPs left by a previous node process");
 			let manager = Arc::downgrade(self);
@@ -476,6 +486,16 @@ const fn existing_taps() -> Vec<u32> {
 	Vec::new()
 }
 
+#[cfg(target_os = "linux")]
+fn tap_attached(tap: &str) -> bool {
+	tap::attached(tap)
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn tap_attached(_tap: &str) -> bool {
+	false
+}
+
 #[cfg(not(target_os = "linux"))]
 const fn has_net_admin() -> bool {
 	false
@@ -536,6 +556,14 @@ impl NetLease {
 				dns:    vec!["10.0.2.3".into()],
 			},
 		}
+	}
+
+	/// Leaves the TAP, its rules, and its egress hooks in place for the next
+	/// node process, whose restart recovery adopts them with the still-running
+	/// VM (node shutdown). Dropping the lease instead would tear the TAP down
+	/// under the VMM.
+	pub fn keep(mut self) {
+		self.tap = None;
 	}
 
 	/// Returns the TAP to the ready pool (after flushing its conntrack

@@ -7,15 +7,56 @@ use std::{
 	fmt::Write as _,
 	fs,
 	io::{self, Write as _},
+	os::{
+		linux::net::SocketAddrExt,
+		unix::net::{SocketAddr, UnixListener},
+	},
 	process::{Command, Stdio},
 };
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 
 use super::TapLease;
 
 /// Linux capability number of `CAP_NET_ADMIN`.
 const CAP_NET_ADMIN: u32 = 12;
+
+/// Abstract socket name of the TAP claim ([`claim`]).
+const CLAIM: &[u8] = b"vmon-tap";
+
+/// Claims this network namespace's `vmon<N>` TAPs for this process until the
+/// returned socket closes. TAP names and the lease pool are per namespace, so
+/// a second node in it would set up over, and at startup sweep, the first
+/// one's TAPs. The kernel releases the claim when the process exits; the
+/// socket is close-on-exec, so VMMs never hold it.
+///
+/// # Errors
+/// Another process (another vmon node) holds the claim, or the socket cannot
+/// be bound.
+pub(super) fn claim() -> anyhow::Result<UnixListener> {
+	claim_named(CLAIM)
+}
+
+fn claim_named(name: &[u8]) -> anyhow::Result<UnixListener> {
+	let addr = SocketAddr::from_abstract_name(name)?;
+	UnixListener::bind_addr(&addr).map_err(|error| {
+		if error.kind() == io::ErrorKind::AddrInUse {
+			anyhow!(
+				"another vmon node runs TAP networking in this network namespace (it holds the \
+				 abstract socket @vmon-tap); stop it, or run this node in its own network namespace"
+			)
+		} else {
+			anyhow::Error::new(error).context("claiming this network namespace's TAPs")
+		}
+	})
+}
+
+/// Whether a process (a VMM) holds `tap` open: a TAP has carrier only while
+/// a queue is attached.
+pub(super) fn attached(tap: &str) -> bool {
+	fs::read_to_string(format!("/sys/class/net/{tap}/carrier"))
+		.is_ok_and(|carrier| carrier.trim() == "1")
+}
 
 /// Whether this process may create TAPs and edit iptables (root or
 /// `CAP_NET_ADMIN`).
@@ -302,6 +343,16 @@ fn run_with_input(program: &str, args: &[&str], input: &str) -> anyhow::Result<(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_second_claim_fails_until_the_first_closes() {
+		let name = format!("vmon-tap-test-{}", std::process::id());
+		let first = claim_named(name.as_bytes()).expect("first claim");
+		let second = claim_named(name.as_bytes()).expect_err("second claim while held");
+		assert!(second.to_string().contains("another vmon node"), "{second:#}");
+		drop(first);
+		claim_named(name.as_bytes()).expect("claim after the first closed");
+	}
 
 	#[test]
 	fn listed_rules_match_by_chain_and_lease_comment() {

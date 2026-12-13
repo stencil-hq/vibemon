@@ -2069,6 +2069,23 @@ impl SandboxManager {
 			.map_err(ApiError::internal)
 	}
 
+	/// Node shutdown: keeps every running sandbox's network attachment for
+	/// the next node process, so the manager dropping does not tear TAPs down
+	/// under VMMs that keep running for [`Self::recover`] to adopt.
+	pub fn hand_over(&self) {
+		for entry in self.sandboxes.lock().values() {
+			let net = entry
+				.state
+				.lock()
+				.live
+				.as_mut()
+				.and_then(|live| live.net.take());
+			if let Some(net) = net {
+				net.keep();
+			}
+		}
+	}
+
 	/// Restart recovery: re-adopt live VMMs from `sandboxes/*/meta.json`,
 	/// keep paused sandboxes, and clean up sandboxes whose VMM is gone.
 	pub async fn recover(self: &Arc<Self>) {
