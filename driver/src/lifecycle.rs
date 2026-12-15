@@ -451,6 +451,7 @@ async fn launch_locked(state: &AppState, plan: &Plan) -> ApiResult<SandboxRef> {
 		// sandbox sized differently from its build.
 		cold_boot:        plan.cold_boot || plan.gpus > 0,
 		gpus:             plan.gpus,
+		metadata:         plan.metadata.clone(),
 	};
 
 	let mut admitted = false;
@@ -777,6 +778,7 @@ async fn resume_request(
 		meta: None,
 		artifact_sources: Vec::new(),
 		gpus: row.gpus,
+		metadata: row.metadata.clone(),
 	})
 }
 
@@ -807,6 +809,7 @@ fn paused_meta(
 		tap: None,
 		ended_at_ms: None,
 		gpus: Vec::new(),
+		metadata: row.metadata.clone(),
 	}
 }
 

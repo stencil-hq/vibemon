@@ -66,6 +66,10 @@ pub struct CreateSandbox {
 	/// all or answers `busy`; a GPU sandbox always cold-boots.
 	#[serde(default)]
 	pub gpus:             u32,
+	/// The sandbox's E2B metadata; the node keeps it with the sandbox and
+	/// hands it to the network hook (`--net-hook`).
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub metadata:         BTreeMap<String, String>,
 }
 
 /// Everything the node passes to envd `POST /init` after a boot or resume.
@@ -333,6 +337,10 @@ pub struct ResumeSandbox {
 	/// cold-boots the paused filesystem.
 	#[serde(default)]
 	pub gpus:             u32,
+	/// The sandbox's E2B metadata (as [`CreateSandbox::metadata`]); empty
+	/// keeps what the node holds.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub metadata:         BTreeMap<String, String>,
 }
 
 /// `POST /sandboxes/{id}/deadline`.

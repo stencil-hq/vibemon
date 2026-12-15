@@ -5,6 +5,7 @@
 //! need it.
 
 use std::{
+	collections::BTreeMap,
 	fs,
 	io::Write,
 	os::unix::fs::OpenOptionsExt,
@@ -46,6 +47,10 @@ pub struct SandboxMeta {
 	/// re-reserved by restart recovery.
 	#[serde(default)]
 	pub gpus:              Vec<String>,
+	/// The sandbox's E2B metadata, kept for the network hook of its later
+	/// starts (resume) and stops.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub metadata:          BTreeMap<String, String>,
 }
 
 impl SandboxMeta {
