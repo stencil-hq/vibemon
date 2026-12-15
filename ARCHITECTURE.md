@@ -472,6 +472,7 @@ addresses) or revives, not when a route switches.
 | `team/<teamID>/sbx/<sandboxID>` | `""` | driver | Admission index (`CountBelow`) for concurrent-sandbox limits. |
 | `lock/<name>` | holder (NodeId, `lock/sbx/*`: `<NodeId>/<uuid>` per operation) | driver | TTL leases (`Missing` + `Put{ttl}`, released with `Value` compare): per-sandbox ops (`lock/sbx/<id>`, 60 s, renewed every 20 s), build supervision (`lock/build/<id>`). A TTL runs from the leader's clock at proposal, so renewals are scheduled from the previous write's proposal (not its reply), and a renewal that finds its lease expired re-takes it if no other holder has (a lapse under slow commits is not a takeover). |
 | `art/<buildID>/<nodeID>` | `ArtifactInfo` | driver (from node reports) | Which nodes hold a build's artifacts (rootfs, snapshot, cpu baseline). |
+| `artbase/<baseBuildID>/<nodeID>/<buildID>` | empty | driver (with `art/`) | The node holds overlay build `<buildID>` and with it the raw base image of `<baseBuildID>` (placement's copy-size estimate, §9.3). |
 | `paused/<sandboxID>/remote` | `paused_store::Remote{url, manifest, arch, backend, cpu_baseline, bytes}` | node (through the KV forwarder) | Complete portable paused generation in the object store (§8.2 "Portable pauses"); published by txn only when `paused/<id>/deleted` is missing, no record exists, and `paused/<id>/owner` names the publisher. `bytes` = transferred object bytes. |
 | `paused/<sandboxID>/owner` | `NodeId` | driver | Node allowed to publish the pause's generation (written on pause and on a relocating resume): a restarted former holder cannot publish stale state. Deleted on kill. |
 | `paused/<sandboxID>/deleted` | `true` (TTL 7 d) | driver | Kill fence: a late upload of a partitioned holder cannot publish after the kill; resume answers 404. |
@@ -662,8 +663,8 @@ raft/                         (drivers) log.0, log.1, vote.json, committed.bin, 
 raft/journal/                 (drivers) history journal: <seq>.seg, <seq>.idx, holes.json
 files/<templateID>/<hash>.tar (build file contexts; nodes, located through KV `file/<templateID>/<hash>`)
 cache/oci/blobs/sha256/<hex>  (pulled layers, shared)
-builds/<buildID>/             rootfs.ext4 (raw; a block overlay + rootfs.ext4.base for snapshot builds), snapshot/ (vmm snapshot dir), meta.json (ArtifactMeta), manifest.json, build.log, console-*.log
-cache/steps/<layerKey>/       step-cache layers (rootfs.ext4 + layer.json); .<layerKey>.* = in-flight stores and displaced entries
+builds/<buildID>/             rootfs.ext4 (raw; a block overlay + rootfs.ext4.base for snapshot, stacked fromTemplate and regenerated builds), snapshot/ (vmm snapshot dir), meta.json (ArtifactMeta), manifest.json, build.log, console-*.log
+cache/steps/<layerKey>/       step-cache layers (rootfs.ext4 [+ rootfs.ext4.base for stacked builds] + layer.json); .<layerKey>.* = in-flight stores and displaced entries
 cache/context/<templateID>/<hash>/  extracted COPY file contexts
 sandboxes/<sandboxID>/        rootfs.img (block overlay) + rootfs.img.base (hard link of its raw base), console.log (serial), console.vmm.log, metrics.jsonl,
                               meta.json (SandboxMeta, 0600), snap/ (live --snapshot-root; snap/base = hard-linked RAM base), net-policy.json (user-net)
@@ -701,8 +702,9 @@ under the 104-byte macOS `sun_path` limit.
   the VMM persists the bitmap whenever the device quiesces (pause/snapshot)
   and when it closes the disk, and the node fdatasyncs a paused disk in the
   background.
-  `--rootfs` on an existing overlay serves it in place with durable flushes;
-  disk-only recovery points and `fromTemplate` bases materialize a raw image.
+  `--rootfs` on an existing overlay serves it in place with durable flushes
+  (stacked build VMs, §8.6); disk-only recovery points and `fromTemplate`
+  builds that grow the disk materialize a raw image.
 - Create from template = `--fork-from builds/<id>/snapshot` (CoW memory, see
   next item) — the template snapshot captured with `startCmd` running. Every
   fork hard-links the snapshot whose memory file it maps (the selected
@@ -1122,7 +1124,8 @@ DTOs in `node::api` (serde, camelCase). Client: `node::client::NodeClient`.
 | GET | `/builds/{id}?logsOffset` | → `BuildStatus{status, logs, reason, artifact}` |
 | DELETE | `/builds/{id}` | cancel → 204 |
 | GET | `/artifacts/{buildId}/manifest` | → `ArtifactManifest{files:[{path,size,sha256,extents}]}` (`extents` = data extents `[offset,len]` via `SEEK_DATA`/`SEEK_HOLE`; `sha256` = SHA-256 over each extent as `offset‖len‖bytes`, then the size) |
-| GET | `/artifacts/{buildId}/files/{path}` | stream file (Range supported); `?sparse=true` streams only the manifest's extents, concatenated (peer fetch: O(data), destination stays sparse) |
+| GET | `/artifacts/{buildId}/files/{path}` | stream file (Range supported); `?sparse=true` streams only the manifest's extents, concatenated (peer fetch: O(data), destination stays sparse). `Accept-Encoding: zstd` (sent by peer fetches) → `Content-Encoding: zstd`, one level-3 frame with content checksum, no `Content-Length`; ranges and requests without it get the bytes as they are |
+| POST | `/artifacts/{buildId}/prefetch` | `PrefetchArtifact{sources}` (cluster URLs) → 202 at once; copies the build here in the background (below). Nodes predating it answer 404 |
 | DELETE | `/artifacts/{buildId}` | GC: cancels a build of that id still running here and waits for it, then deletes `builds/<buildId>/` → 204 |
 | PUT | `/files/{templateId}/{hash}` | build file-context archive upload (driver → node) |
 | GET | `/files/{templateId}/{hash}` | fetch archive (peer/builder) |
@@ -1169,7 +1172,10 @@ pub struct StartBuild { pub build_id: String, pub template_id: String, pub team_
     pub force: bool }
 pub struct BuildStep { pub kind: String, pub args: Vec<String>, pub files_hash: Option<String>, pub force: bool }
 pub struct ArtifactInfo { pub build_id: String, pub node_id: NodeId, pub arch: String, pub backend: String,
-    pub cpu_baseline: String, pub has_snapshot: bool, pub bytes: u64, pub envd_version: String,
+    pub cpu_baseline: String, pub has_snapshot: bool, pub bytes: u64,
+    pub base_build_id: Option<String>, // build whose raw rootfs is rootfs.ext4.base (overlay builds)
+    pub base_bytes: u64,               // allocated bytes of rootfs.ext4.base, counted in `bytes`
+    pub envd_version: String,
     pub default_user: String, pub default_workdir: Option<String>, pub env: BTreeMap<String,String> }
 ```
 
@@ -1177,7 +1183,7 @@ Peer sources (`artifact_sources`, `file_sources`, `BuildBase::Build.sources`)
 are node ids: the driver picks the holders, and the fetching node resolves
 each id at the API boundary (`server::Peers`, `Cluster::cluster_url`) to the
 route it reaches that peer at, so transfers prefer its LAN path; ids unknown
-to its gossip are skipped.
+to its gossip are skipped. Prefetch sources are cluster URLs.
 
 ### 8.6 Template build pipeline (node)
 
@@ -1230,6 +1236,35 @@ to its gossip are skipped.
 6. Record `meta.json`; report `ArtifactInfo`; logs stream into `build.log`
    (served by `GET /builds/{id}`).
 
+**Stacked builds.** A `fromTemplate` build's rootfs is a one-level block
+overlay over its *root*'s raw image: a raw parent is the root (its
+`rootfs.ext4` becomes the hard-linked `rootfs.ext4.base`, O(1)); an overlay
+parent is cloned (data + bitmap, reflink when possible) onto its own raw
+base, so overlays never chain. Steps and the template snapshot run on the
+overlay in place (`Disk::Direct`), and the build commits `rootfs.ext4` +
+`rootfs.ext4.base` with `ArtifactInfo.base_build_id` = the root (the
+parent's own `base_build_id` when the parent is an overlay; `None` when that
+parent came from a node that did not record it). Its step-cache layers are
+overlays on the same base (keys carry `;overlay`, apart from raw layers; a
+paused intermediate layer is kept only when the overlay file reflinks), and
+the shared base is not charged to the cache budget. A build re-roots as a
+raw image (`base_build_id` `None`, logged in `build.log`) when
+- it asks for a larger `disk_mb` than the parent's: the parent is
+  materialized and grown with host `e2fsck`/`resize2fs` (an overlay is the
+  size of its base);
+- after the steps its overlay holds more data (written clusters) than its
+  base allocates (`pipeline::outgrows_base`): children stacked on it would
+  carry more in their overlays than they share, so it becomes the root they
+  stack on.
+
+Raw images are never written after commit, so a build's raw image is
+byte-identical on every node holding it (overlays and sandbox disks link it
+by inode, and other nodes reuse it by `base_build_id`). Snapshot
+regeneration of a raw build therefore first turns its `rootfs.ext4` into an
+empty overlay over the unchanged raw image (O(1)) and records
+`base_build_id` = the build itself. Deleting a build only drops its links: a
+base lives on while any overlay links it.
+
 A failed or cancelled build keeps only its logs (rootfs, snapshot, meta and
 manifest are removed). At startup the node does the same for build
 directories without `meta.json` (builds cut off by the restart) and removes
@@ -1239,7 +1274,30 @@ peer fetches. A cancelled build VM launch kills the half-started VMM.
 Other nodes fetch artifacts lazily from `artifact_sources` when asked to
 create a sandbox. A snapshot is only reused when `arch`, `backend` and
 `cpu_baseline` match; otherwise the node reruns step 5 (without
-`configure.sh`) locally from the rootfs (template snapshot regeneration).
+`configure.sh`) locally from the rootfs (template snapshot regeneration, on
+an overlay: see stacked builds above).
+
+A fetch (`ArtifactStore::fetch`) offers zstd and decompresses a
+`Content-Encoding: zstd` body, reading older peers' plain bodies as before;
+verification is always over the decompressed extents (manifest digests). For
+an overlay build (manifest lists `rootfs.ext4.base`) the node first looks
+for that raw image locally: a held build's raw image (`rootfs.ext4` of a raw
+build, else its `rootfs.ext4.base`) of the same size whose local manifest
+entry equals the wanted one, or that belongs to the manifest's
+`base_build_id` (the raw build itself or any build stacked on it). It
+hard-links the candidate into the staging directory and, unless the manifest
+entry proved it, compares it byte for byte (`sparse::matches`: copies differ
+in hole layout between nodes) before skipping the download; matches are
+remembered per inode for the process lifetime. Staging and the single-rename
+install are unchanged.
+
+Prefetch (`POST /artifacts/{id}/prefetch`, `ArtifactStore::prefetch`): a
+build held here or already queued is a no-op; otherwise a background task,
+one at a time per node, reads the manifest from the first source serving
+it, skips (warning) when the data to transfer (minus a reusable local base)
+would leave less than 10 GiB free on the data disk, and else runs
+`Builder::ensure` like a create would (per-build lock, fetch, snapshot
+regeneration when incompatible), so a create of the build joins it.
 
 Step 4's user phase and sandbox defaults follow `StartBuild.template_version`,
 which the driver picks from the client's `User-Agent`: an `e2b-js-sdk` or
@@ -1447,6 +1505,32 @@ build's artifacts (`art/<build>/*` in KV), scaled by its scarcer headroom so
 a full holder spills over to idle peers, −inflight creates.
 Power-of-two-choices among the top candidates; on `busy`/failure retry the
 next (max 3).
+
+Large builds (`scheduler::LARGE_FETCH_BYTES`, 8 GiB): a create never waits
+on a large copy while a holder can take the sandbox. Holders are the alive
+`art/<build>/*` records plus nodes listing the build in their gossiped
+`cached_builds` (copies prefetched since the last record).
+`PlacementRequest.fetch` (`FetchCost`) gives the bytes a node lacking the
+build copies: the build's `ArtifactInfo.bytes`, or `bytes − base_bytes` on
+nodes holding its overlay base (`base_build_id`: a recorded or gossiped
+holder of that build, or of any overlay over it, found through the
+`artbase/<base>/<node>/<build>` keys written beside `art/` for overlay
+builds and dropped with them by artifact GC). When at least one holder
+passes every filter, nodes that would copy more than 8 GiB are dropped;
+when none does, they stay eligible and copy during the create. Smaller
+builds, migration, and paused-sandbox resume apply no size rule.
+
+Prefetch: when a build larger than 8 GiB becomes ready (supervisor, snapshot
+finish) and on every create of one, the driver asks the
+`scheduler::prefetch_targets` nodes — ready, non-draining node members of
+the build's arch that hold no copy, would copy more than 8 GiB, and
+advertise `disk_free_mb` ≥ the copy + 4 GiB — to `POST
+/node/v1/artifacts/{id}/prefetch` with the holders' cluster URLs as
+sources. Each driver asks a node at most once per build per 10 min
+(`Scheduler::claim_prefetch`); the requests run on a spawned task, outcomes
+are logged, and 404 (nodes predating prefetch) is ignored. A prefetched node
+shows in `cached_builds` and becomes a recorded holder after its first
+create.
 
 GPUs (`PlacementRequest.gpus`, the sandbox's effective count): a node is
 compatible only with at least that many assignable GPUs in

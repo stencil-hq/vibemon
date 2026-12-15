@@ -253,6 +253,8 @@ async fn harness(boot_concurrency: usize, template_load: Option<&str>) -> Harnes
 			cpu_baseline,
 			has_snapshot: true,
 			bytes: 0,
+			base_build_id: None,
+			base_bytes: 0,
 			envd_version: vmon_agent::envd::ENVD_VERSION.into(),
 			vcpus: template_vcpus(),
 			memory_mb: 256,

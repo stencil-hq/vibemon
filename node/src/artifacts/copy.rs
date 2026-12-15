@@ -1,10 +1,11 @@
 //! Copy-on-write file cloning for rootfs images: APFS `clonefile` on macOS,
 //! `FICLONE` reflinks on Linux, and a hole-preserving copy elsewhere.
-//! Used for the build step cache and `fromTemplate` bases.
+//! Used for the build step cache and raw rootfs copies.
 //!
-//! Sandbox disks and snapshot-build rootfs images may instead be VMM block
-//! overlays ([`vmm::disk_overlay`]): the image plus its hard-linked raw base
-//! `<image>.base`. The `*_disk` helpers treat that pair as one disk.
+//! Sandbox disks and snapshot- and `fromTemplate`-build rootfs images may
+//! instead be VMM block overlays ([`vmm::disk_overlay`]): the image plus its
+//! hard-linked raw base `<image>.base`. The `*_disk` helpers treat that pair
+//! as one disk.
 
 use std::{
 	fs::{self, File},
@@ -32,6 +33,95 @@ pub fn clone_disk(src: &Path, dst: &Path) -> io::Result<()> {
 		let _ = remove_disk(dst);
 	}
 	synced
+}
+
+/// Copies the quiescent disk `src` to the new `dst` only when that is cheap:
+/// a raw image or an overlay file must reflink (an overlay keeps sharing its
+/// raw base). Returns `false`, creating nothing, otherwise.
+pub fn reflink_disk(src: &Path, dst: &Path) -> io::Result<bool> {
+	if !is_overlay_disk(src)? {
+		return try_reflink(src, dst);
+	}
+	let link = link_disk_base(src, dst)?;
+	let copied = try_reflink(src, dst);
+	if !matches!(copied, Ok(true)) {
+		let _ = fs::remove_file(&link);
+	}
+	copied
+}
+
+/// Creates the new disk `dst` as a durable block overlay of `parent`.
+///
+/// A raw `parent` becomes the base (hard-linked, O(1)); an overlay `parent`
+/// is cloned onto its own raw base, so overlays never chain.
+pub fn overlay_disk(parent: &Path, dst: &Path) -> io::Result<()> {
+	let synced = vmm::disk_overlay::Overlay::create(parent, dst)?.sync();
+	if synced.is_err() {
+		let _ = remove_disk(dst);
+	}
+	synced
+}
+
+/// Guest-visible size of the disk `path` in bytes.
+pub fn disk_size(path: &Path) -> io::Result<u64> {
+	if is_overlay_disk(path)? {
+		Ok(vmm::disk_overlay::Overlay::open(path, true)?.disk_size())
+	} else {
+		Ok(fs::metadata(path)?.len())
+	}
+}
+
+/// Data of the overlay disk `path` (its written clusters) and of its raw
+/// base (allocated bytes); `None` for a raw image.
+pub fn overlay_usage(path: &Path) -> io::Result<Option<(u64, u64)>> {
+	use std::os::unix::fs::MetadataExt;
+	if !is_overlay_disk(path)? {
+		return Ok(None);
+	}
+	let written = vmm::disk_overlay::Overlay::open(path, true)?.written_bytes();
+	Ok(Some((written, fs::metadata(disk_base(path))?.blocks() * 512)))
+}
+
+/// Rewrites the overlay disk `path` in place as a raw image (with its own
+/// new inode; the old base link is dropped). A raw image is left as is.
+/// Returns whether it was flattened.
+pub fn flatten_disk(path: &Path) -> io::Result<bool> {
+	if !is_overlay_disk(path)? {
+		return Ok(false);
+	}
+	let flat = sibling(path, ".flat");
+	let _ = fs::remove_file(&flat);
+	materialize_disk(path, &flat)?;
+	if let Err(error) = fs::rename(&flat, path) {
+		let _ = fs::remove_file(&flat);
+		return Err(error);
+	}
+	fs::remove_file(disk_base(path))?;
+	Ok(true)
+}
+
+/// Turns the raw image `path` into an empty overlay over its former self.
+///
+/// O(1): the raw image becomes `<path>.base` unchanged and later writes go to
+/// the overlay. An overlay is left as is. Returns whether it was converted.
+pub fn overlay_in_place(path: &Path) -> io::Result<bool> {
+	if is_overlay_disk(path)? {
+		return Ok(false);
+	}
+	let staged = sibling(path, ".cow");
+	let _ = remove_disk(&staged);
+	overlay_disk(path, &staged)?;
+	if let Err(error) = move_disk(&staged, path) {
+		let _ = remove_disk(&staged);
+		return Err(error);
+	}
+	Ok(true)
+}
+
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+	let mut name = path.as_os_str().to_owned();
+	name.push(suffix);
+	PathBuf::from(name)
 }
 
 /// Renames the disk `src` (and its overlay base, if any) to `dst`.
@@ -238,6 +328,86 @@ mod tests {
 		assert_eq!(fs::read(&flat).unwrap(), expect);
 		remove_disk(&copy).unwrap();
 		assert!(!disk_base(&copy).exists());
+	}
+
+	fn same_inode(a: &Path, b: &Path) -> bool {
+		use std::os::unix::fs::MetadataExt;
+		let (a, b) = (fs::metadata(a).unwrap(), fs::metadata(b).unwrap());
+		(a.dev(), a.ino()) == (b.dev(), b.ino())
+	}
+
+	/// An overlay of an overlay lands one level over the same raw base, and
+	/// both survive deleting every parent file.
+	#[test]
+	fn overlay_disk_stays_one_level_over_the_root_base() {
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path().join("root.ext4");
+		fs::write(&root, vec![1u8; 64 << 10]).unwrap();
+		let child = dir.path().join("child.ext4");
+		overlay_disk(&root, &child).unwrap();
+		assert!(same_inode(&disk_base(&child), &root));
+		assert_eq!(disk_size(&child).unwrap(), 64 << 10);
+		let mut overlay = vmm::disk_overlay::Overlay::open(&child, false).unwrap();
+		overlay.write_at(&[2u8; 4096], 0).unwrap();
+		drop(overlay);
+
+		let grandchild = dir.path().join("grandchild.ext4");
+		overlay_disk(&child, &grandchild).unwrap();
+		assert!(same_inode(&disk_base(&grandchild), &root));
+		fs::remove_file(&root).unwrap();
+		remove_disk(&child).unwrap();
+		let flat = dir.path().join("flat");
+		materialize_disk(&grandchild, &flat).unwrap();
+		let mut expect = vec![1u8; 64 << 10];
+		expect[..4096].fill(2);
+		assert_eq!(fs::read(&flat).unwrap(), expect);
+		let (overlay_bytes, base_bytes) = overlay_usage(&grandchild).unwrap().unwrap();
+		assert_eq!(overlay_bytes, 4096);
+		assert!(base_bytes >= 64 << 10);
+		assert!(overlay_usage(&flat).unwrap().is_none());
+	}
+
+	/// In-place conversion keeps the raw bytes (and inode) as the base, and
+	/// flattening turns the overlay back into a raw image of the same content.
+	#[test]
+	fn overlay_in_place_keeps_the_raw_image_and_flatten_undoes_it() {
+		let dir = tempfile::tempdir().unwrap();
+		let disk = dir.path().join("rootfs.ext4");
+		fs::write(&disk, vec![3u8; 64 << 10]).unwrap();
+		let other = dir.path().join("sandbox.img");
+		overlay_disk(&disk, &other).unwrap();
+		assert!(overlay_in_place(&disk).unwrap());
+		assert!(!overlay_in_place(&disk).unwrap());
+		assert!(same_inode(&disk_base(&disk), &disk_base(&other)));
+		let mut overlay = vmm::disk_overlay::Overlay::open(&disk, false).unwrap();
+		overlay.write_at(&[4u8; 4096], 4096).unwrap();
+		drop(overlay);
+		assert_eq!(fs::read(disk_base(&disk)).unwrap(), vec![3u8; 64 << 10]);
+		// The sandbox overlay over the former raw image still opens.
+		vmm::disk_overlay::Overlay::open(&other, true).unwrap();
+
+		assert!(flatten_disk(&disk).unwrap());
+		assert!(!flatten_disk(&disk).unwrap());
+		assert!(!disk_base(&disk).exists());
+		let mut expect = vec![3u8; 64 << 10];
+		expect[4096..8192].fill(4);
+		assert_eq!(fs::read(&disk).unwrap(), expect);
+	}
+
+	#[test]
+	fn reflink_disk_keeps_an_overlay_on_its_base_or_creates_nothing() {
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path().join("root.ext4");
+		fs::write(&root, vec![5u8; 64 << 10]).unwrap();
+		let disk = dir.path().join("disk.ext4");
+		overlay_disk(&root, &disk).unwrap();
+		let copy = dir.path().join("copy.ext4");
+		if reflink_disk(&disk, &copy).unwrap() {
+			assert!(is_overlay_disk(&copy).unwrap());
+			assert!(same_inode(&disk_base(&copy), &root));
+		} else {
+			assert!(!copy.exists() && !disk_base(&copy).exists());
+		}
 	}
 
 	#[test]

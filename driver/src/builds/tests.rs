@@ -114,6 +114,8 @@ fn artifact(build_id: &str) -> ArtifactInfo {
 		cpu_baseline:    "x86-64-v3".into(),
 		has_snapshot:    true,
 		bytes:           123,
+		base_build_id:   None,
+		base_bytes:      0,
 		envd_version:    "0.6.4".into(),
 		vcpus:           2,
 		memory_mb:       1024,
@@ -152,6 +154,17 @@ async fn start_cluster(
 	listener: &TcpListener,
 	join: Vec<String>,
 ) -> Cluster {
+	start_member(id, dir, roles, roles.node.then(capacity), listener, join).await
+}
+
+async fn start_member(
+	id: NodeId,
+	dir: &Path,
+	roles: Roles,
+	node: Option<NodeCapacity>,
+	listener: &TcpListener,
+	join: Vec<String>,
+) -> Cluster {
 	let cfg = ClusterConfig {
 		id,
 		data_dir: dir.join(id.to_string()),
@@ -164,11 +177,7 @@ async fn start_cluster(
 		bootstrap_expect: 1,
 		raft_reap_after: Duration::from_mins(10),
 	};
-	let meta = MemberMeta {
-		version: "test".into(),
-		node: roles.node.then(capacity),
-		..MemberMeta::default()
-	};
+	let meta = MemberMeta { version: "test".into(), node, ..MemberMeta::default() };
 	Cluster::start(cfg, meta).await.unwrap()
 }
 
@@ -534,6 +543,86 @@ async fn time_queued_on_the_builder_does_not_count_toward_the_build_timeout() {
 			.is_some()
 	})
 	.await;
+	f.shutdown().await;
+}
+
+/// A large build that becomes ready is prefetched by every compatible node
+/// lacking it (same arch, not draining, disk for the copy), from its
+/// builder, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_build_is_prefetched_to_compatible_nodes_when_it_finishes() {
+	// Per request: the asked node, the build, and the sources.
+	type Asked = Vec<(NodeId, String, Vec<String>)>;
+	let f = fixture().await;
+	let dir = tempfile::tempdir().unwrap();
+	let seeds = vec![f.driver.gossip.local_addr().to_string()];
+	let asked: Arc<Mutex<Asked>> = Arc::default();
+	let peers = [
+		(NodeId(0xa1), capacity()),
+		(NodeId(0xa2), NodeCapacity { arch: "aarch64".into(), ..capacity() }),
+		(NodeId(0xa3), NodeCapacity { draining: true, ..capacity() }),
+		(NodeId(0xa4), NodeCapacity { disk_free_mb: 10_000, ..capacity() }),
+	];
+	let mut nodes = Vec::new();
+	for (node_id, cap) in peers {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let roles = Roles { node: true, driver: false };
+		nodes
+			.push(start_member(node_id, dir.path(), roles, Some(cap), &listener, seeds.clone()).await);
+		let asked = Arc::clone(&asked);
+		let router = Router::new().route(
+			"/node/v1/artifacts/{id}/prefetch",
+			post(
+				move |UrlPath(build): UrlPath<String>,
+				      Json(req): Json<vmon_node::api::PrefetchArtifact>| async move {
+					asked.lock().push((node_id, build, req.sources));
+					StatusCode::ACCEPTED
+				},
+			),
+		);
+		tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+	}
+	eventually("the peers in gossip", || async {
+		f.state
+			.node_members()
+			.iter()
+			.filter(|(_, meta)| meta.node.is_some())
+			.count()
+			== 5
+	})
+	.await;
+	tokio::spawn(supervisor::run(f.state.clone(), supervisor::Timing {
+		scan:           Duration::from_millis(100),
+		poll:           Duration::from_millis(50),
+		lock_ttl:       Duration::from_secs(5),
+		renew:          Duration::from_secs(1),
+		housekeeping:   Duration::from_hours(1),
+		snapshot_stale: Duration::from_hours(1),
+	}));
+
+	let small = f.start("small").await;
+	f.finish_ready(&small);
+	let large = f.start("large").await;
+	{
+		let mut fake = f.fake.lock();
+		let script = fake.builds.get_mut(&large).unwrap();
+		script.state = BuildState::Ready;
+		script.artifact = Some(ArtifactInfo { bytes: 20 << 30, ..artifact(&large) });
+	}
+	eventually("both builds ready", || async {
+		f.status(&small).await == BuildStatus::Ready && f.status(&large).await == BuildStatus::Ready
+	})
+	.await;
+	eventually("a prefetch request", || async { !asked.lock().is_empty() }).await;
+	tokio::time::sleep(Duration::from_millis(300)).await;
+	let builder = f.state.cluster.cluster_url(NODE_ID).unwrap();
+	assert_eq!(*asked.lock(), [(NodeId(0xa1), large.clone(), vec![builder])]);
+	// The next create or completion within the window does not ask again.
+	assert!(!f.state.scheduler.claim_prefetch(&large, NodeId(0xa1)));
+
+	for node in nodes {
+		node.shutdown().await;
+	}
 	f.shutdown().await;
 }
 

@@ -264,6 +264,8 @@ fn artifact(build_id: &str) -> ArtifactInfo {
 		cpu_baseline:    "v3".into(),
 		has_snapshot:    true,
 		bytes:           1,
+		base_build_id:   None,
+		base_bytes:      0,
 		envd_version:    "0.6.4".into(),
 		vcpus:           2,
 		memory_mb:       512,

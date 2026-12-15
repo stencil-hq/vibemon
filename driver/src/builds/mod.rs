@@ -28,7 +28,10 @@ use vmon_node::api::ArtifactInfo;
 #[cfg(test)]
 pub(crate) use self::supervisor::housekeeping;
 pub use self::{
-	artifacts::{artifact_sources, published, record_artifact, record_holder},
+	artifacts::{
+		artifact_sources, cached_holders, fetch_cost, published, record_artifact, record_holder,
+		request_prefetches,
+	},
 	files::{
 		ArchiveKind, FileRecord, file_present, sniff_archive, store_upload, upload_path, upload_url,
 	},

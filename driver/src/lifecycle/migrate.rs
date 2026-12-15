@@ -160,6 +160,7 @@ async fn choose_target(
 		features:     sandbox_features(policy, &row.volume_mounts),
 		pinned:       requested.or(pin),
 		artifacts:    artifact_locations(&holders),
+		fetch:        scheduler::FetchCost::default(),
 		excluded:     vec![source],
 		gpus:         row.gpus,
 	};

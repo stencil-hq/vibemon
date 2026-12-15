@@ -3529,6 +3529,7 @@ dependencies = [
  "vmon-cloud",
  "vmon-cluster",
  "webpki-roots",
+ "zstd",
 ]
 
 [[package]]

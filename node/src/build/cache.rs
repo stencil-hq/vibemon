@@ -11,6 +11,12 @@
 //! (allocated blocks, not apparent image sizes); the least recently used
 //! entries go first. Hidden `.<key>.*` directories are in-flight stores and
 //! displaced entries.
+//!
+//! A `fromTemplate` build's rootfs is a block overlay: its layers are stored
+//! as overlays too, hard-linking the same raw base (`rootfs.ext4.base`), so a
+//! layer costs the data the build wrote, not the whole image. The base is not
+//! charged to the cache budget: it is shared with the template artifacts and
+//! the build's other layers.
 
 use std::{
 	collections::HashMap,
@@ -26,14 +32,15 @@ use sha2::{Digest, Sha256};
 
 use super::steps::BuildContext;
 use crate::artifacts::{
-	copy::{clone_file, try_reflink},
+	copy::{clone_disk, disk_base, reflink_disk, remove_disk},
 	disk_usage,
 };
 
 /// How a layer's rootfs is captured into the cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CopyPolicy {
-	/// Reflink when possible, else a sparse copy.
+	/// Reflink when possible, else a sparse copy (an overlay: its written
+	/// data, on the same raw base).
 	Always,
 	/// Only when the filesystem can reflink (skip otherwise); used for
 	/// intermediate layers captured while the build VM is paused.
@@ -230,8 +237,8 @@ impl StepCache {
 		std::fs::create_dir_all(staging)?;
 		let image = staging.join(ROOTFS);
 		let copied = match policy {
-			CopyPolicy::Always => clone_file(rootfs, &image).map(|()| true),
-			CopyPolicy::ReflinkOnly => try_reflink(rootfs, &image),
+			CopyPolicy::Always => clone_disk(rootfs, &image).map(|()| true),
+			CopyPolicy::ReflinkOnly => reflink_disk(rootfs, &image),
 		}?;
 		if !copied {
 			return Ok(false);
@@ -325,7 +332,9 @@ impl StepCache {
 			let used = std::fs::metadata(path.join(LAYER))
 				.and_then(|m| m.modified())
 				.unwrap_or(SystemTime::UNIX_EPOCH);
-			let bytes = disk_usage(&path).unwrap_or(0);
+			let base = std::fs::metadata(disk_base(&path.join(ROOTFS)))
+				.map_or(0, |meta| std::os::unix::fs::MetadataExt::blocks(&meta) * 512);
+			let bytes = disk_usage(&path).unwrap_or(0).saturating_sub(base);
 			entries.push(Entry { key, path, used, bytes });
 		}
 		Ok(entries)
@@ -345,15 +354,14 @@ impl CachedLayer {
 		self.index
 	}
 
-	/// Clones the cached rootfs to `dest` and returns the layer's context.
+	/// Clones the cached rootfs to `dest` (an overlay onto its same raw base)
+	/// and returns the layer's context.
 	pub fn restore(&self, dest: &Path) -> Result<BuildContext> {
 		let dir = self.cache.inner.dir.join(&self.key);
 		let record: LayerRecord =
 			serde_json::from_slice(&std::fs::read(dir.join(LAYER))?).context("cached layer record")?;
-		if dest.exists() {
-			std::fs::remove_file(dest)?;
-		}
-		clone_file(&dir.join(ROOTFS), dest)
+		remove_disk(dest)?;
+		clone_disk(&dir.join(ROOTFS), dest)
 			.with_context(|| format!("restoring cached layer {}", self.key))?;
 		// Touch for LRU eviction.
 		let _ = std::fs::File::open(dir.join(LAYER)).and_then(|f| f.set_modified(SystemTime::now()));
@@ -655,5 +663,48 @@ mod tests {
 		std::fs::write(&out, b"stale").unwrap();
 		assert_eq!(pin(&cache, "k").restore(&out).unwrap(), ctx);
 		assert_eq!(std::fs::read(&out).unwrap(), b"image");
+	}
+
+	/// Overlay layers stay on the build's raw base (not charged to the budget)
+	/// and restore as overlays on it.
+	#[tokio::test]
+	async fn overlay_layers_share_the_raw_base() {
+		use std::os::unix::fs::MetadataExt;
+
+		use crate::artifacts::copy::{materialize_disk, overlay_disk};
+		let dir = tempfile::tempdir().unwrap();
+		let base = dir.path().join("template.ext4");
+		std::fs::write(&base, vec![1u8; 4 << 20]).unwrap();
+		let cache = StepCache::new(dir.path().join("steps"), u64::MAX).unwrap();
+		for (key, byte) in [("a", 2u8), ("b", 3)] {
+			let rootfs = dir.path().join(format!("rootfs-{key}"));
+			overlay_disk(&base, &rootfs).unwrap();
+			let mut overlay = vmm::disk_overlay::Overlay::open(&rootfs, false).unwrap();
+			overlay.write_at(&[byte; 4096], 0).unwrap();
+			drop(overlay);
+			let ctx = BuildContext::default();
+			assert!(
+				cache
+					.store(key, &rootfs, &ctx, CopyPolicy::Always)
+					.await
+					.unwrap()
+			);
+		}
+		let allocated = |p: &Path| std::fs::metadata(p).unwrap().blocks() * 512;
+		for entry in cache.entries().unwrap() {
+			let base_bytes = allocated(&disk_base(&entry.path.join(ROOTFS)));
+			assert!(base_bytes >= 4 << 20);
+			assert_eq!(entry.bytes + base_bytes, disk_usage(&entry.path).unwrap());
+		}
+
+		let out = dir.path().join("out");
+		pin(&cache, "a").restore(&out).unwrap();
+		let ino = |p: &Path| std::fs::metadata(p).unwrap().ino();
+		assert_eq!(ino(&disk_base(&out)), ino(&base));
+		let flat = dir.path().join("flat");
+		materialize_disk(&out, &flat).unwrap();
+		let mut expect = vec![1u8; 4 << 20];
+		expect[..4096].fill(2);
+		assert_eq!(std::fs::read(&flat).unwrap(), expect);
 	}
 }

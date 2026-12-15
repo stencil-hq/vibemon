@@ -15,8 +15,8 @@ use url::Url;
 use crate::api::{
 	AdoptSandbox, ArtifactInfo, ArtifactManifest, BuildStatus, CreateSandbox, Deadline, ErrorBody,
 	HandoverManifest, LogEntry, LogQuery, MetricSample, NetworkPolicy, PREFIX, PauseSandbox,
-	ProcessStarted, ResumeSandbox, SandboxInfo, SnapshotSandbox, StartBuild, StartProcess,
-	TUNNEL_UPGRADE,
+	PrefetchArtifact, ProcessStarted, ResumeSandbox, SandboxInfo, SnapshotSandbox, StartBuild,
+	StartProcess, TUNNEL_UPGRADE,
 };
 
 /// Default timeout for control calls; long operations (create, pause,
@@ -279,7 +279,9 @@ impl NodeClient {
 	}
 
 	/// Streams the data extents of one artifact file (in manifest order); the
-	/// caller consumes `bytes_stream()`.
+	/// caller consumes `bytes_stream()`. Offers zstd: the body is compressed
+	/// when the response has `Content-Encoding: zstd` (nodes predating it send
+	/// the extents as they are).
 	pub async fn artifact_extents(
 		&self,
 		build_id: &str,
@@ -290,10 +292,29 @@ impl NodeClient {
 			.http
 			.get(url)
 			.bearer_auth(&self.secret)
+			.header(header::ACCEPT_ENCODING, "zstd")
 			.send()
 			.await
 			.map_err(transport)?;
 		ensure_ok(response).await
+	}
+
+	/// Asks the node to copy `build_id` from `sources` (cluster URLs) in the
+	/// background. Nodes predating prefetch answer 404 (`is_not_found`).
+	pub async fn prefetch_artifact(
+		&self,
+		build_id: &str,
+		sources: &[String],
+	) -> Result<(), NodeError> {
+		let req = PrefetchArtifact { sources: sources.to_vec() };
+		self
+			.empty(
+				Method::POST,
+				&format!("/artifacts/{build_id}/prefetch"),
+				Some(&req),
+				CONTROL_TIMEOUT,
+			)
+			.await
 	}
 
 	pub async fn delete_artifact(&self, build_id: &str) -> Result<(), NodeError> {

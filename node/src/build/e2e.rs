@@ -72,26 +72,25 @@ async fn setup() -> Env {
 	let data = PathBuf::from(
 		std::env::var("VMON_BUILD_E2E_DIR").unwrap_or_else(|_| "/tmp/vmon-build-e2e".into()),
 	);
-	setup_node(data, None).await
+	setup_node(data, None, None).await
 }
 
 /// One node; `cpu_baseline` overrides the host's (to force snapshot
-/// regeneration).
-async fn setup_node(data: PathBuf, cpu_baseline: Option<&str>) -> Env {
+/// regeneration). A second node in the same process shares the first's VM
+/// runtime (one TAP network per network namespace).
+async fn setup_node(data: PathBuf, cpu_baseline: Option<&str>, vms: Option<&VmRuntime>) -> Env {
 	std::fs::create_dir_all(&data).unwrap();
-	let net = NetManager::new(NetMode::Auto, "172.20.0.0/16", None, &[]).unwrap();
-	let vms = VmRuntime::new(VmRuntimeConfig {
-		vmon_bin: path_var("VMON_BIN"),
-		run_dir: PathBuf::from(format!(
-			"/tmp/vbe-{}-{}",
-			std::process::id(),
-			u8::from(cpu_baseline.is_some())
-		)),
-		boot_concurrency: 4,
-		isolation: VmmIsolation::Default,
-		net,
-	})
-	.unwrap();
+	let vms = vms.cloned().unwrap_or_else(|| {
+		let net = NetManager::new(NetMode::Auto, "172.20.0.0/16", None, &[]).unwrap();
+		VmRuntime::new(VmRuntimeConfig {
+			vmon_bin: path_var("VMON_BIN"),
+			run_dir: PathBuf::from(format!("/tmp/vbe-{}", std::process::id())),
+			boot_concurrency: 4,
+			isolation: VmmIsolation::Default,
+			net,
+		})
+		.unwrap()
+	});
 	let baseline = std::process::Command::new(path_var("VMON_BIN"))
 		.args(["vmm", "--print-cpu-baseline"])
 		.output()
@@ -175,6 +174,18 @@ async fn build(
 	start: Option<&str>,
 	ready: Option<&str>,
 ) -> (ArtifactInfo, String) {
+	build_sized(env, name, from, steps, start, ready, 4096).await
+}
+
+async fn build_sized(
+	env: &Env,
+	name: &str,
+	from: BuildBase,
+	steps: Vec<BuildStep>,
+	start: Option<&str>,
+	ready: Option<&str>,
+	disk_mb: u64,
+) -> (ArtifactInfo, String) {
 	let build_id = uuid::Uuid::new_v4().to_string();
 	let started = Instant::now();
 	let req = StartBuild {
@@ -187,7 +198,7 @@ async fn build(
 		ready_cmd: ready.map(str::to_owned),
 		vcpus: 2,
 		memory_mb: 1024,
-		disk_mb: 4096,
+		disk_mb,
 		file_sources: Vec::new(),
 		force: false,
 		template_version: TemplateVersion::V2_1,
@@ -484,6 +495,151 @@ async fn ubuntu_systemd(env: &Env) {
 	vm.kill().await;
 }
 
+fn inode(path: &std::path::Path) -> (u64, u64) {
+	use std::os::unix::fs::MetadataExt;
+	let meta = std::fs::metadata(path).unwrap();
+	(meta.dev(), meta.ino())
+}
+
+/// Allocated bytes of the build's own files: its directory minus the shared
+/// overlay base.
+fn own_bytes(env: &Env, build_id: &str) -> u64 {
+	let dir = env.builder.artifacts().build_dir(build_id).unwrap();
+	let base = crate::artifacts::copy::disk_base(&dir.join("rootfs.ext4"));
+	let base_bytes = std::fs::metadata(&base).map_or(0, |meta| {
+		use std::os::unix::fs::MetadataExt;
+		meta.blocks() * 512
+	});
+	crate::artifacts::disk_usage(&dir).unwrap() - base_bytes
+}
+
+/// `fromTemplate` builds stack on the root ancestor's raw image as one-level
+/// overlays; growth and an overlay larger than its base re-root as raw.
+#[tokio::test(flavor = "multi_thread")]
+async fn stacked_templates_share_the_root_image() {
+	use crate::artifacts::copy::{disk_base, is_overlay_disk};
+	if !enabled() {
+		eprintln!("skipped: set VMON_BUILD_E2E=1");
+		return;
+	}
+	let only = std::env::var("VMON_BUILD_E2E_ONLY").unwrap_or_default();
+	if !only.is_empty() && only != "stack" {
+		return;
+	}
+	let env = setup().await;
+	let store = env.builder.artifacts();
+	let from = |id: &str| BuildBase::Build { build_id: id.to_owned(), sources: Vec::new() };
+	let image = BuildBase::Image { image: "alpine:3.20".into(), registry: None };
+	// `VMON_BUILD_E2E_STACK_ROOT=<buildId>`: a raw build already in the data
+	// directory serves as the root (no image pull or provisioning: offline).
+	let (root, root_id) = if let Ok(id) = std::env::var("VMON_BUILD_E2E_STACK_ROOT") {
+		(store.local_meta(&id).expect("stack root build").info, id)
+	} else {
+		let steps = vec![step("RUN", &["echo root > /root-marker", "root"])];
+		build(&env, "stack-root", image, steps, None, None).await
+	};
+	let root_marker = "test -s /etc/os-release && echo root";
+	let root_rootfs = store.rootfs_path(&root_id).unwrap();
+	assert!(!is_overlay_disk(&root_rootfs).unwrap() && root.base_build_id.is_none());
+	println!("[stack] root: {} MiB allocated", own_bytes(&env, &root_id) >> 20);
+
+	// A child is an overlay over the root's raw image (the same inode).
+	let blob = "head -c 8388608 /dev/urandom > ~/blob && sha256sum ~/blob > ~/blob.sum";
+	let (child, child_id) =
+		build(&env, "stack-child", from(&root_id), vec![step("RUN", &[blob])], None, None).await;
+	let child_rootfs = store.rootfs_path(&child_id).unwrap();
+	assert!(is_overlay_disk(&child_rootfs).unwrap());
+	assert_eq!(inode(&disk_base(&child_rootfs)), inode(&root_rootfs));
+	assert_eq!(child.base_build_id.as_deref(), Some(root_id.as_str()));
+	assert_eq!(child.disk_mb, root.disk_mb);
+	let child_own = own_bytes(&env, &child_id);
+	println!("[stack] child: {} MiB of its own (overlay + snapshot)", child_own >> 20);
+
+	// A grandchild stacks one level over the same root image.
+	let (grandchild, grandchild_id) = build(
+		&env,
+		"stack-grandchild",
+		from(&child_id),
+		vec![step("RUN", &["echo gc > ~/gc"])],
+		None,
+		None,
+	)
+	.await;
+	let grandchild_rootfs = store.rootfs_path(&grandchild_id).unwrap();
+	assert_eq!(inode(&disk_base(&grandchild_rootfs)), inode(&root_rootfs));
+	assert_eq!(grandchild.base_build_id.as_deref(), Some(root_id.as_str()));
+
+	// The same child spec again comes from the step cache, still stacked.
+	let (_, cached_id) =
+		build(&env, "stack-child-cached", from(&root_id), vec![step("RUN", &[blob])], None, None)
+			.await;
+	let log =
+		std::fs::read_to_string(store.build_dir(&cached_id).unwrap().join("build.log")).unwrap();
+	assert!(log.contains("CACHED [builder 1/1]"), "cached stacked layer:\n{log}");
+	let cached_rootfs = store.rootfs_path(&cached_id).unwrap();
+	assert_eq!(inode(&disk_base(&cached_rootfs)), inode(&root_rootfs));
+
+	// A larger disk than the parent's re-roots as a raw image.
+	let (grown, grown_id) = build_sized(
+		&env,
+		"stack-grown",
+		from(&child_id),
+		vec![step("RUN", &["echo grown > ~/grown"])],
+		None,
+		None,
+		root.disk_mb + 2048,
+	)
+	.await;
+	assert!(!is_overlay_disk(&store.rootfs_path(&grown_id).unwrap()).unwrap());
+	assert_eq!((grown.disk_mb, grown.base_build_id.as_deref()), (root.disk_mb + 2048, None));
+
+	// Writing more than the base holds re-roots too.
+	let root_image_bytes = {
+		use std::os::unix::fs::MetadataExt;
+		std::fs::metadata(&root_rootfs).unwrap().blocks() * 512
+	};
+	let big = format!("head -c {} /dev/urandom > ~/big", root_image_bytes + (64 << 20));
+	let (big_info, big_id) =
+		build(&env, "stack-big", from(&root_id), vec![step("RUN", &[&big])], None, None).await;
+	assert!(!is_overlay_disk(&store.rootfs_path(&big_id).unwrap()).unwrap());
+	assert_eq!(big_info.base_build_id, None);
+
+	// Deleting the root keeps its descendants working.
+	assert!(store.delete(&root_id).await.unwrap());
+	let (vm, _net) = fork(&env, &grandchild_id, &grandchild).await;
+	assert_eq!(sh(&vm, &format!("{root_marker} && cat /home/user/gc")).await, "root\ngc");
+	assert_eq!(sh(&vm, "sha256sum -c /home/user/blob.sum >/dev/null && echo ok").await, "ok");
+	vm.kill().await;
+	let (vm, _net) = fork(&env, &grown_id, &grown).await;
+	let size = sh(&vm, "df -m / | awk 'NR==2 {print $2}'").await;
+	assert!(size.parse::<u64>().unwrap() > root.disk_mb, "grown filesystem: {size} MiB");
+	assert_eq!(sh(&vm, &format!("cat /home/user/grown && {root_marker}")).await, "grown\nroot");
+	vm.kill().await;
+
+	// Regenerating a raw build's snapshot leaves its raw image untouched.
+	let app = Router::new()
+		.nest("/node/v1", super::routes(env.builder.clone(), crate::server::Peers::default()));
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let source = format!("http://{}", listener.local_addr().unwrap());
+	tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+	let peer = setup_node(env.data.join("stack-peer"), Some("other-baseline"), Some(&env.vms)).await;
+	let _ = peer.builder.artifacts().delete(&big_id).await;
+	let regenerated = peer.builder.ensure(&big_id, &[source]).await.unwrap();
+	assert_eq!(regenerated.base_build_id.as_deref(), Some(big_id.as_str()));
+	let peer_rootfs = peer.builder.artifacts().rootfs_path(&big_id).unwrap();
+	assert!(is_overlay_disk(&peer_rootfs).unwrap());
+	let same = std::process::Command::new("cmp")
+		.arg("-s")
+		.arg(disk_base(&peer_rootfs))
+		.arg(store.rootfs_path(&big_id).unwrap())
+		.status()
+		.unwrap();
+	assert!(same.success(), "the raw image is byte-identical to the source node's");
+	let (vm, _net) = fork(&peer, &big_id, &regenerated).await;
+	assert_eq!(sh(&vm, root_marker).await, "root");
+	vm.kill().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn templates_build_snapshot_and_fork() {
 	if !enabled() {
@@ -564,7 +720,7 @@ async fn templates_build_snapshot_and_fork() {
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let source = format!("http://{}", listener.local_addr().unwrap());
 		tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-		let peer = setup_node(env.data.join("peer"), Some("other-baseline")).await;
+		let peer = setup_node(env.data.join("peer"), Some("other-baseline"), Some(&env.vms)).await;
 		let _ = peer.builder.artifacts().delete(&build_id).await;
 		let started = Instant::now();
 		let regenerated = peer.builder.ensure(&build_id, &[source]).await.unwrap();

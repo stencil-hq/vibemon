@@ -5,18 +5,20 @@
 //! complete artifact; `manifest.json` caches the data extents and extent
 //! digest of every served file ([`sparse`]) so peers can fetch and verify
 //! without rehashing multi-GiB images on each request. Peer fetches transfer
-//! only data extents, stage into a hidden directory, and are installed with
-//! one rename.
+//! only data extents (zstd-compressed between nodes that support it), stage
+//! into a hidden directory, and are installed with one rename. An overlay
+//! build's raw base already held here is hard-linked instead of transferred.
 
 pub mod copy;
 pub mod published;
 pub mod sparse;
 
 use std::{
-	collections::HashMap,
+	collections::{HashMap, HashSet},
+	os::unix::fs::MetadataExt,
 	path::{Component, Path, PathBuf},
 	sync::Arc,
-	time::SystemTime,
+	time::{Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -39,6 +41,9 @@ pub const META: &str = "meta.json";
 pub const MANIFEST: &str = "manifest.json";
 /// Build log (JSON lines of `BuildLogEntry`).
 pub const BUILD_LOG: &str = "build.log";
+
+/// Free disk a prefetch leaves at least, beyond the bytes it transfers.
+const PREFETCH_HEADROOM: u64 = 10 << 30;
 
 /// Everything recorded about a local artifact: the shared [`ArtifactInfo`]
 /// plus what is needed to cold-boot it or regenerate its snapshot.
@@ -116,6 +121,23 @@ struct Inner {
 	/// Operator object store: committed builds are published to
 	/// `builds/<id>/`, and fetches fall back to it when no peer serves them.
 	object_store:   Option<vmon_cloud::s3::S3Client>,
+	/// Builds with a queued or running prefetch.
+	prefetching:    parking_lot::Mutex<HashSet<String>>,
+	/// One prefetch at a time: background copies neither compete for the
+	/// links nor pass the disk check on the same free space.
+	prefetch_slot:  tokio::sync::Semaphore,
+	/// Raw images (by `(device, inode)`) found to hold manifest files of
+	/// these digests by reading them: copies differ in hole layout between
+	/// nodes, so their own manifest digests rarely match a peer's.
+	verified_bases: parking_lot::Mutex<HashMap<(u64, u64), Vec<String>>>,
+}
+
+/// A local raw image that may hold an overlay build's base.
+struct BaseCandidate {
+	path:  PathBuf,
+	/// Its local manifest entry (or an earlier comparison) already proves it.
+	known: bool,
+	inode: (u64, u64),
 }
 
 impl ArtifactStore {
@@ -138,6 +160,9 @@ impl ArtifactStore {
 				locks: parking_lot::Mutex::new(HashMap::new()),
 				manifest_locks: parking_lot::Mutex::new(HashMap::new()),
 				object_store: None,
+				prefetching: parking_lot::Mutex::new(HashSet::new()),
+				prefetch_slot: tokio::sync::Semaphore::new(1),
+				verified_bases: parking_lot::Mutex::new(HashMap::new()),
 			}),
 		})
 	}
@@ -230,12 +255,17 @@ impl ArtifactStore {
 	}
 
 	/// Writes `meta.json` and a freshly hashed `manifest.json`, making the
-	/// artifact complete. Returns the recorded info (with `bytes` filled in).
+	/// artifact complete. Returns the recorded info (with `bytes` and
+	/// `base_bytes` filled in).
 	pub async fn commit(&self, build_id: &str, mut meta: ArtifactMeta) -> Result<ArtifactInfo> {
 		let dir = self.build_dir(build_id)?;
-		meta.info.bytes = tokio::task::spawn_blocking({
+		(meta.info.bytes, meta.info.base_bytes) = tokio::task::spawn_blocking({
 			let dir = dir.clone();
-			move || disk_usage(&dir)
+			move || {
+				let base =
+					std::fs::metadata(copy::disk_base(&dir.join(ROOTFS))).map_or(0, |m| allocated(&m));
+				anyhow::Ok((disk_usage(&dir)?, base))
+			}
 		})
 		.await??;
 		let _ = tokio::fs::remove_file(dir.join(MANIFEST)).await;
@@ -470,12 +500,230 @@ impl ArtifactStore {
 				let (client, path) = (client.clone(), path.to_owned());
 				async move {
 					let response = client.artifact_extents(build_id, &path).await?;
-					let stream: published::ByteStream =
+					let encoding = response
+						.headers()
+						.get(http::header::CONTENT_ENCODING)
+						.map(|value| value.to_str().unwrap_or("?").to_ascii_lowercase());
+					let body: published::ByteStream =
 						Box::pin(response.bytes_stream().map_err(anyhow::Error::from));
-					Ok(stream)
+					Ok(match encoding.as_deref() {
+						None | Some("identity") => body,
+						Some("zstd") => Box::pin(sparse::zstd_decode(body)),
+						Some(other) => {
+							bail!("peer sent {path} with unsupported Content-Encoding {other}")
+						},
+					})
 				}
 			})
 			.await
+	}
+
+	/// Copies `build_id` here in the background unless it is held or already
+	/// queued: one prefetch at a time, each skipped when the files to
+	/// transfer (from the first source serving the manifest) would leave less
+	/// than [`PREFETCH_HEADROOM`] of free disk; then `ensure(build_id,
+	/// sources)` does the copy (taking the per-build lock, so a create of the
+	/// build waits for it). Returns the task, or `None` when skipped at once.
+	pub fn prefetch<F, Fut>(
+		&self,
+		build_id: &str,
+		sources: Vec<String>,
+		ensure: F,
+	) -> Result<Option<tokio::task::JoinHandle<()>>>
+	where
+		F: FnOnce(String, Vec<String>) -> Fut + Send + 'static,
+		Fut: Future<Output = Result<()>> + Send,
+	{
+		validate_id(build_id)?;
+		if self.local_meta(build_id).is_some() {
+			tracing::debug!(build_id, "prefetch skipped: artifacts held");
+			return Ok(None);
+		}
+		if !self.inner.prefetching.lock().insert(build_id.to_owned()) {
+			tracing::debug!(build_id, "prefetch skipped: already queued");
+			return Ok(None);
+		}
+		let (store, id) = (self.clone(), build_id.to_owned());
+		Ok(Some(tokio::spawn(async move {
+			let result = async {
+				let _slot = store.inner.prefetch_slot.acquire().await?;
+				if store.local_meta(&id).is_some() {
+					return Ok(None);
+				}
+				let need = store.prefetch_bytes(&id, &sources).await?;
+				let free = crate::host::disk_free_mb(&store.inner.builds).saturating_mul(1 << 20);
+				if free < need.saturating_add(PREFETCH_HEADROOM) {
+					tracing::warn!(
+						build_id = id,
+						need,
+						free,
+						headroom = PREFETCH_HEADROOM,
+						"prefetch skipped: not enough free disk"
+					);
+					return Ok(None);
+				}
+				tracing::info!(build_id = id, need, ?sources, "prefetching artifacts");
+				let started = Instant::now();
+				ensure(id.clone(), sources).await?;
+				anyhow::Ok(Some((need, started.elapsed())))
+			}
+			.await;
+			store.inner.prefetching.lock().remove(&id);
+			match result {
+				Ok(Some((need, elapsed))) => tracing::info!(
+					build_id = id,
+					need,
+					secs = elapsed.as_secs_f64(),
+					"prefetched artifacts"
+				),
+				Ok(None) => {},
+				Err(error) => tracing::warn!(
+					build_id = id,
+					error = format!("{error:#}"),
+					"prefetching artifacts failed"
+				),
+			}
+		})))
+	}
+
+	/// Data bytes a fetch of `build_id` would transfer, from the first source
+	/// serving its manifest (an overlay base held here does not count).
+	async fn prefetch_bytes(&self, build_id: &str, sources: &[String]) -> Result<u64> {
+		let mut errors = Vec::new();
+		for source in sources {
+			let manifest = match self.peer(source)?.artifact_manifest(build_id).await {
+				Ok(manifest) => manifest,
+				Err(error) => {
+					errors.push(format!("{source}: {error}"));
+					continue;
+				},
+			};
+			let with_snapshot = self.inner.host.snapshot_compatible(&manifest.info);
+			let base = copy::disk_base(Path::new(ROOTFS));
+			let mut need = 0u64;
+			for file in select_fetch_files(&manifest, with_snapshot)? {
+				if Path::new(&file.path) == base
+					&& !self
+						.base_candidates(&file, &manifest.info, build_id)
+						.is_empty()
+				{
+					continue;
+				}
+				need = need.saturating_add(file.extents.iter().map(|e| e[1]).sum());
+			}
+			return Ok(need);
+		}
+		bail!("no source served the manifest of {build_id}: {}", errors.join("; "))
+	}
+
+	/// Local raw images that may hold `wanted` (the overlay base of
+	/// `info`'s build): exactly matching manifest entries first, then the
+	/// raw image of `info.base_build_id` (a raw build of that id, or the base
+	/// of a build stacked on it), deduplicated by inode.
+	fn base_candidates(
+		&self,
+		wanted: &ArtifactFile,
+		info: &ArtifactInfo,
+		exclude: &str,
+	) -> Vec<BaseCandidate> {
+		let base = copy::disk_base(Path::new(ROOTFS));
+		let mut found = Vec::new();
+		for id in self.cached_builds() {
+			if id == exclude {
+				continue;
+			}
+			let Some(meta) = self.local_meta(&id) else {
+				continue;
+			};
+			let dir = self.inner.builds.join(&id);
+			// The build's raw image and the build it belongs to.
+			let (rel, raw_of) = if dir.join(&base).is_file() {
+				(base.clone(), meta.info.base_build_id.as_deref())
+			} else {
+				(PathBuf::from(ROOTFS), Some(id.as_str()))
+			};
+			let path = dir.join(&rel);
+			let Ok(file_meta) = std::fs::metadata(&path) else {
+				continue;
+			};
+			if file_meta.len() != wanted.size {
+				continue;
+			}
+			let inode = (file_meta.dev(), file_meta.ino());
+			let known = self
+				.inner
+				.verified_bases
+				.lock()
+				.get(&inode)
+				.is_some_and(|digests| digests.contains(&wanted.sha256))
+				|| std::fs::read(dir.join(MANIFEST))
+					.ok()
+					.and_then(|bytes| serde_json::from_slice::<ArtifactManifest>(&bytes).ok())
+					.is_some_and(|manifest| {
+						manifest.files.iter().any(|f| {
+							Path::new(&f.path) == rel
+								&& (f.size, &f.sha256, &f.extents)
+									== (wanted.size, &wanted.sha256, &wanted.extents)
+						})
+					});
+			let hinted = raw_of.is_some() && raw_of == info.base_build_id.as_deref();
+			if known || hinted {
+				found.push(BaseCandidate { path, known, inode });
+			}
+		}
+		found.sort_by_key(|c| !c.known);
+		let mut seen = HashSet::new();
+		found.retain(|c| seen.insert(c.inode));
+		found
+	}
+
+	/// Hard-links a local raw image holding `wanted` (`info`'s overlay base)
+	/// to `dest`. A candidate not proven by a manifest entry is compared
+	/// byte for byte after linking (the link pins it).
+	async fn link_local_base(
+		&self,
+		wanted: &ArtifactFile,
+		info: &ArtifactInfo,
+		dest: &Path,
+	) -> bool {
+		let candidates = tokio::task::spawn_blocking({
+			let (store, wanted, info) = (self.clone(), wanted.clone(), info.clone());
+			move || store.base_candidates(&wanted, &info, &info.build_id)
+		})
+		.await
+		.unwrap_or_default();
+		for candidate in candidates {
+			if let Err(error) = tokio::fs::hard_link(&candidate.path, dest).await {
+				tracing::warn!(path = %candidate.path.display(), %error, "linking a local overlay base failed");
+				continue;
+			}
+			let started = Instant::now();
+			let matches = candidate.known
+				|| tokio::task::spawn_blocking({
+					let (dest, wanted) = (dest.to_owned(), wanted.clone());
+					move || sparse::matches(&dest, &wanted)
+				})
+				.await
+				.is_ok_and(|r| r.unwrap_or(false));
+			if matches {
+				if !candidate.known {
+					let mut verified = self.inner.verified_bases.lock();
+					verified
+						.entry(candidate.inode)
+						.or_default()
+						.push(wanted.sha256.clone());
+				}
+				tracing::info!(
+					build_id = info.build_id,
+					base = %candidate.path.display(),
+					compared_secs = started.elapsed().as_secs_f64(),
+					"reusing a local overlay base"
+				);
+				return true;
+			}
+			let _ = tokio::fs::remove_file(dest).await;
+		}
+		false
 	}
 
 	/// Downloads the files of `manifest` (snapshot only when compatible here)
@@ -501,6 +749,11 @@ impl ArtifactStore {
 				let dest = staging.join(safe_relative(&file.path)?);
 				if let Some(parent) = dest.parent() {
 					tokio::fs::create_dir_all(parent).await?;
+				}
+				if Path::new(&file.path) == copy::disk_base(Path::new(ROOTFS))
+					&& self.link_local_base(file, &manifest.info, &dest).await
+				{
+					continue;
 				}
 				let stream = open(&file.path).await?;
 				sparse::write_extents(stream, file, &dest)
@@ -707,6 +960,8 @@ mod tests {
 			cpu_baseline:    "m4".into(),
 			has_snapshot:    true,
 			bytes:           0,
+			base_build_id:   None,
+			base_bytes:      0,
 			envd_version:    "0.6.4".into(),
 			vcpus:           2,
 			memory_mb:       512,
@@ -884,43 +1139,95 @@ mod tests {
 		assert!(store.local("done").is_some(), "complete builds are untouched");
 	}
 
-	/// Serves `store`'s artifacts like the node API; `tamper` corrupts
-	/// `rootfs.ext4`.
-	async fn serve_peer(store: ArtifactStore, tamper: bool) -> String {
-		use axum::{Json, Router, extract::Path as UrlPath, routing::get};
+	/// How a fake peer serves files.
+	#[derive(Clone, Copy, Default, PartialEq, Eq)]
+	enum Peer {
+		/// Like this version: zstd when asked.
+		#[default]
+		Current,
+		/// Predates compression: ignores `Accept-Encoding`.
+		Old,
+		/// [`Peer::Old`] that corrupts `rootfs.ext4`.
+		TamperPlain,
+		/// [`Peer::Current`] that corrupts the compressed `rootfs.ext4`.
+		TamperCompressed,
+		/// Claims a `rootfs.ext4` of 4 EiB of data.
+		HugeManifest,
+	}
+
+	/// A node API fake serving a store's artifacts through the real file
+	/// responses, recording what it sends.
+	struct FakePeer {
+		url:       String,
+		/// Body bytes sent per file path.
+		served:    Arc<parking_lot::Mutex<HashMap<String, u64>>>,
+		/// `Content-Encoding` of every file response (`""` for none).
+		encodings: Arc<parking_lot::Mutex<Vec<String>>>,
+	}
+
+	async fn serve_peer(store: ArtifactStore, mode: Peer) -> FakePeer {
+		use axum::{
+			Json, Router, body::Body, extract::Path as UrlPath, http::HeaderMap, response::Response,
+			routing::get,
+		};
+		let served: Arc<parking_lot::Mutex<HashMap<String, u64>>> = Arc::default();
+		let encodings: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
 		let manifest_store = store.clone();
+		let files = {
+			let (served, encodings) = (Arc::clone(&served), Arc::clone(&encodings));
+			move |UrlPath((id, path)): UrlPath<(String, String)>, mut headers: HeaderMap| {
+				let (store, served, encodings) = (store.clone(), served.clone(), encodings.clone());
+				async move {
+					if matches!(mode, Peer::Old | Peer::TamperPlain) {
+						headers.remove(http::header::ACCEPT_ENCODING);
+					}
+					let (file, entry) = store.served_file(&id, &path).await.unwrap().unwrap();
+					let response =
+						crate::build::routes::file_response(file, entry, true, &headers).await;
+					let (parts, body) = response.into_parts();
+					let mut bytes = axum::body::to_bytes(body, usize::MAX)
+						.await
+						.unwrap()
+						.to_vec();
+					let encoding = parts
+						.headers
+						.get(http::header::CONTENT_ENCODING)
+						.map_or("", |v| v.to_str().unwrap())
+						.to_owned();
+					if matches!(mode, Peer::TamperPlain | Peer::TamperCompressed) && path == ROOTFS {
+						let middle = bytes.len() / 2;
+						bytes[middle] ^= 0xff;
+					}
+					*served.lock().entry(path).or_default() += bytes.len() as u64;
+					encodings.lock().push(encoding);
+					Response::from_parts(parts, Body::from(bytes))
+				}
+			}
+		};
 		let app = Router::new()
 			.route(
 				"/node/v1/artifacts/{id}/manifest",
 				get(move |UrlPath(id): UrlPath<String>| {
 					let store = manifest_store.clone();
-					async move { Json(store.manifest(&id).await.unwrap().unwrap()) }
-				}),
-			)
-			.route(
-				"/node/v1/artifacts/{id}/files/{*path}",
-				get(move |UrlPath((id, path)): UrlPath<(String, String)>| {
-					let store = store.clone();
 					async move {
-						let (file, entry) = store.served_file(&id, &path).await.unwrap().unwrap();
-						let mut bytes = sparse::read_extents(file, entry.extents)
-							.try_fold(Vec::new(), |mut acc, chunk| async move {
-								acc.extend_from_slice(&chunk);
-								Ok(acc)
-							})
-							.await
-							.unwrap();
-						if tamper && path == ROOTFS {
-							bytes[0] ^= 0xff;
+						let mut manifest = store.manifest(&id).await.unwrap().unwrap();
+						if mode == Peer::HugeManifest {
+							let rootfs = manifest
+								.files
+								.iter_mut()
+								.find(|f| f.path == ROOTFS)
+								.unwrap();
+							(rootfs.size, rootfs.extents) = (1 << 62, vec![[0, 1 << 62]]);
 						}
-						bytes
+						Json(manifest)
 					}
 				}),
-			);
+			)
+			.route("/node/v1/artifacts/{id}/files/{*path}", get(files));
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let url = format!("http://{}", listener.local_addr().unwrap());
 		tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-		url
+		FakePeer { url, served, encodings }
 	}
 
 	async fn peer_with_build(id: &str) -> (tempfile::TempDir, ArtifactStore) {
@@ -934,28 +1241,46 @@ mod tests {
 		.unwrap();
 		let dir = peer.build_dir(id).unwrap();
 		std::fs::create_dir_all(dir.join(SNAPSHOT)).unwrap();
-		std::fs::write(dir.join(ROOTFS), b"rootfs-bytes").unwrap();
+		std::fs::write(dir.join(ROOTFS), b"rootfs-bytes".repeat(1000)).unwrap();
 		std::fs::write(dir.join(SNAPSHOT).join("current-generation"), b"1").unwrap();
 		std::fs::write(dir.join(SNAPSHOT).join("memory.1.bin"), b"memory").unwrap();
 		peer.commit(id, meta(id)).await.unwrap();
 		(data, peer)
 	}
 
+	fn empty_store() -> (tempfile::TempDir, ArtifactStore) {
+		let dir = tempfile::tempdir().unwrap();
+		let store =
+			ArtifactStore::new(dir.path(), host(), "s".into(), reqwest::Client::new()).unwrap();
+		(dir, store)
+	}
+
+	/// Nothing but complete builds in the store (no staging leftovers).
+	fn assert_no_staging(data: &Path) {
+		let hidden: Vec<_> = std::fs::read_dir(data.join("builds"))
+			.unwrap()
+			.map(|e| e.unwrap().file_name().into_string().unwrap())
+			.filter(|name| name.starts_with('.'))
+			.collect();
+		assert!(hidden.is_empty(), "staging dirs cleaned up: {hidden:?}");
+	}
+
 	#[tokio::test]
 	async fn peer_fetch_verifies_installs_and_skips_incompatible_snapshots() {
 		let (_peer_dir, peer) = peer_with_build("b1").await;
-		let url = serve_peer(peer, false).await;
+		let url = serve_peer(peer, Peer::Current).await.url;
 
-		let local_dir = tempfile::tempdir().unwrap();
-		let local =
-			ArtifactStore::new(local_dir.path(), host(), "s".into(), reqwest::Client::new()).unwrap();
+		let (_local_dir, local) = empty_store();
 		let fetched = local
 			.fetch("b1", &["http://127.0.0.1:1".into(), url.clone()])
 			.await
 			.unwrap();
 		assert!(fetched.info.has_snapshot, "same arch/backend/baseline: snapshot reused");
 		assert_eq!(fetched.info.node_id, NodeId(7), "installed info names this node");
-		assert_eq!(std::fs::read(local.rootfs_path("b1").unwrap()).unwrap(), b"rootfs-bytes");
+		assert_eq!(
+			std::fs::read(local.rootfs_path("b1").unwrap()).unwrap(),
+			b"rootfs-bytes".repeat(1000)
+		);
 		assert!(local.local("b1").is_some());
 
 		let other_dir = tempfile::tempdir().unwrap();
@@ -970,20 +1295,183 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn fetch_negotiates_zstd_and_still_reads_old_peers() {
+		let (_peer_dir, peer) = peer_with_build("b1").await;
+		let rootfs = b"rootfs-bytes".repeat(1000);
+		for (mode, encoding) in [(Peer::Current, "zstd"), (Peer::Old, "")] {
+			let fake = serve_peer(peer.clone(), mode).await;
+			let (_local_dir, local) = empty_store();
+			local.fetch("b1", &[fake.url]).await.unwrap();
+			assert_eq!(std::fs::read(local.rootfs_path("b1").unwrap()).unwrap(), rootfs);
+			let encodings = fake.encodings.lock().clone();
+			assert_eq!(encodings.len(), 4, "meta, rootfs, snapshot files");
+			assert!(encodings.iter().all(|e| e == encoding), "{encodings:?}");
+			let sent = fake.served.lock()[ROOTFS];
+			if mode == Peer::Current {
+				assert!(sent * 10 < rootfs.len() as u64, "compressed on the wire: {sent}");
+			} else {
+				assert_eq!(sent, rootfs.len() as u64, "old peer sends the extents as they are");
+			}
+		}
+	}
+
+	#[tokio::test]
 	async fn tampered_peer_file_is_rejected_and_nothing_is_installed() {
 		let (_peer_dir, peer) = peer_with_build("b2").await;
-		let url = serve_peer(peer, true).await;
-		let local_dir = tempfile::tempdir().unwrap();
-		let local =
-			ArtifactStore::new(local_dir.path(), host(), "s".into(), reqwest::Client::new()).unwrap();
-		let error = local.fetch("b2", &[url]).await.unwrap_err();
-		assert!(format!("{error:#}").contains("digest mismatch"), "{error:#}");
-		assert!(!local.build_dir("b2").unwrap().exists());
-		let leftovers: Vec<_> = std::fs::read_dir(local_dir.path().join("builds"))
-			.unwrap()
-			.collect();
-		assert!(leftovers.is_empty(), "staging dir cleaned up");
+		for (mode, error_text) in
+			[(Peer::TamperPlain, "digest mismatch"), (Peer::TamperCompressed, "rootfs.ext4")]
+		{
+			let url = serve_peer(peer.clone(), mode).await.url;
+			let (local_dir, local) = empty_store();
+			let error = local.fetch("b2", &[url]).await.unwrap_err();
+			assert!(format!("{error:#}").contains(error_text), "{error:#}");
+			assert!(!local.build_dir("b2").unwrap().exists());
+			assert_no_staging(local_dir.path());
+		}
 	}
+
+	/// A 32 MiB raw image with data at 0 and 16 MiB; `dense` allocates the
+	/// zeros between (another hole layout, same content).
+	fn write_raw_image(path: &Path, dense: bool, marker: u8) {
+		let file = std::fs::File::create(path).unwrap();
+		file.set_len(32 << 20).unwrap();
+		if dense {
+			std::os::unix::fs::FileExt::write_all_at(&file, &vec![0; 16 << 20], 0).unwrap();
+		}
+		std::os::unix::fs::FileExt::write_all_at(&file, &[marker; 4096], 0).unwrap();
+		std::os::unix::fs::FileExt::write_all_at(&file, &[9; 4096], 16 << 20).unwrap();
+	}
+
+	/// A store holding the committed raw build `id` (no snapshot).
+	async fn raw_build(store: &ArtifactStore, id: &str, dense: bool, marker: u8) {
+		let dir = store.build_dir(id).unwrap();
+		std::fs::create_dir_all(&dir).unwrap();
+		write_raw_image(&dir.join(ROOTFS), dense, marker);
+		let meta =
+			ArtifactMeta { info: ArtifactInfo { has_snapshot: false, ..info(id) }, ..meta(id) };
+		store.commit(id, meta).await.unwrap();
+	}
+
+	#[tokio::test]
+	async fn overlay_fetch_links_a_held_base_instead_of_downloading_it() {
+		// The peer holds raw build `r` and overlay build `b` stacked on it.
+		let (_peer_dir, peer) = empty_store();
+		raw_build(&peer, "r", true, 7).await;
+		let b = peer.build_dir("b").unwrap();
+		std::fs::create_dir_all(&b).unwrap();
+		std::fs::write(b.join(ROOTFS), b"overlay-bytes").unwrap();
+		std::fs::hard_link(peer.rootfs_path("r").unwrap(), copy::disk_base(&b.join(ROOTFS))).unwrap();
+		let stacked =
+			ArtifactInfo { has_snapshot: false, base_build_id: Some("r".into()), ..info("b") };
+		peer
+			.commit("b", ArtifactMeta { info: stacked, ..meta("b") })
+			.await
+			.unwrap();
+		let base = copy::disk_base(Path::new(ROOTFS))
+			.to_string_lossy()
+			.into_owned();
+
+		// Same content as the peer's `r`, another hole layout: found through
+		// `base_build_id` and compared byte for byte.
+		let fake = serve_peer(peer.clone(), Peer::Current).await;
+		let (_local_dir, local) = empty_store();
+		raw_build(&local, "r", false, 7).await;
+		local
+			.fetch("b", std::slice::from_ref(&fake.url))
+			.await
+			.unwrap();
+		let served = fake.served.lock().clone();
+		assert!(!served.contains_key(&base), "base not requested: {served:?}");
+		assert!(served[ROOTFS] > 0, "the overlay travels");
+		let ino =
+			|path: PathBuf| std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(path).unwrap());
+		assert_eq!(
+			ino(copy::disk_base(&local.rootfs_path("b").unwrap())),
+			ino(local.rootfs_path("r").unwrap()),
+			"the held image is hard-linked"
+		);
+		let installed = local.local("b").unwrap();
+		assert_eq!(installed.base_build_id.as_deref(), Some("r"));
+		assert!(installed.base_bytes > 0 && installed.base_bytes <= installed.bytes);
+
+		// A held `r` with other content is not used: the base is downloaded.
+		let fake = serve_peer(peer.clone(), Peer::Current).await;
+		let (_other_dir, other) = empty_store();
+		raw_build(&other, "r", false, 8).await;
+		other
+			.fetch("b", std::slice::from_ref(&fake.url))
+			.await
+			.unwrap();
+		assert!(fake.served.lock()[&base] > 0, "mismatching base downloaded");
+		assert_eq!(
+			std::fs::read(copy::disk_base(&other.rootfs_path("b").unwrap())).unwrap(),
+			std::fs::read(peer.rootfs_path("r").unwrap()).unwrap()
+		);
+	}
+
+	#[tokio::test]
+	async fn prefetch_runs_once_and_skips_held_builds() {
+		let (_peer_dir, peer) = peer_with_build("b1").await;
+		let url = serve_peer(peer, Peer::Current).await.url;
+		let (_local_dir, local) = empty_store();
+		let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let gate = Arc::new(tokio::sync::Notify::new());
+		let ensure = |calls: Arc<std::sync::atomic::AtomicUsize>, gate: Arc<tokio::sync::Notify>| {
+			let local = local.clone();
+			move |id: String, sources: Vec<String>| async move {
+				calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+				gate.notified().await;
+				local.fetch(&id, &sources).await.map(drop)
+			}
+		};
+		let first = local
+			.prefetch("b1", vec![url.clone()], ensure(calls.clone(), gate.clone()))
+			.unwrap()
+			.expect("queued");
+		let duplicate = local
+			.prefetch("b1", vec![url.clone()], ensure(calls.clone(), gate.clone()))
+			.unwrap();
+		assert!(duplicate.is_none(), "a second request while one runs is a no-op");
+		gate.notify_one();
+		first.await.unwrap();
+		assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+		assert!(local.local("b1").is_some(), "prefetched");
+		let held = local
+			.prefetch("b1", vec![url], ensure(calls.clone(), gate))
+			.unwrap();
+		assert!(held.is_none(), "held builds are not fetched again");
+		assert!(
+			local
+				.prefetch("../x", Vec::new(), |_, _| async { Ok(()) })
+				.is_err()
+		);
+	}
+
+	#[tokio::test]
+	async fn prefetch_skips_builds_that_do_not_fit_on_disk() {
+		let (_peer_dir, peer) = peer_with_build("b1").await;
+		let fake = serve_peer(peer, Peer::HugeManifest).await;
+		let (_local_dir, local) = empty_store();
+		let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let ensure = |calls: Arc<std::sync::atomic::AtomicUsize>| {
+			move |_: String, _: Vec<String>| async move {
+				calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+				Ok(())
+			}
+		};
+		let task = local
+			.prefetch("b1", vec![fake.url.clone()], ensure(calls.clone()))
+			.unwrap()
+			.expect("queued");
+		task.await.unwrap();
+		assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "skipped before fetching");
+		assert!(fake.served.lock().is_empty(), "no file requested");
+		assert!(local.local("b1").is_none());
+		let again = local.prefetch("b1", vec![fake.url], ensure(calls)).unwrap();
+		assert!(again.is_some(), "a skipped prefetch can be requested again");
+		again.unwrap().await.unwrap();
+	}
+
 	#[test]
 	fn ids_and_paths_cannot_escape() {
 		let data = tempfile::tempdir().unwrap();

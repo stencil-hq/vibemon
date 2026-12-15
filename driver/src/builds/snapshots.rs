@@ -150,6 +150,7 @@ pub async fn finish_snapshot(
 		.finish_build_ready(&target.build_id, artifact)
 		.await?
 	{
+		super::artifacts::spawn_prefetch_new_build(state, artifact);
 		Ok(())
 	} else {
 		Err(ApiError::conflict(format!(

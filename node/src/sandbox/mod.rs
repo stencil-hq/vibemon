@@ -37,7 +37,7 @@ use crate::{
 	},
 	artifacts::{
 		self, ArtifactMeta,
-		copy::{clone_disk, link_disk_base, move_disk, remove_disk},
+		copy::{clone_disk, disk_base, link_disk_base, move_disk, remove_disk},
 	},
 	build::{Builder, ServiceLog, start_service, steps::BuildContext},
 	egress::{Egress, EgressNet},
@@ -2007,10 +2007,20 @@ impl SandboxManager {
 		// The source build's defaults, boot init, start/ready commands and
 		// agent carry over: cold boots and snapshot regeneration start the
 		// snapshot's service like the source's.
+		// An overlay capture sits on the raw image the source's sandbox disk
+		// does: the source's own base, or the source itself when raw.
+		let base_build_id = disk_base(&rootfs_copy).is_file().then(|| {
+			source
+				.info
+				.base_build_id
+				.clone()
+				.unwrap_or_else(|| source.info.build_id.clone())
+		});
 		let build = ArtifactMeta {
 			info: ArtifactInfo {
 				build_id: req.build_id.clone(),
 				bytes: 0,
+				base_build_id,
 				envd_version: meta.envd_version.clone(),
 				vcpus: meta.vcpus,
 				memory_mb: meta.memory_mb,

@@ -338,6 +338,7 @@ async fn poll_once(
 					.map_err(|e| anyhow::anyhow!(e.message))?;
 				if state.store.finish_build_ready(build_id, &artifact).await? {
 					tracing::info!(build = build_id, node = %node_id, "build ready");
+					artifacts::spawn_prefetch_new_build(state, &artifact);
 				}
 				Ok(Progress::Done)
 			},

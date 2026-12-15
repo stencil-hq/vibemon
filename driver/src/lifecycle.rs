@@ -396,13 +396,34 @@ async fn launch_locked(state: &AppState, plan: &Plan) -> ApiResult<SandboxRef> {
 		memory_mb:            plan.artifact.memory_mb,
 		envd_version:         plan.artifact.envd_version.clone(),
 	};
+	let members = state.node_members();
+	let mut artifacts = artifact_locations(&plan.sources);
+	// Copies prefetched since the last recorded holder show in gossip only.
+	for node_id in builds::cached_holders(&members, &plan.build_id) {
+		if !artifacts.iter().any(|a| a.node_id == node_id) {
+			artifacts.push(ArtifactLocation {
+				node_id,
+				backend: plan.artifact.backend.clone(),
+				cpu_baseline: plan.artifact.cpu_baseline.clone(),
+				has_snapshot: plan.artifact.has_snapshot,
+			});
+		}
+	}
+	let fetch = builds::fetch_cost(state, &plan.artifact, &members).await?;
+	if plan.artifact.bytes > scheduler::LARGE_FETCH_BYTES {
+		// Nodes this create skips for the size get the build copied meanwhile.
+		let holders: Vec<NodeId> = artifacts.iter().map(|a| a.node_id).collect();
+		let statuses = scheduler::load_statuses(kv).await?;
+		builds::request_prefetches(state, &plan.artifact, &holders, &fetch, &members, &statuses);
+	}
 	let mut placement = PlacementRequest {
 		vcpus: plan.artifact.vcpus,
 		memory_mb: plan.artifact.memory_mb,
 		arch: plan.artifact.arch.clone(),
 		features: sandbox_features(&plan.policy, &plan.volume_mounts),
 		pinned: plan.pinned,
-		artifacts: artifact_locations(&plan.sources),
+		artifacts,
+		fetch,
 		gpus: plan.gpus,
 		..PlacementRequest::default()
 	};

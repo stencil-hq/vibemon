@@ -29,20 +29,20 @@ Flag reference: [`vmon serve` options](../reference/serve.md#object-store-and-vo
 
 | Path | Contents | Lifetime |
 |---|---|---|
-| `builds/<buildID>/` | `rootfs.ext4` (raw ext4 base), `snapshot/` (VMM memory snapshot with `startCmd` running), `meta.json`, `manifest.json`, `build.log`, `console-*.log` | Until the template is deleted and no running or paused sandbox uses it. A failed or cancelled build, or one cut off by a node restart, keeps only its logs |
-| `cache/steps/<layerKey>/` | `rootfs.ext4` and `layer.json` of a cached build layer | At most 48 layers within `--step-cache-mb` (default 10% of the data directory's filesystem); least recently used evicted first |
+| `builds/<buildID>/` | `rootfs.ext4` (raw ext4 image; for a `fromTemplate` or snapshot build an overlay plus `rootfs.ext4.base`, a hard link to the raw image it sits on), `snapshot/` (VMM memory snapshot with `startCmd` running), `meta.json`, `manifest.json`, `build.log`, `console-*.log` | Until the template is deleted and no running or paused sandbox uses it. A failed or cancelled build, or one cut off by a node restart, keeps only its logs |
+| `cache/steps/<layerKey>/` | `rootfs.ext4` (with `rootfs.ext4.base` for an overlay, not counted against the limit) and `layer.json` of a cached build layer | At most 48 layers within `--step-cache-mb` (default 10% of the data directory's filesystem); least recently used evicted first |
 | `sandboxes/<id>/` | `rootfs.img` + `rootfs.img.base`, `console.log`, `console.vmm.log`, `metrics.jsonl`, `meta.json` (0600), `snap/`, `net-policy.json` (user-net) | `console.log` and `metrics.jsonl` stay 7 days after the sandbox ends, then the directory is deleted |
 | `paused/<id>/` | `snapshot/` (+ `base/` for a delta), `rootfs.img` + `rootfs.img.base`, `boot-init.json` (the template's kernel `init=`, so a cold resume never needs the template on this node), `committed` | Until the next pause or kill |
 | `paused/<id>.upload/` | Staging of a running object-store upload | Transient |
 
-Other nodes fetch a build's artifacts from a node that holds it when they first create a sandbox from it; transfers send only data extents, so destinations stay sparse.
+Other nodes fetch a build's artifacts from a node that holds it when they first create a sandbox from it, or ahead of time in the background for large templates; transfers send only data extents, zstd-compressed between nodes that support it, so destinations stay sparse. When the build is an overlay over a raw image the node already holds (a stacked `fromTemplate` build), that image is hard-linked instead of transferred, so only the overlay travels.
 
 ## Sandbox disks
 
 A sandbox disk is a block-level copy-on-write overlay over the template's raw rootfs, independent of the host filesystem:
 
 - `rootfs.img` is a sparse overlay: written 4 KiB clusters live at their own offset, everything else is read from the base. An allocation bitmap and footer sit past the disk end.
-- `rootfs.img.base` is a hard link to the template's `rootfs.ext4`. Bases are never written. The link count keeps a base alive after its template is deleted.
+- `rootfs.img.base` is a hard link to the template's raw `rootfs.ext4` (or, for a template that is itself an overlay, to its `rootfs.ext4.base`). Bases are never written. The link count keeps a base alive after its template is deleted.
 - An overlay of an overlay (resume, creates from snapshot templates) clones the source's data and bitmap onto the same raw base, so chains never form. Clones reflink when the filesystem supports it (XFS, btrfs on Linux; `fclonefileat` on macOS), else copy only the written extents.
 - Guest flushes skip the host fsync (the disk is private to its VMM). The node fdatasyncs a paused disk before marking the pause durable.
 

@@ -547,7 +547,20 @@ pub struct ArtifactInfo {
 	pub backend:         String,
 	pub cpu_baseline:    String,
 	pub has_snapshot:    bool,
+	/// Allocated bytes of the build directory, including a hard-linked
+	/// overlay base (`rootfs.ext4.base`).
 	pub bytes:           u64,
+	/// Build whose raw rootfs image is this build's overlay base
+	/// (`rootfs.ext4.base`): the root ancestor of a `fromTemplate` stack or
+	/// the template of a snapshot build. `None` for a raw rootfs (and in
+	/// records of nodes predating stacked builds). A node that holds this
+	/// build, or any build with the same `base_build_id`, holds the base.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub base_build_id:   Option<String>,
+	/// Allocated bytes of the overlay base, counted in `bytes` (0 without
+	/// one): a node holding the base transfers only `bytes - base_bytes`.
+	#[serde(default)]
+	pub base_bytes:      u64,
 	pub envd_version:    String,
 	pub vcpus:           u32,
 	pub memory_mb:       u64,
@@ -557,6 +570,20 @@ pub struct ArtifactInfo {
 	pub default_user:    String,
 	pub default_workdir: Option<String>,
 	pub env:             BTreeMap<String, String>,
+}
+
+/// `POST /artifacts/{buildId}/prefetch`: copy a build's artifacts to this
+/// node in the background (202).
+///
+/// The node skips builds it holds, a build already queued, and builds that
+/// would leave less than a headroom of free disk; nodes predating the route
+/// answer 404.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrefetchArtifact {
+	/// Cluster URLs (`Cluster::cluster_url`) of nodes holding the build,
+	/// best first.
+	pub sources: Vec<String>,
 }
 
 /// `GET /artifacts/{buildId}/manifest`.

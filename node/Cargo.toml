@@ -46,6 +46,7 @@ uuid.workspace = true
 vmon-agent.workspace = true
 vmon-cluster.workspace = true
 webpki-roots = "1"
+zstd = "0.14"
 vmon-cloud.workspace = true
 vmm = { path = "../vmm" }
 

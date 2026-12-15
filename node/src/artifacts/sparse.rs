@@ -9,12 +9,12 @@
 
 use std::{
 	fs::File,
-	io::{self, Read, Seek, SeekFrom},
+	io::{self, Read, Seek, SeekFrom, Write},
 	path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use futures::{Stream, StreamExt};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
@@ -227,36 +227,166 @@ pub fn validate(file: &ArtifactFile) -> Result<()> {
 	Ok(())
 }
 
+/// zstd level of compressed artifact transfers: hundreds of MB/s per core,
+/// well above the links between nodes, with most of the ratio of higher
+/// levels on binaries and filesystem images.
+pub const ZSTD_LEVEL: i32 = 3;
+
+type ChunkSender = tokio::sync::mpsc::Sender<io::Result<Bytes>>;
+
 /// Streams the bytes of `extents` of `path`, in order, from a blocking reader
 /// task. Must be called inside a tokio runtime.
 pub fn read_extents(
 	path: PathBuf,
 	extents: Vec<[u64; 2]>,
 ) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
-	let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Bytes>>(4);
-	tokio::task::spawn_blocking(move || {
-		let result = (|| -> io::Result<()> {
-			let mut file = File::open(&path)?;
-			for [offset, len] in extents {
-				file.seek(SeekFrom::Start(offset))?;
-				let mut left = len;
-				while left > 0 {
-					let want = usize::try_from(left).unwrap_or(usize::MAX).min(CHUNK);
-					let mut buf = vec![0u8; want];
-					file.read_exact(&mut buf)?;
-					left -= want as u64;
-					if tx.blocking_send(Ok(Bytes::from(buf))).is_err() {
-						return Ok(());
-					}
+	blocking_stream(move |tx| {
+		let mut file = File::open(&path)?;
+		for [offset, len] in extents {
+			file.seek(SeekFrom::Start(offset))?;
+			let mut left = len;
+			while left > 0 {
+				let want = usize::try_from(left).unwrap_or(usize::MAX).min(CHUNK);
+				let mut buf = vec![0u8; want];
+				file.read_exact(&mut buf)?;
+				left -= want as u64;
+				if tx.blocking_send(Ok(Bytes::from(buf))).is_err() {
+					return Ok(());
 				}
 			}
-			Ok(())
-		})();
-		if let Err(error) = result {
+		}
+		Ok(())
+	})
+}
+
+/// [`read_extents`] as one zstd frame (level [`ZSTD_LEVEL`], with a content
+/// checksum), compressed on the blocking reader task: the body of a
+/// `Content-Encoding: zstd` response.
+pub fn read_extents_zstd(
+	path: PathBuf,
+	extents: Vec<[u64; 2]>,
+) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
+	blocking_stream(move |tx| {
+		let mut file = File::open(&path)?;
+		let sink = ChannelWriter { tx: tx.clone(), buf: Vec::with_capacity(CHUNK) };
+		let mut encoder = zstd::stream::write::Encoder::new(sink, ZSTD_LEVEL)?;
+		encoder.include_checksum(true)?;
+		let mut buf = vec![0u8; CHUNK];
+		for extent in extents {
+			let mut written = Ok(());
+			read_range(&mut file, extent, &mut buf, |chunk| {
+				written = encoder.write_all(chunk);
+				written.is_ok()
+			})?;
+			written?;
+		}
+		encoder.finish()?.flush()
+	})
+}
+
+/// Runs `produce` on a blocking task, streaming what it sends; an error it
+/// returns ends the stream as its last item.
+fn blocking_stream(
+	produce: impl FnOnce(&ChunkSender) -> io::Result<()> + Send + 'static,
+) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
+	let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Bytes>>(4);
+	tokio::task::spawn_blocking(move || {
+		if let Err(error) = produce(&tx) {
 			let _ = tx.blocking_send(Err(error));
 		}
 	});
 	futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) })
+}
+
+/// Collects written bytes into [`CHUNK`]-sized stream items.
+struct ChannelWriter {
+	tx:  ChunkSender,
+	buf: Vec<u8>,
+}
+
+impl ChannelWriter {
+	fn send(&mut self) -> io::Result<()> {
+		let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(CHUNK));
+		self
+			.tx
+			.blocking_send(Ok(Bytes::from(chunk)))
+			.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "artifact stream receiver gone"))
+	}
+}
+
+impl Write for ChannelWriter {
+	fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+		self.buf.extend_from_slice(data);
+		if self.buf.len() >= CHUNK {
+			self.send()?;
+		}
+		Ok(data.len())
+	}
+
+	fn flush(&mut self) -> io::Result<()> {
+		if self.buf.is_empty() {
+			Ok(())
+		} else {
+			self.send()
+		}
+	}
+}
+
+/// Decompresses a zstd body (`Content-Encoding: zstd`) into chunks of at
+/// most [`CHUNK`] bytes. Rejects corrupt input (including a failed content
+/// checksum) and a body that ends inside a frame.
+pub fn zstd_decode<S>(input: S) -> impl Stream<Item = Result<Bytes>>
+where
+	S: Stream<Item = Result<Bytes>> + Unpin,
+{
+	struct State<S> {
+		input:      S,
+		decoder:    zstd::stream::raw::Decoder<'static>,
+		pending:    Bytes,
+		/// The last call filled the output: the decoder may hold more.
+		draining:   bool,
+		frame_done: bool,
+	}
+	let state = zstd::stream::raw::Decoder::new().map(|decoder| State {
+		input,
+		decoder,
+		pending: Bytes::new(),
+		draining: false,
+		frame_done: false,
+	});
+	futures::stream::try_unfold(state, |state| async move {
+		let mut state = state.context("creating a zstd decoder")?;
+		let mut out = vec![0u8; CHUNK];
+		loop {
+			if state.pending.is_empty() && !state.draining {
+				match state.input.next().await {
+					Some(chunk) => {
+						state.pending = chunk?;
+						continue;
+					},
+					None if state.frame_done => return Ok(None),
+					None => bail!("compressed stream ends inside a zstd frame"),
+				}
+			}
+			use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
+			let mut input = InBuffer::around(&state.pending);
+			let mut output = OutBuffer::around(out.as_mut_slice());
+			let hint = state
+				.decoder
+				.run(&mut input, &mut output)
+				.context("decompressing a zstd stream")?;
+			let (read, written) = (input.pos(), output.pos());
+			state.pending.advance(read);
+			state.draining = written == out.len();
+			if read > 0 || written > 0 {
+				state.frame_done = hint == 0;
+			}
+			if written > 0 {
+				out.truncate(written);
+				return Ok(Some((Bytes::from(out), Ok(state))));
+			}
+		}
+	})
 }
 
 /// Writes the extent bytes of `file` (as produced by [`read_extents`]) into a
@@ -496,5 +626,56 @@ mod tests {
 		assert!(format!("{error:#}").contains("more than the extents"), "{error:#}");
 		let leftovers = std::fs::read_dir(dst_dir.path()).unwrap().count();
 		assert_eq!(leftovers, 1, "only the installed file remains");
+	}
+
+	async fn collect(stream: impl Stream<Item = Result<Bytes>>) -> Result<Vec<u8>> {
+		let mut stream = std::pin::pin!(stream);
+		let mut out = Vec::new();
+		while let Some(chunk) = stream.next().await {
+			out.extend_from_slice(&chunk?);
+		}
+		Ok(out)
+	}
+
+	/// `bytes` as a stream of `piece`-sized chunks.
+	fn pieces(bytes: &[u8], piece: usize) -> impl Stream<Item = Result<Bytes>> + Unpin + use<> {
+		let chunks: Vec<Result<Bytes>> = bytes
+			.chunks(piece)
+			.map(|c| Ok(Bytes::copy_from_slice(c)))
+			.collect();
+		futures::stream::iter(chunks)
+	}
+
+	#[tokio::test]
+	async fn zstd_round_trip_rejects_corrupt_and_truncated_streams() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = sparse_file(dir.path());
+		// The whole 64 MiB (holes read as zeros): one small input chunk
+		// inflates to many output chunks.
+		for extents in [describe(dir.path(), "rootfs.ext4").unwrap().extents, vec![[0, 64 * MIB]]] {
+			let plain = collect(read_extents(path.clone(), extents.clone()).map(|c| Ok(c?)))
+				.await
+				.unwrap();
+			let compressed = collect(read_extents_zstd(path.clone(), extents).map(|c| Ok(c?)))
+				.await
+				.unwrap();
+			assert!(compressed.len() * 50 < plain.len(), "{} -> {}", plain.len(), compressed.len());
+			for piece in [7, 64 << 10, compressed.len()] {
+				let decoded = collect(zstd_decode(pieces(&compressed, piece)))
+					.await
+					.unwrap();
+				assert!(decoded == plain, "piece {piece}: round trip");
+			}
+
+			let mut corrupt = compressed.clone();
+			let middle = corrupt.len() / 2;
+			corrupt[middle] ^= 0x5a;
+			assert!(collect(zstd_decode(pieces(&corrupt, 4096))).await.is_err(), "corrupt input");
+			let truncated = &compressed[..compressed.len() - 3];
+			let error = collect(zstd_decode(pieces(truncated, 4096)))
+				.await
+				.unwrap_err();
+			assert!(format!("{error:#}").contains("inside a zstd frame"), "{error:#}");
+		}
 	}
 }

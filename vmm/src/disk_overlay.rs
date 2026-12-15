@@ -296,6 +296,18 @@ impl Overlay {
 		self.footer.disk_size
 	}
 
+	/// Bytes of the disk the overlay holds (written clusters), whatever the
+	/// host filesystem allocates for the file.
+	pub fn written_bytes(&self) -> u64 {
+		let clusters: u64 = self
+			.bitmap
+			.words
+			.iter()
+			.map(|word| u64::from(word.count_ones()))
+			.sum();
+		(clusters * CLUSTER_SIZE).min(self.disk_size())
+	}
+
 	/// The overlay file (written clusters).
 	pub const fn file(&self) -> &File {
 		&self.file
@@ -929,6 +941,7 @@ mod tests {
 		assert_eq!(fs::read(&base).expect("reread base"), pristine, "base stays pristine");
 		let reopened = Overlay::open(&dest, true).expect("reopen");
 		assert_eq!(read_all(&reopened), expect, "bitmap persisted on drop");
+		assert_eq!(reopened.written_bytes(), 4 * CLUSTER_SIZE, "clusters 1 and 3..=5");
 		drop(reopened);
 
 		let flat = dir.join("flat.img");

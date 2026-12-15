@@ -2,8 +2,10 @@
 //!
 //! Filter alive node members by admin status, features, architecture (plus
 //! backend and CPU baseline when memory must restore), assignable GPUs, and
-//! capacity (vCPUs, memory, disk, free GPUs), score the survivors, and pick
-//! one with power-of-two-choices.
+//! capacity (vCPUs, memory, disk, free GPUs), drop peers that would copy a
+//! large build while a holder has room, score the survivors, and pick one
+//! with power-of-two-choices. [`prefetch_targets`] picks the peers that get
+//! such builds copied in the background instead.
 //!
 //! The filtering and scoring functions are pure so they can be unit-tested;
 //! [`Scheduler`] keeps the driver-local counters (in-flight creates, their
@@ -38,6 +40,17 @@ pub const MIN_FREE_DISK_MB: u64 = 512;
 pub const NOMINAL_SANDBOX_MEMORY_MB: u64 = 512;
 /// Placement attempts per create before giving up (§9.3).
 pub const MAX_ATTEMPTS: usize = 3;
+/// Largest artifact copy (8 GiB, minutes over a WAN link) a create may wait on.
+///
+/// A node lacking the build that would copy more is not eligible while a
+/// holder can take the sandbox; it gets the build prefetched in the
+/// background instead ([`prefetch_targets`]). With no holder able to take
+/// it, the node stays eligible and copies the build during the create.
+pub const LARGE_FETCH_BYTES: u64 = 8 << 30;
+/// Free disk a prefetch target keeps beyond the bytes it copies.
+pub const PREFETCH_DISK_MARGIN_MB: u64 = 4096;
+/// How long a node is not asked again to prefetch the same build.
+pub const PREFETCH_REPEAT: Duration = Duration::from_secs(600);
 
 /// Score added when the node already holds the build's artifacts, at full
 /// strength while the node is empty and fading with its headroom
@@ -107,6 +120,33 @@ pub struct ArtifactLocation {
 	pub has_snapshot: bool,
 }
 
+/// Artifact bytes a node lacking a build copies before booting it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FetchCost {
+	/// The whole build (the holders' `ArtifactInfo.bytes`); 0 = unknown.
+	pub bytes:         u64,
+	/// Nodes holding the raw base image the build's rootfs overlays: they
+	/// copy only [`Self::overlay_bytes`].
+	pub base_holders:  Vec<NodeId>,
+	pub overlay_bytes: u64,
+}
+
+impl FetchCost {
+	/// Bytes `node` copies when it does not hold the build.
+	pub fn for_node(&self, node: NodeId) -> u64 {
+		if self.base_holders.contains(&node) {
+			self.overlay_bytes
+		} else {
+			self.bytes
+		}
+	}
+
+	/// Whether `node` would copy more than [`LARGE_FETCH_BYTES`].
+	pub fn large_for(&self, node: NodeId) -> bool {
+		self.for_node(node) > LARGE_FETCH_BYTES
+	}
+}
+
 /// What a sandbox needs from a node.
 #[derive(Clone, Debug, Default)]
 pub struct PlacementRequest {
@@ -124,6 +164,8 @@ pub struct PlacementRequest {
 	pub pinned:       Option<NodeId>,
 	/// Nodes holding the build's artifacts.
 	pub artifacts:    Vec<ArtifactLocation>,
+	/// What the other nodes would copy (default: nothing, no size rule).
+	pub fetch:        FetchCost,
 	/// Nodes already tried for this create.
 	pub excluded:     Vec<NodeId>,
 	/// Whole GPUs (or vGPU VFs) passed through; such sandboxes always cold
@@ -158,10 +200,13 @@ const SETTLE: Duration = Duration::from_secs(12);
 /// Driver-local placement counters, shared through `AppState::scheduler`.
 #[derive(Debug, Default)]
 pub struct Scheduler {
-	counters: Mutex<HashMap<NodeId, NodeCounters>>,
+	counters:   Mutex<HashMap<NodeId, NodeCounters>>,
 	/// Placements made here that the nodes' gossiped capacity may not show
 	/// yet: when to stop counting each, its node, vCPUs and memory (MiB).
-	holds:    Mutex<Vec<(Instant, NodeId, u32, u64)>>,
+	holds:      Mutex<Vec<(Instant, NodeId, u32, u64)>>,
+	/// Prefetches asked of nodes: until when not to ask again, per build and
+	/// node.
+	prefetches: Mutex<HashMap<(String, NodeId), Instant>>,
 }
 
 /// Create counters for one node.
@@ -222,6 +267,23 @@ impl Scheduler {
 			.holds
 			.lock()
 			.push((Instant::now() + SETTLE, node, req.vcpus, req.memory_mb));
+	}
+
+	/// Claims asking `node` to prefetch `build_id`: false when it was asked
+	/// within [`PREFETCH_REPEAT`].
+	pub fn claim_prefetch(&self, build_id: &str, node: NodeId) -> bool {
+		self.claim_prefetch_at(build_id, node, Instant::now())
+	}
+
+	fn claim_prefetch_at(&self, build_id: &str, node: NodeId, now: Instant) -> bool {
+		let mut prefetches = self.prefetches.lock();
+		prefetches.retain(|_, until| *until > now);
+		let key = (build_id.to_owned(), node);
+		if prefetches.contains_key(&key) {
+			return false;
+		}
+		prefetches.insert(key, now + PREFETCH_REPEAT);
+		true
 	}
 
 	/// Counters for one node.
@@ -348,6 +410,11 @@ impl Drop for InflightGuard<'_> {
 /// A GPU request needs a node with at least that many assignable GPUs
 /// (`NoCompatibleNode` otherwise) of which enough are free once this driver's
 /// in-flight GPU creates are subtracted (`NoCapacity` otherwise).
+///
+/// When a holder of the build passes every filter, nodes that would copy
+/// more than [`LARGE_FETCH_BYTES`] of it ([`PlacementRequest::fetch`]) are
+/// dropped: the create never waits on a large download while a copy can
+/// serve it.
 pub fn eligible<S: BuildHasher>(
 	members: &[(NodeId, MemberMeta)],
 	statuses: &HashMap<NodeId, NodeStatus, S>,
@@ -423,6 +490,9 @@ pub fn eligible<S: BuildHasher>(
 		score = f64::from(counters.inflight).mul_add(-INFLIGHT_PENALTY, score);
 		out.push(Candidate { node_id: *id, score });
 	}
+	if out.iter().any(|c| artifact_nodes.contains(&c.node_id)) {
+		out.retain(|c| artifact_nodes.contains(&c.node_id) || !req.fetch.large_for(c.node_id));
+	}
 	if out.is_empty() {
 		return Err(if compatible {
 			Unplaceable::NoCapacity
@@ -432,6 +502,40 @@ pub fn eligible<S: BuildHasher>(
 	}
 	out.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.node_id.cmp(&b.node_id)));
 	Ok(out)
+}
+
+/// Nodes to copy a build to ahead of any create, sorted by id.
+///
+/// Ready, non-draining node members of the build's `arch` (empty = any) that
+/// are not `holders`, would copy more than [`LARGE_FETCH_BYTES`] at create
+/// time, and advertise free disk for the copy plus
+/// [`PREFETCH_DISK_MARGIN_MB`].
+pub fn prefetch_targets<S: BuildHasher>(
+	members: &[(NodeId, MemberMeta)],
+	statuses: &HashMap<NodeId, NodeStatus, S>,
+	arch: &str,
+	holders: &[NodeId],
+	fetch: &FetchCost,
+) -> Vec<NodeId> {
+	let mut out: Vec<NodeId> = members
+		.iter()
+		.filter(|(id, meta)| {
+			let Some(cap) = meta.node.as_ref() else {
+				return false;
+			};
+			let bytes = fetch.for_node(*id);
+			meta.roles.node
+				&& !holders.contains(id)
+				&& !cap.draining
+				&& statuses.get(id).copied().unwrap_or_default() == NodeStatus::Ready
+				&& (arch.is_empty() || cap.arch == arch)
+				&& bytes > LARGE_FETCH_BYTES
+				&& cap.disk_free_mb.saturating_sub(PREFETCH_DISK_MARGIN_MB) >= bytes.div_ceil(1 << 20)
+		})
+		.map(|(id, _)| *id)
+		.collect();
+	out.sort_unstable();
+	out
 }
 
 /// GPUs of a node matching `filter`.
@@ -822,6 +926,87 @@ mod tests {
 				.mul_add(-room, ranked[0].score - ranked[1].score)
 				.abs() < 1e-9
 		);
+	}
+
+	/// A request for a build held by node 1 that copies `gib` GiB elsewhere.
+	fn held_by_one(gib: u64) -> PlacementRequest {
+		let mut r = req();
+		r.artifacts = vec![ArtifactLocation {
+			node_id:      NodeId(1),
+			backend:      "hvf".into(),
+			cpu_baseline: "m4".into(),
+			has_snapshot: false,
+		}];
+		r.fetch = FetchCost { bytes: gib << 30, ..FetchCost::default() };
+		r
+	}
+
+	#[test]
+	fn a_large_build_stays_on_holders_with_room() {
+		let members = vec![node(1, |c| c.vcpus_used = 24), node(2, |_| {}), node(3, |_| {})];
+		let large = held_by_one(110);
+		assert_eq!(ids(&eligible(&members, &HashMap::new(), &large, none).unwrap()), vec![1]);
+		// Within the threshold nothing changes: the idle peers outrank the
+		// loaded holder.
+		let small = held_by_one(8);
+		assert_eq!(ids(&eligible(&members, &HashMap::new(), &small, none).unwrap()), vec![2, 3, 1]);
+		// A peer holding the raw base copies only the overlay.
+		let mut stacked = held_by_one(110);
+		stacked.fetch.base_holders = vec![NodeId(3)];
+		stacked.fetch.overlay_bytes = 2 << 30;
+		assert_eq!(ids(&eligible(&members, &HashMap::new(), &stacked, none).unwrap()), vec![3, 1]);
+	}
+
+	#[test]
+	fn a_large_build_spills_to_peers_once_no_holder_can_take_it() {
+		let large = held_by_one(110);
+		// The holder is past its vCPU admission ceiling (4 × 8)...
+		let full = vec![node(1, |c| c.vcpus_used = 31), node(2, |_| {})];
+		assert_eq!(ids(&eligible(&full, &HashMap::new(), &large, none).unwrap()), vec![2]);
+		// ...draining...
+		let draining = vec![node(1, |c| c.draining = true), node(2, |_| {})];
+		assert_eq!(ids(&eligible(&draining, &HashMap::new(), &large, none).unwrap()), vec![2]);
+		// ...or gone: the peer copies the build during the create.
+		assert_eq!(ids(&eligible(&[node(2, |_| {})], &HashMap::new(), &large, none).unwrap()), vec![
+			2
+		]);
+	}
+
+	#[test]
+	fn prefetch_targets_are_compatible_non_holders_with_disk_for_the_copy() {
+		let members = vec![
+			node(1, |_| {}),
+			node(2, |_| {}),
+			node(3, |c| c.arch = "x86_64".into()),
+			node(4, |c| c.draining = true),
+			node(5, |c| c.disk_free_mb = 20_000),
+			node(6, |_| {}),
+			node(7, |c| c.disk_free_mb = 24 * 1024),
+		];
+		let statuses = HashMap::from([(NodeId(6), NodeStatus::Unhealthy)]);
+		let holders = [NodeId(1)];
+		let fetch = FetchCost { bytes: 20 << 30, ..FetchCost::default() };
+		// 20 GiB + the 4 GiB margin fit node 7 exactly, not node 5.
+		assert_eq!(prefetch_targets(&members, &statuses, "aarch64", &holders, &fetch), [
+			NodeId(2),
+			NodeId(7)
+		]);
+		let small = FetchCost { bytes: 8 << 30, ..FetchCost::default() };
+		assert_eq!(prefetch_targets(&members, &statuses, "aarch64", &holders, &small), []);
+		// Holding the base leaves a small overlay: no prefetch needed.
+		let stacked = FetchCost { base_holders: vec![NodeId(2)], overlay_bytes: 1 << 30, ..fetch };
+		assert_eq!(prefetch_targets(&members, &statuses, "aarch64", &holders, &stacked), [NodeId(7)]);
+	}
+
+	#[test]
+	fn a_node_is_asked_to_prefetch_a_build_once_per_window() {
+		let s = Scheduler::default();
+		let now = Instant::now();
+		assert!(s.claim_prefetch_at("b1", NodeId(2), now));
+		assert!(!s.claim_prefetch_at("b1", NodeId(2), now + Duration::from_secs(60)));
+		assert!(s.claim_prefetch_at("b1", NodeId(3), now), "another node");
+		assert!(s.claim_prefetch_at("b2", NodeId(2), now), "another build");
+		assert!(s.claim_prefetch_at("b1", NodeId(2), now + PREFETCH_REPEAT));
 	}
 
 	#[test]

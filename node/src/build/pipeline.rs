@@ -35,7 +35,11 @@ use super::{
 use crate::{
 	api::{ArtifactInfo, BuildBase, GuestInit, StartBuild, TemplateVersion},
 	artifacts::{
-		ArtifactMeta, ArtifactStore, ROOTFS, SNAPSHOT, base_cmdline, copy::materialize_disk,
+		ArtifactMeta, ArtifactStore, ROOTFS, SNAPSHOT, base_cmdline,
+		copy::{
+			disk_size, flatten_disk, is_overlay_disk, materialize_disk, overlay_disk,
+			overlay_in_place, overlay_usage, remove_disk,
+		},
 		kernel_cmdline, now_ms,
 	},
 	client::NodeClient,
@@ -111,8 +115,34 @@ enum Action {
 }
 
 enum BaseSource {
-	Image { image: String, resolved: Box<ResolvedImage> },
-	Template { build_id: String, meta: Box<ArtifactMeta> },
+	Image {
+		image:    String,
+		resolved: Box<ResolvedImage>,
+	},
+	/// `stack`: the rootfs becomes a block overlay over the parent's raw
+	/// image (else a raw copy: the build asks for a larger disk).
+	Template {
+		build_id: String,
+		meta:     Box<ArtifactMeta>,
+		stack:    Option<Stack>,
+	},
+}
+
+/// A `fromTemplate` build stacked on its parent's raw image.
+struct Stack {
+	/// The build whose raw image the overlay's base is (`None`: a parent
+	/// overlay from a node that did not record it).
+	root: Option<String>,
+}
+
+/// Whether a build's overlay holding `overlay_bytes` of data (written
+/// clusters) over a raw base allocating `base_bytes` is stored as a raw image
+/// instead, becoming the root its children stack on. Past this point a child
+/// stacked on the build would carry (and copy between nodes) more data in its
+/// overlay than in the shared base, so the build is a better base than its
+/// own root.
+const fn outgrows_base(overlay_bytes: u64, base_bytes: u64) -> bool {
+	overlay_bytes > base_bytes
 }
 
 /// Kills a build VM (and releases its network) if the build is dropped or
@@ -220,9 +250,40 @@ impl Job {
 				let meta = parent_meta(store, build_id, &sources.parent)
 					.await
 					.map_err(fail(BASE))?;
+				// Growing the filesystem needs host tools on a raw image (and an
+				// overlay cannot be larger than its base): copy instead.
+				let stack = if req.disk_mb > meta.info.disk_mb {
+					log.info(
+						Some(BASE),
+						format!(
+							"Building a raw rootfs: the build's {} MiB disk is larger than the \
+							 template's {} MiB",
+							req.disk_mb, meta.info.disk_mb
+						),
+					);
+					None
+				} else {
+					let src = store.rootfs_path(build_id).map_err(fail(BASE))?;
+					let parent_overlay = is_overlay_disk(&src)
+						.with_context(|| format!("probing {}", src.display()))
+						.map_err(fail(BASE))?;
+					let root = if parent_overlay {
+						meta.info.base_build_id.clone()
+					} else {
+						Some(build_id.clone())
+					};
+					Some(Stack { root })
+				};
+				// Stacked and copied layers differ in kind; keep their caches
+				// apart.
+				let identity = if stack.is_some() {
+					format!("template:{build_id};overlay")
+				} else {
+					format!("template:{build_id}")
+				};
 				(
-					BaseSource::Template { build_id: build_id.clone(), meta: Box::new(meta) },
-					format!("template:{build_id}"),
+					BaseSource::Template { build_id: build_id.clone(), meta: Box::new(meta), stack },
+					identity,
 					format!("[base] FROM TEMPLATE {build_id}"),
 				)
 			},
@@ -293,20 +354,28 @@ impl Job {
 					.map_err(fail(&layers[index].label))?;
 				(ctx, index)
 			},
-			(None, BaseSource::Template { build_id, meta }) => {
+			(None, BaseSource::Template { build_id, meta, stack }) => {
 				log.info(Some(BASE), format!("{} [{}]", layers[0].text, layers[0].key));
 				let src = store.rootfs_path(build_id).map_err(fail(BASE))?;
 				let lock = store.lock(build_id);
 				let _guard = lock.lock().await;
 				let (s, d) = (src.clone(), rootfs.clone());
-				let _ = tokio::fs::remove_file(&d).await;
-				// A snapshot template's rootfs is a block overlay; builds and the
-				// host tools they run need a raw image.
-				tokio::task::spawn_blocking(move || materialize_disk(&s, &d))
-					.await
-					.map_err(|e| anyhow!(e))
-					.and_then(|r| r.context("cloning the base template rootfs"))
-					.map_err(fail(BASE))?;
+				let stacked = stack.is_some();
+				// Stacked: a one-level overlay over the parent's raw image
+				// (hard-linked base). Otherwise a raw copy the host tools that
+				// grow it can work on.
+				tokio::task::spawn_blocking(move || {
+					remove_disk(&d)?;
+					if stacked {
+						overlay_disk(&s, &d)
+					} else {
+						materialize_disk(&s, &d)
+					}
+				})
+				.await
+				.map_err(|e| anyhow!(e))
+				.and_then(|r| r.context("cloning the base template rootfs"))
+				.map_err(fail(BASE))?;
 				refresh_agent = meta.agent_digest != agent_digest;
 				let ctx = BuildContext {
 					user:      meta.info.default_user.clone(),
@@ -497,6 +566,9 @@ impl Job {
 			}
 			log.info(None, format!("Steps finished in {}", format_duration(steps_started.elapsed())));
 		}
+		let base_build_id = reroot_if_outgrown(&rootfs, &base, &log)
+			.await
+			.map_err(fail(FINALIZE))?;
 
 		// Finalize: configure, start/ready, snapshot.
 		let (start_cmd, ready_cmd) = match (&req.start_cmd, &req.ready_cmd, &base) {
@@ -546,6 +618,8 @@ impl Job {
 				cpu_baseline: cfg.cpu_baseline.clone(),
 				has_snapshot: true,
 				bytes: 0,
+				base_build_id,
+				base_bytes: 0,
 				envd_version: cfg.envd_version.clone(),
 				vcpus: req.vcpus,
 				memory_mb: req.memory_mb,
@@ -568,6 +642,43 @@ impl Job {
 		log.push("debug", None, format!("Total build time {}", format_duration(started.elapsed())));
 		Ok(info)
 	}
+}
+
+/// Stores the quiescent rootfs of a stacked build as a raw image when its
+/// overlay [outgrew](outgrows_base) its base. Returns the build whose raw
+/// image the final rootfs stacks on (`None`: raw, or a base of unknown
+/// origin).
+async fn reroot_if_outgrown(
+	rootfs: &Path,
+	base: &BaseSource,
+	log: &BuildLog,
+) -> Result<Option<String>> {
+	let path = rootfs.to_owned();
+	let Some((overlay_bytes, base_bytes)) =
+		tokio::task::spawn_blocking(move || overlay_usage(&path)).await??
+	else {
+		return Ok(None);
+	};
+	if !outgrows_base(overlay_bytes, base_bytes) {
+		return Ok(match base {
+			BaseSource::Template { stack: Some(stack), .. } => stack.root.clone(),
+			_ => None,
+		});
+	}
+	log.info(
+		Some(FINALIZE),
+		format!(
+			"Storing a raw rootfs (new root template): the overlay holds {} MiB of data, more than \
+			 the {} MiB of its base",
+			overlay_bytes >> 20,
+			base_bytes >> 20
+		),
+	);
+	let path = rootfs.to_owned();
+	tokio::task::spawn_blocking(move || flatten_disk(&path))
+		.await?
+		.context("flattening the rootfs")?;
+	Ok(None)
 }
 
 /// Local metadata of a `fromTemplate` parent, fetching it from peers if needed.
@@ -1296,6 +1407,16 @@ pub(super) async fn regenerate_snapshot(
 			meta.info.build_id, host.arch, host.backend
 		),
 	);
+	// Booting writes the disk. A raw image may be the base of other builds'
+	// and sandboxes' overlays and must stay byte-identical to its copies on
+	// other nodes: the boot writes to a new overlay over it instead.
+	let rootfs = builder.inner.store.rootfs_path(&meta.info.build_id)?;
+	if tokio::task::spawn_blocking(move || overlay_in_place(&rootfs))
+		.await?
+		.context("stacking the rootfs on its raw image")?
+	{
+		meta.info.base_build_id = Some(meta.info.build_id.clone());
+	}
 	let ctx = BuildContext::for_artifact(&meta);
 	let started = Instant::now();
 	let params = SnapshotParams {
@@ -1408,12 +1529,20 @@ async fn mkfs(path: &Path, disk_mb: u64) -> Result<()> {
 	.await
 }
 
-/// Grows (never shrinks) an ext4 image to `disk_mb` MiB.
+/// Grows (never shrinks) a raw ext4 image to `disk_mb` MiB. An overlay
+/// cannot grow; stacked builds are never smaller than requested.
 async fn grow_rootfs(path: &Path, disk_mb: u64) -> Result<()> {
 	let target = disk_mb << 20;
-	let len = tokio::fs::metadata(path).await?.len();
+	let owned = path.to_owned();
+	let (overlay, len) = tokio::task::spawn_blocking(move || {
+		Ok::<_, std::io::Error>((is_overlay_disk(&owned)?, disk_size(&owned)?))
+	})
+	.await??;
 	if len >= target {
 		return Ok(());
+	}
+	if overlay {
+		bail!("the {} MiB overlay rootfs cannot grow to {disk_mb} MiB", len >> 20);
 	}
 	// Replays the journal of images captured while mounted; 1 = errors fixed.
 	run_tool("e2fsck", &["-f".as_ref(), "-y".as_ref(), path.as_os_str()], &[0, 1]).await?;
@@ -1427,7 +1556,8 @@ async fn grow_rootfs(path: &Path, disk_mb: u64) -> Result<()> {
 }
 
 async fn disk_mb_of(path: &Path) -> Result<u64> {
-	Ok(tokio::fs::metadata(path).await?.len() >> 20)
+	let path = path.to_owned();
+	Ok(tokio::task::spawn_blocking(move || disk_size(&path)).await?? >> 20)
 }
 
 #[cfg(test)]
