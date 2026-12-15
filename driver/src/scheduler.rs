@@ -7,12 +7,13 @@
 //!
 //! The filtering and scoring functions are pure so they can be unit-tested;
 //! [`Scheduler`] keeps the driver-local counters (in-flight creates, their
-//! GPUs, and create outcomes per node) that feed the score, the GPU filter,
-//! and `GET /nodes`.
+//! GPUs, vCPUs and memory, and create outcomes per node) that feed the score,
+//! the filters, and `GET /nodes`.
 
 use std::{
 	collections::{HashMap, HashSet},
 	hash::BuildHasher,
+	time::{Duration, Instant},
 };
 
 use parking_lot::Mutex;
@@ -147,21 +148,36 @@ pub enum Unplaceable {
 	NoCapacity,
 }
 
+/// How long a placement keeps its vCPUs and memory counted against its node:
+/// through the create and until the node's capacity, which vmon-node
+/// republishes every 5 s and gossip then spreads, includes the sandbox.
+/// Without it a burst of creates (a CI run's jobs) all saw the same stale
+/// capacity and landed on one node.
+const SETTLE: Duration = Duration::from_secs(12);
+
 /// Driver-local placement counters, shared through `AppState::scheduler`.
 #[derive(Debug, Default)]
 pub struct Scheduler {
 	counters: Mutex<HashMap<NodeId, NodeCounters>>,
+	/// Placements made here that the nodes' gossiped capacity may not show
+	/// yet: when to stop counting each, its node, vCPUs and memory (MiB).
+	holds:    Mutex<Vec<(Instant, NodeId, u32, u64)>>,
 }
 
 /// Create counters for one node.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NodeCounters {
-	pub inflight:      u32,
+	pub inflight:          u32,
 	/// GPUs requested by the in-flight creates (not yet visible as held in
 	/// the node's gossip capacity).
-	pub inflight_gpus: u32,
-	pub successes:     u64,
-	pub fails:         u64,
+	pub inflight_gpus:     u32,
+	/// vCPUs of the sandboxes placed here within [`SETTLE`], which the
+	/// node's gossiped capacity may not show yet.
+	pub claimed_vcpus:     u64,
+	/// Memory (MiB) of the same placements.
+	pub claimed_memory_mb: u64,
+	pub successes:         u64,
+	pub fails:             u64,
 }
 
 /// Marks one create as in flight on a node until [`InflightGuard::finish`] or
@@ -183,12 +199,34 @@ pub enum CreateOutcome {
 impl Scheduler {
 	/// Snapshot of every node's counters (GET /nodes and scoring).
 	pub fn counters(&self) -> HashMap<NodeId, NodeCounters> {
-		self.counters.lock().clone()
+		self.counters_at(Instant::now())
+	}
+
+	/// [`Self::counters`] at `now`: holds count until their deadline.
+	fn counters_at(&self, now: Instant) -> HashMap<NodeId, NodeCounters> {
+		let mut counters = self.counters.lock().clone();
+		let mut holds = self.holds.lock();
+		holds.retain(|(until, ..)| *until > now);
+		for (_, node, vcpus, memory_mb) in holds.iter() {
+			let entry = counters.entry(*node).or_default();
+			entry.claimed_vcpus += u64::from(*vcpus);
+			entry.claimed_memory_mb += memory_mb;
+		}
+		counters
+	}
+
+	/// Counts `req`'s vCPUs and memory against `node` for [`SETTLE`]: placed
+	/// there, the sandbox is not in the node's gossiped capacity yet.
+	fn hold(&self, node: NodeId, req: &PlacementRequest) {
+		self
+			.holds
+			.lock()
+			.push((Instant::now() + SETTLE, node, req.vcpus, req.memory_mb));
 	}
 
 	/// Counters for one node.
 	pub fn node_counters(&self, node: NodeId) -> NodeCounters {
-		self.counters.lock().get(&node).copied().unwrap_or_default()
+		self.counters().get(&node).copied().unwrap_or_default()
 	}
 
 	/// Registers a create of a sandbox with `gpus` GPUs in flight on `node`;
@@ -241,20 +279,21 @@ impl Scheduler {
 					})
 			})
 		};
-		if let Some(index) = candidates
+		let (candidate, cold_boot) = if let Some(index) = candidates
 			.iter()
 			.position(|c| c.node_id == owner && (cold_boot || compatible(c)))
 		{
-			return Ok((candidates.swap_remove(index), cold_boot));
-		}
-		if !cold_boot && candidates.iter().any(&compatible) {
+			(candidates.swap_remove(index), cold_boot)
+		} else if !cold_boot && candidates.iter().any(&compatible) {
 			candidates.retain(compatible);
-			return Ok((power_of_two(candidates, &mut rand::rng()), false));
-		}
-		if let Some(index) = candidates.iter().position(|c| c.node_id == owner) {
-			return Ok((candidates.swap_remove(index), true));
-		}
-		Ok((power_of_two(candidates, &mut rand::rng()), true))
+			(power_of_two(candidates, &mut rand::rng()), false)
+		} else if let Some(index) = candidates.iter().position(|c| c.node_id == owner) {
+			(candidates.swap_remove(index), true)
+		} else {
+			(power_of_two(candidates, &mut rand::rng()), true)
+		};
+		self.hold(candidate.node_id, req);
+		Ok((candidate, cold_boot))
 	}
 
 	/// Filters, scores, and picks one node (power-of-two-choices among the top
@@ -268,7 +307,9 @@ impl Scheduler {
 		let counters = self.counters();
 		let inflight = |id: NodeId| counters.get(&id).copied().unwrap_or_default();
 		let candidates = eligible(members, statuses, req, inflight)?;
-		Ok(power_of_two(candidates, &mut rand::rng()))
+		let candidate = power_of_two(candidates, &mut rand::rng());
+		self.hold(candidate.node_id, req);
+		Ok(candidate)
 	}
 }
 
@@ -351,8 +392,8 @@ pub fn eligible<S: BuildHasher>(
 		}
 		let vcpu_cap = u64::from(cap.cpus) * VCPU_OVERCOMMIT;
 		let mem_cap = cap.memory_mb * MEMORY_OVERCOMMIT;
-		let vcpu_after = u64::from(cap.vcpus_used) + u64::from(req.vcpus);
-		let mem_after = cap.memory_used_mb + req.memory_mb;
+		let vcpu_after = u64::from(cap.vcpus_used) + counters.claimed_vcpus + u64::from(req.vcpus);
+		let mem_after = cap.memory_used_mb + counters.claimed_memory_mb + req.memory_mb;
 		if vcpu_after > vcpu_cap || mem_after > mem_cap || cap.disk_free_mb < MIN_FREE_DISK_MB {
 			continue;
 		}
@@ -809,10 +850,50 @@ mod tests {
 		g.finish(CreateOutcome::Success);
 		drop(s.begin(NodeId(1), 0));
 		assert_eq!(s.node_counters(NodeId(1)), NodeCounters {
-			inflight:      0,
+			inflight: 0,
 			inflight_gpus: 0,
-			successes:     1,
-			fails:         1,
+			successes: 1,
+			fails: 1,
+			..NodeCounters::default()
 		});
+	}
+
+	#[test]
+	fn a_burst_of_creates_spreads_before_gossip_shows_them() {
+		// Gossip still reports both nodes idle; the holder of the template is
+		// three times the peer's size.
+		let members = vec![
+			node(1, |c| {
+				c.cpus = 336;
+				c.memory_mb = 160_000;
+			}),
+			node(2, |c| {
+				c.cpus = 72;
+				c.memory_mb = 128_000;
+			}),
+		];
+		let mut job = req();
+		job.vcpus = 8;
+		job.memory_mb = 16_384;
+		job.artifacts = vec![ArtifactLocation {
+			node_id:      NodeId(1),
+			backend:      "hvf".into(),
+			cpu_baseline: "m4".into(),
+			has_snapshot: true,
+		}];
+		let s = Scheduler::default();
+		// Ten placements back to back, before any create runs or gossip moves.
+		let placed: Vec<u64> = (0..10)
+			.map(|_| s.place(&members, &HashMap::new(), &job).unwrap().node_id.0)
+			.collect();
+		assert!(placed.contains(&2), "every create of the burst went to the holder: {placed:?}");
+		assert!(placed.iter().filter(|&&n| n == 1).count() > 5, "{placed:?}");
+		// The holds lapse once gossip has had time to show the sandboxes.
+		let settled = s.counters_at(Instant::now() + SETTLE);
+		assert!(
+			settled
+				.values()
+				.all(|c| c.claimed_vcpus == 0 && c.claimed_memory_mb == 0)
+		);
 	}
 }
