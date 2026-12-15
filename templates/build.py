@@ -12,7 +12,8 @@ bare alias, which every team resolves after its own namespace
 reference template for `fromImage` builds on a plain distro image; `cuda`
 (NVIDIA CUDA runtime, one GPU by default) is its template for GPU sandboxes;
 `ci` (GitHub Actions runner image) backs `runs-on: vmon…` CI jobs and needs
-the team's `max_disk_mb` raised to 65536 first.
+the team's `max_disk_mb` raised to 65536 first; `k3s` is a single-node k3s
+cluster captured running in its snapshot.
 
     uv run templates/build.py [NAME ...] [--jobs N] [--skip-cache]
 
@@ -49,6 +50,7 @@ TEMPLATES = {
     "ubuntu-systemd": "ubuntu-systemd",
     "cuda": "cuda",
     "ci": "ci",
+    "k3s": "k3s",
 }
 DEFAULT_API_URL = "http://127.0.0.1:3000"
 

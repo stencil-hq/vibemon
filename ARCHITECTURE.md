@@ -61,7 +61,7 @@ processes discover each other through gossip seeds (`--join`).
 | `driver/` | `vmon-driver` | E2B API (`driver::api`), KV-backed store (`driver::store`), auth, scheduler, lifecycle, builds, ingress proxy, admin commands. Depends on `vmon-node` for `node::api` DTOs and `node::client`. |
 | `src/` | `vmon` (bin) | Argument parsing, config, role wiring, `vmon admin`. |
 | `e2e/` | — | Real-SDK end-to-end suites (Python `e2b`, JS `e2b`) driven against a live `vmon serve`. |
-| `templates/` | — | Template definitions we ship (`base`, `code-interpreter-v1`, `desktop`, `mcp-gateway`, the vmon CI runner image `ci`, and the `ubuntu-systemd` reference template) as E2B v2 build scripts. |
+| `templates/` | — | Template definitions we ship (`base`, `code-interpreter-v1`, `desktop`, `mcp-gateway`, the vmon CI runner image `ci`, the running single-node cluster `k3s`, and the `ubuntu-systemd` reference template) as E2B v2 build scripts. |
 | `kernel/` | — | vmon guest kernel: cloud-hypervisor `ch_defconfig` + fragments (netfilter/nft, IPv6, bridge, cgroup v2, BPF/BTF, NFS, …) and the reproducible `build.sh` behind `just kernel` and the release `kernel` job. |
 | `spec/e2b/` | — | Vendored upstream specs (OpenAPI, envd protos). |
 

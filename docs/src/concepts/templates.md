@@ -173,8 +173,9 @@ The SDKs default to bare aliases: `Sandbox` uses `base`, the code-interpreter SD
 | `mcp-gateway` | `mcp-gateway/` | `e2bdev/base` + Docker engine + docker/mcp-gateway + vibemon's gateway (`MIN_FREE_DISK_MB` 8192) | 2 / 2048 |
 | `ubuntu-systemd` | `ubuntu-systemd/` | `ubuntu:24.04` with systemd as PID 1, a probe unit, and a heartbeat start command; vibemon's reference `fromImage` template | 2 / 1024 |
 | `ci` | `ci/` | `ubuntu:24.04` + GitHub Actions runner + Docker engine; the runner image of [vmon CI](../operate/ci.md) (`MIN_FREE_DISK_MB` 65536) | 4 / 8192 |
+| `k3s` | `k3s/` | `ubuntu:24.04` + k3s; the snapshot holds a running single-node cluster (node Ready, CoreDNS, local-path, metrics-server, Traefik up), so `kubectl` answers in the sandbox's first command | 2 / 2048 |
 
-The definitions pick architecture-specific packages at build time, so they build on aarch64 and x86_64 guests. JDK 11 is OpenJDK on x64 and Temurin on aarch64. Desktop uses Google Chrome on amd64 and Chromium as `google-chrome-stable` on arm64. `mcp-gateway` and `ci` run Docker in the guest and need the [vmon guest kernel](../operate/kernel.md). Provenance and licenses: [`templates/SOURCES.md`](https://github.com/stencil-hq/vibemon/blob/main/templates/SOURCES.md).
+The definitions pick architecture-specific packages at build time, so they build on aarch64 and x86_64 guests. JDK 11 is OpenJDK on x64 and Temurin on aarch64. Desktop uses Google Chrome on amd64 and Chromium as `google-chrome-stable` on arm64. `mcp-gateway` and `ci` run Docker in the guest and `k3s` runs Kubernetes; they need the [vmon guest kernel](../operate/kernel.md). Every `k3s` sandbox of one build shares the cluster CA, its keys and the node token captured in the snapshot, so treat its clusters as disposable dev clusters, not separate trust domains; its leaf certificates expire 365 days after the build. Provenance and licenses: [`templates/SOURCES.md`](https://github.com/stencil-hq/vibemon/blob/main/templates/SOURCES.md).
 
 Sandboxes take the template's resources, so a team needs limits of at least 8 vCPUs and 8192 MiB to start `desktop`. Those are the default team limits.
 
