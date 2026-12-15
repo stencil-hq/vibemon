@@ -307,6 +307,26 @@ rc-update add envd default
 echo "Enable sshd"
 if [ -e /etc/init.d/sshd ]; then rc-update add sshd default; else echo "sshd service not present on this image; skipping"; fi"#;
 
+/// NixOS images are provisioned by their own configuration: it declares the
+/// packages, the users and an `envd` unit running `/usr/bin/envd`, and `/etc`
+/// is generated read-only at boot, so nothing here may install or write
+/// units. Provisioning only records systemd and points `/usr/sbin/init` at the
+/// system's stage-2 init, which activates `/etc` and execs systemd. An image
+/// without a system profile keeps the unknown-distro path (agent as PID 1).
+const NIXOS: &str = r#"if [ "$E2B_DISTRO_ID" = nixos ] && [ -x /nix/var/nix/profiles/system/init ]; then
+    echo "Provisioning for distro 'nixos': the image's configuration provides packages, users and the envd unit"
+    mkdir -p /usr/local/share/e2b /usr/sbin
+    {
+        echo "E2B_DISTRO_ID='nixos'"
+        echo "E2B_INIT_SYSTEM='systemd'"
+        echo "E2B_ADMIN_GROUP='wheel'"
+    } > /usr/local/share/e2b/distro.env
+    ln -sf /nix/var/nix/profiles/system/init /usr/sbin/init
+    echo "Finished provisioning script (nixos)"
+    exit 0
+fi
+"#;
+
 /// Renders the apt helpers and the distro selector (upstream `ShellSelector`)
 /// with our fallback.
 fn selector() -> String {
@@ -392,6 +412,7 @@ else
 fi
 "#,
 	);
+	s.push_str(NIXOS);
 	s.push_str(&selector());
 	s.push_str(
 		r#"echo "Provisioning for distro '$E2B_DISTRO_ID' (init=$E2B_INIT_BIN, timesync=$E2B_TIMESYNC_UNIT, admin-group=$E2B_ADMIN_GROUP)"
@@ -667,6 +688,54 @@ deb http://archive.debian.org/debian bullseye-updates main
 		assert_eq!(boot_init(Some("E2B_INIT_SYSTEM='openrc'")), SYSTEM_INIT);
 		assert_eq!(boot_init(Some("E2B_INIT_SYSTEM='none'")), ENVD_PATH);
 		assert_eq!(boot_init(None), ENVD_PATH);
+	}
+
+	/// Runs [`NIXOS`] under `sh` against a temp root: an image with a system
+	/// profile is recorded as systemd and booted through the system's init;
+	/// one without keeps the unknown-distro path.
+	fn nixos_provision(
+		with_system: bool,
+	) -> (Option<i32>, Option<String>, Option<std::path::PathBuf>) {
+		let root = tempfile::tempdir().unwrap();
+		let r = root.path().display().to_string();
+		if with_system {
+			let init = root.path().join("nix/var/nix/profiles/system/init");
+			std::fs::create_dir_all(init.parent().unwrap()).unwrap();
+			std::fs::write(&init, "#!/bin/sh\n").unwrap();
+			std::fs::set_permissions(&init, std::fs::Permissions::from_mode(0o755)).unwrap();
+		}
+		let snippet = NIXOS
+			.replace("/nix/var/", &format!("{r}/nix/var/"))
+			.replace("/usr/", &format!("{r}/usr/"));
+		let output = Command::new("sh")
+			.arg("-c")
+			.arg(format!("set -eu\nE2B_DISTRO_ID=nixos\n{snippet}\nexit 3\n"))
+			.output()
+			.unwrap();
+		let env = std::fs::read_to_string(root.path().join("usr/local/share/e2b/distro.env")).ok();
+		// The snippet's paths were rebased onto the temp root, the link's target
+		// too.
+		let link = std::fs::read_link(root.path().join("usr/sbin/init"))
+			.ok()
+			.map(|target| {
+				target
+					.strip_prefix(root.path())
+					.map(|path| std::path::Path::new("/").join(path))
+					.unwrap_or(target)
+			});
+		(output.status.code(), env, link)
+	}
+
+	#[test]
+	fn nixos_boots_its_own_systemd_init() {
+		let (code, env, link) = nixos_provision(true);
+		assert_eq!(code, Some(0));
+		assert_eq!(boot_init(env.as_deref()), SYSTEM_INIT);
+		assert_eq!(link.unwrap(), std::path::Path::new("/nix/var/nix/profiles/system/init"));
+
+		let (code, env, link) = nixos_provision(false);
+		assert_eq!(code, Some(3), "an image without a system profile falls through to the selector");
+		assert_eq!((env, link), (None, None));
 	}
 
 	#[test]

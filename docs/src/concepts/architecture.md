@@ -15,7 +15,7 @@ The `vmon` binary provides the host components; `vmon-agent` is a separate guest
 
 A process may run both roles (`--role node,driver`, the default). One such process is a complete **monolithic** deployment. A **distributed** deployment is any mix of driver-only, node-only, and combined processes. They find each other through a gossip memberlist seeded with `--join`. Topologies and flags: [Running vmon serve](../operate/serve.md#roles-and-topologies).
 
-The guest boots its distro init: systemd on Debian, Ubuntu, Fedora, CentOS, Rocky, AlmaLinux and Arch, and OpenRC on Alpine. envd runs under that init as a service. Images without a matching `ID` or `ID_LIKE` distro profile use the agent as PID 1 instead. VMMs run in their own process group. The restarted node reconnects to VMMs that are still running.
+The guest boots its distro init: systemd on Debian, Ubuntu, Fedora, CentOS, Rocky, AlmaLinux, Arch and NixOS (images with a system profile, booted through its stage-2 init), and OpenRC on Alpine. envd runs under that init as a service. Images without a matching `ID` or `ID_LIKE` distro profile use the agent as PID 1 instead. VMMs run in their own process group. The restarted node reconnects to VMMs that are still running.
 
 ## Where state lives
 
