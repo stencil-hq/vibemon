@@ -1441,9 +1441,12 @@ matching required features (egress features, volume locality), `arch`
 matching the build artifact when a snapshot must be reused, and `backend` +
 `cpu_baseline` when a running guest's memory must restore (migration;
 `PlacementRequest` fields, empty = any). Score: free
-vCPU/memory headroom, +bonus when the node already has the build's artifacts
-(`art/<build>/*` in KV), −inflight creates. Power-of-two-choices among the
-top candidates; on `busy`/failure retry the next (max 3).
+vCPU/memory headroom against the node's advertised capacity (not the
+overcommitted admission ceilings), +bonus when the node already has the
+build's artifacts (`art/<build>/*` in KV), scaled by its scarcer headroom so
+a full holder spills over to idle peers, −inflight creates.
+Power-of-two-choices among the top candidates; on `busy`/failure retry the
+next (max 3).
 
 GPUs (`PlacementRequest.gpus`, the sandbox's effective count): a node is
 compatible only with at least that many assignable GPUs in

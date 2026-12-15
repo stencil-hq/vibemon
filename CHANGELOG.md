@@ -32,6 +32,7 @@ All notable changes to this project are recorded here.
 
 ### Fixed
 
+- Placement spreads sandboxes over the cluster by each node's advertised `--max-vcpus` and `--max-memory-mb` instead of its overcommitted ceilings, and a node holding the template stops winning once it has handed out its cores or memory: before, every CI job of a release landed on the largest node, overloading it while the others sat idle
 - Sandboxes whose memory briefly peaks past their size slow down instead of having processes OOM-killed (for example two large `rustc` processes at once in a `vmon-large` CI job): the guest agent swaps to a zram device as large as the sandbox's RAM, whose compressed pages may take up to half of it, so a 16 GiB sandbox holds roughly 24–28 GiB of typical build memory. Nothing extra is committed on the host. Templates get it when rebuilt on a node with the new agent
 - Template build steps run at the build's `cpuCount` and `memoryMB` (at least 2 vCPUs and 1 GiB). Before, every step ran in a 2 vCPU / 1 GiB VM whatever the build asked for, so memory-heavy steps such as `cargo install` were killed by the guest's OOM killer
 - On AMD, pause, snapshot, fork, and migration succeed while the guest has AMD-V enabled but no nested VM running (for example a guest kernel that enables it at boot): `VM_HSAVE_PA` is saved with the vCPU state. A running nested VM, and VMXON on Intel, are still refused. The VMM integration tests boot their guests with `kvm.enable_virt_at_load=0`, so they pass when run inside a sandbox

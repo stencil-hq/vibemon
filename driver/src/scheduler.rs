@@ -38,10 +38,13 @@ pub const NOMINAL_SANDBOX_MEMORY_MB: u64 = 512;
 /// Placement attempts per create before giving up (§9.3).
 pub const MAX_ATTEMPTS: usize = 3;
 
-/// Score added when the node already holds the build's artifacts.
+/// Score added when the node already holds the build's artifacts, at full
+/// strength while the node is empty and fading with its headroom
+/// ([`eligible`]).
 const ARTIFACT_BONUS: f64 = 1.0;
 /// Extra score when the local artifact carries a reusable memory snapshot
 /// (same backend and CPU baseline): the create is a `CoW` fork, not a reboot.
+/// Fades with the node's headroom like [`ARTIFACT_BONUS`].
 const SNAPSHOT_BONUS: f64 = 0.5;
 /// Score removed per create already in flight on the node.
 const INFLIGHT_PENALTY: f64 = 0.25;
@@ -353,9 +356,18 @@ pub fn eligible<S: BuildHasher>(
 		if vcpu_after > vcpu_cap || mem_after > mem_cap || cap.disk_free_mb < MIN_FREE_DISK_MB {
 			continue;
 		}
-		let mut score = headroom(vcpu_after, vcpu_cap) + headroom(mem_after, mem_cap);
+		// Headroom against what the node advertises, not the overcommitted
+		// admission ceilings above: those let a node take four times its
+		// vCPUs and twice its memory, which ranked a big node as nearly empty
+		// long after its real cores and memory ran out. Affinity bonuses fade
+		// with the scarcer headroom, so a holder with room wins, and a full
+		// one spills over to idle peers (which copy the artifacts once).
+		let cpu_room = headroom(vcpu_after, u64::from(cap.cpus));
+		let mem_room = headroom(mem_after, cap.memory_mb);
+		let room = cpu_room.min(mem_room);
+		let mut score = cpu_room + mem_room;
 		if artifact_nodes.contains(id) {
-			score += ARTIFACT_BONUS;
+			score = ARTIFACT_BONUS.mul_add(room, score);
 			let reusable = req.artifacts.iter().any(|a| {
 				a.node_id == *id
 					&& a.has_snapshot
@@ -364,7 +376,7 @@ pub fn eligible<S: BuildHasher>(
 			});
 			// GPU sandboxes cold-boot: a template memory snapshot does not help.
 			if reusable && req.gpus == 0 {
-				score += SNAPSHOT_BONUS;
+				score = SNAPSHOT_BONUS.mul_add(room, score);
 			}
 		}
 		score = f64::from(counters.inflight).mul_add(-INFLIGHT_PENALTY, score);
@@ -613,7 +625,7 @@ mod tests {
 
 	#[test]
 	fn artifact_affinity_beats_slightly_more_headroom_but_not_inflight_pileup() {
-		let members = vec![node(1, |c| c.vcpus_used = 4), node(2, |_| {})];
+		let members = vec![node(1, |c| c.vcpus_used = 1), node(2, |_| {})];
 		let mut with_art = req();
 		with_art.artifacts = vec![ArtifactLocation {
 			node_id:      NodeId(1),
@@ -623,13 +635,46 @@ mod tests {
 		}];
 		let ranked = eligible(&members, &HashMap::new(), &with_art, none).unwrap();
 		assert_eq!(ids(&ranked), vec![1, 2]);
-		assert!(ranked[0].score - ranked[1].score > ARTIFACT_BONUS);
 		// Seven in-flight creates (−1.75) outweigh the artifact + snapshot bonus.
 		let ranked = eligible(&members, &HashMap::new(), &with_art, |id| NodeCounters {
 			inflight: if id == NodeId(1) { 7 } else { 0 },
 			..NodeCounters::default()
 		})
 		.unwrap();
+		assert_eq!(ids(&ranked), vec![2, 1]);
+	}
+
+	#[test]
+	fn a_holder_past_its_advertised_memory_spills_over_to_an_idle_peer() {
+		// The holder is big but has handed out all its memory (within the 2x
+		// admission ceiling); the peer is a third its size and idle.
+		let mut with_art = req();
+		with_art.memory_mb = 16_384;
+		with_art.vcpus = 8;
+		with_art.artifacts = vec![ArtifactLocation {
+			node_id:      NodeId(1),
+			backend:      "hvf".into(),
+			cpu_baseline: "m4".into(),
+			has_snapshot: true,
+		}];
+		let holder = |used_mb| {
+			node(1, move |c| {
+				c.cpus = 336;
+				c.memory_mb = 160_000;
+				c.vcpus_used = 64;
+				c.memory_used_mb = used_mb;
+			})
+		};
+		let peer = node(2, |c| {
+			c.cpus = 72;
+			c.memory_mb = 128_000;
+		});
+		// With room left the holder keeps its affinity...
+		let ranked =
+			eligible(&[holder(32_000), peer.clone()], &HashMap::new(), &with_art, none).unwrap();
+		assert_eq!(ids(&ranked), vec![1, 2]);
+		// ...and once its memory is all handed out, the idle peer wins.
+		let ranked = eligible(&[holder(160_000), peer], &HashMap::new(), &with_art, none).unwrap();
 		assert_eq!(ids(&ranked), vec![2, 1]);
 	}
 
@@ -729,7 +774,13 @@ mod tests {
 		r.artifacts = vec![art(1), art(2)];
 		let ranked = eligible(&members, &HashMap::new(), &r, none).unwrap();
 		assert_eq!(ids(&ranked), vec![2, 1]);
-		assert!((ranked[0].score - ranked[1].score - SNAPSHOT_BONUS).abs() < 1e-9);
+		// Both nodes are equally loaded; vCPUs (2 of 8) are the scarcer room.
+		let room = 1.0 - 2.0 / 8.0;
+		assert!(
+			SNAPSHOT_BONUS
+				.mul_add(-room, ranked[0].score - ranked[1].score)
+				.abs() < 1e-9
+		);
 	}
 
 	#[test]
