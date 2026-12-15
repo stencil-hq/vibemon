@@ -136,6 +136,7 @@ impl Node {
 			internal_allow: config.egress_internal_allow.clone(),
 			nameservers,
 			proxy_port: 0,
+			tcp_proxy: config.egress_tcp_proxy,
 		})
 		.await
 		.context("starting egress enforcement")?;

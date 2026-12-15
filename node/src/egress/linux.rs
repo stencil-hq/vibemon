@@ -16,6 +16,10 @@
 //!   resets them to closed, live updates replace them, each atomically with one
 //!   `iptables-restore --noflush`;
 //! - ip6tables `INPUT`/`FORWARD -i <tap> -j DROP` (TAP networking is IPv4).
+//!
+//! Without the proxy (`--egress-tcp-proxy false`) there is no `REDIRECT` and
+//! no `ACCEPT` to a proxy port: TCP is forwarded like UDP, through the same
+//! policy chains, and the guest reaches no host service at all.
 
 use std::{
 	collections::HashMap,
@@ -177,10 +181,13 @@ fn v4(cidrs: &[Cidr]) -> impl Iterator<Item = String> + '_ {
 
 /// Rule specs (after `-A <chain>`) of `policy`'s entry and user chains. The
 /// entry chain always ends in `-g <user chain>`, so rules after it are
-/// unreachable.
-fn policy_specs(tap: &str, policy: &Compiled) -> (Vec<String>, Vec<String>) {
+/// unreachable. With `tcp_proxied`, forwarded TCP is dropped (it reaches the
+/// proxy instead); otherwise TCP follows the CIDR policy like UDP.
+fn policy_specs(tap: &str, policy: &Compiled, tcp_proxied: bool) -> (Vec<String>, Vec<String>) {
 	let user = user_chain(tap);
-	let entry = std::iter::once("-p tcp -j DROP".to_owned())
+	let entry = tcp_proxied
+		.then(|| "-p tcp -j DROP".to_owned())
+		.into_iter()
 		.chain(v4(policy.internal_cidrs()).map(|cidr| format!("-d {cidr} -g {user}")))
 		.chain(v4(policy.blocked_cidrs()).map(|cidr| format!("-d {cidr} -j DROP")))
 		.chain(std::iter::once(format!("-g {user}")))
@@ -193,10 +200,10 @@ fn policy_specs(tap: &str, policy: &Compiled) -> (Vec<String>, Vec<String>) {
 }
 
 /// `iptables-restore --noflush` input that (re)creates both policy chains.
-pub fn filter_restore(tap: &str, policy: &Compiled) -> String {
+pub fn filter_restore(tap: &str, policy: &Compiled, tcp_proxied: bool) -> String {
 	use std::fmt::Write as _;
 	let (entry, user) = (entry_chain(tap), user_chain(tap));
-	let (entry_specs, user_specs) = policy_specs(tap, policy);
+	let (entry_specs, user_specs) = policy_specs(tap, policy, tcp_proxied);
 	let mut out = format!("*filter\n:{entry} - [0:0]\n:{user} - [0:0]\n");
 	for spec in entry_specs {
 		let _ = writeln!(out, "-A {entry} {spec}");
@@ -214,10 +221,10 @@ pub fn filter_restore(tap: &str, policy: &Compiled) -> String {
 /// the user rules into the empty user chain. Commits that delete rules are
 /// slow (7–15 ms on a nested-KVM host against ~1.5 ms add-only), so attach
 /// only adds and [`close_filter`] pays the deletion after detach.
-fn open_restore(tap: &str, policy: &Compiled) -> String {
+fn open_restore(tap: &str, policy: &Compiled, tcp_proxied: bool) -> String {
 	use std::fmt::Write as _;
 	let (entry, user) = (entry_chain(tap), user_chain(tap));
-	let (entry_specs, user_specs) = policy_specs(tap, policy);
+	let (entry_specs, user_specs) = policy_specs(tap, policy, tcp_proxied);
 	let mut out = String::from("*filter\n");
 	for (position, spec) in entry_specs.iter().enumerate() {
 		let _ = writeln!(out, "-I {entry} {} {spec}", position + 1);
@@ -244,12 +251,14 @@ fn args(parts: &[&str]) -> Vec<String> {
 }
 
 /// Jump/redirect rules, in insertion order (`-I`, so the last inserted ends
-/// up first: ACCEPT to the proxy lands above the INPUT DROP).
-pub fn hook_rules(tap: &str, port: u16) -> Vec<Rule> {
-	let port = port.to_string();
+/// up first: ACCEPT to the proxy lands above the INPUT DROP). `port` is the
+/// transparent proxy's; `None` installs neither the `REDIRECT` nor the
+/// `ACCEPT` to it.
+pub fn hook_rules(tap: &str, port: Option<u16>) -> Vec<Rule> {
 	let entry = entry_chain(tap);
-	vec![
-		(
+	let mut rules = Vec::new();
+	if let Some(port) = port {
+		rules.push((
 			"iptables",
 			args(&[
 				"-t",
@@ -266,26 +275,28 @@ pub fn hook_rules(tap: &str, port: u16) -> Vec<Rule> {
 				"-j",
 				"REDIRECT",
 				"--to-ports",
-				&port,
+				&port.to_string(),
 			]),
-		),
-		(
-			"iptables",
-			args(&[
-				"-t",
-				"filter",
-				"INPUT",
-				"-i",
-				tap,
-				"-m",
-				"comment",
-				"--comment",
-				COMMENT,
-				"-j",
-				"DROP",
-			]),
-		),
-		(
+		));
+	}
+	rules.push((
+		"iptables",
+		args(&[
+			"-t",
+			"filter",
+			"INPUT",
+			"-i",
+			tap,
+			"-m",
+			"comment",
+			"--comment",
+			COMMENT,
+			"-j",
+			"DROP",
+		]),
+	));
+	if let Some(port) = port {
+		rules.push((
 			"iptables",
 			args(&[
 				"-t",
@@ -296,7 +307,7 @@ pub fn hook_rules(tap: &str, port: u16) -> Vec<Rule> {
 				"-p",
 				"tcp",
 				"--dport",
-				&port,
+				&port.to_string(),
 				"-m",
 				"comment",
 				"--comment",
@@ -304,7 +315,9 @@ pub fn hook_rules(tap: &str, port: u16) -> Vec<Rule> {
 				"-j",
 				"ACCEPT",
 			]),
-		),
+		));
+	}
+	rules.extend([
 		(
 			"iptables",
 			args(&[
@@ -353,7 +366,8 @@ pub fn hook_rules(tap: &str, port: u16) -> Vec<Rule> {
 				"DROP",
 			]),
 		),
-	]
+	]);
+	rules
 }
 
 /// Built-in chains that may hold this module's per-TAP hooks.
@@ -416,10 +430,10 @@ async fn blocking<T: Send + 'static>(
 		.context("iptables task panicked")?
 }
 
-/// Atomically (re)write the TAP's UDP/ICMP policy chains: one
-/// `iptables-restore`, the hooks stay as they are.
-pub async fn apply_filter(tap: &str, policy: &Compiled) -> anyhow::Result<()> {
-	let (tap, script) = (tap.to_owned(), filter_restore(tap, policy));
+/// Atomically (re)write the TAP's policy chains: one `iptables-restore`, the
+/// hooks stay as they are.
+pub async fn apply_filter(tap: &str, policy: &Compiled, tcp_proxied: bool) -> anyhow::Result<()> {
+	let (tap, script) = (tap.to_owned(), filter_restore(tap, policy, tcp_proxied));
 	blocking(move || {
 		restore("iptables-restore", &script).with_context(|| format!("policy chains of {tap}"))
 	})
@@ -428,8 +442,8 @@ pub async fn apply_filter(tap: &str, policy: &Compiled) -> anyhow::Result<()> {
 
 /// Atomically open the TAP's closed policy chains ([`install_hooks`],
 /// [`close_filter`]) for `policy`: one add-only `iptables-restore`.
-pub async fn open_filter(tap: &str, policy: &Compiled) -> anyhow::Result<()> {
-	let (tap, script) = (tap.to_owned(), open_restore(tap, policy));
+pub async fn open_filter(tap: &str, policy: &Compiled, tcp_proxied: bool) -> anyhow::Result<()> {
+	let (tap, script) = (tap.to_owned(), open_restore(tap, policy, tcp_proxied));
 	blocking(move || {
 		restore("iptables-restore", &script)
 			.with_context(|| format!("opening policy chains of {tap}"))
@@ -451,22 +465,22 @@ pub async fn close_filter(tap: &str) -> anyhow::Result<()> {
 /// Install the hooks and closed policy chains for a TAP no sandbox uses yet
 /// (removing stale ones first); attaching then only needs
 /// [`apply_filter`].
-pub async fn install_hooks(tap: &str, port: u16) -> anyhow::Result<()> {
+pub async fn install_hooks(tap: &str, port: Option<u16>) -> anyhow::Result<()> {
 	let (tap, chains) = (tap.to_owned(), closed_restore(tap));
 	blocking(move || install_with(&tap, port, &chains)).await
 }
 
 /// Install the hooks and `policy`'s chains for `tap` (removing stale ones
 /// first).
-pub async fn install(tap: &str, port: u16, policy: &Compiled) -> anyhow::Result<()> {
-	let (tap, chains) = (tap.to_owned(), filter_restore(tap, policy));
+pub async fn install(tap: &str, port: Option<u16>, policy: &Compiled) -> anyhow::Result<()> {
+	let (tap, chains) = (tap.to_owned(), filter_restore(tap, policy, port.is_some()));
 	blocking(move || install_with(&tap, port, &chains)).await
 }
 
 /// [`remove`], then one `iptables-restore` transaction for the IPv4 policy
 /// chains (`chains`, a complete `*filter` section) and hooks, one
 /// `ip6tables-restore` for the IPv6 drops (best effort). Blocking.
-fn install_with(tap: &str, port: u16, chains: &str) -> anyhow::Result<()> {
+fn install_with(tap: &str, port: Option<u16>, chains: &str) -> anyhow::Result<()> {
 	use std::fmt::Write as _;
 	remove(tap);
 	let (mut filter4, mut nat4, mut filter6) = (String::new(), String::new(), String::new());
@@ -579,6 +593,7 @@ mod tests {
 		let text = filter_restore(
 			"tap7",
 			&compiled(&["1.2.3.0/24", "2001:db8::/32", "x.io"], &["0.0.0.0/0"], &["10.9.0.0/16"]),
+			true,
 		);
 		let lines: Vec<&str> = text.lines().collect();
 		let pos = |needle: &str| {
@@ -637,8 +652,8 @@ mod tests {
 	#[test]
 	fn open_inserts_the_policy_above_the_closed_drop_without_deleting() {
 		let policy = compiled(&["1.2.3.0/24"], &["0.0.0.0/0"], &[]);
-		let open = open_restore("vmon3", &policy);
-		let full = filter_restore("vmon3", &policy);
+		let open = open_restore("vmon3", &policy, true);
+		let full = filter_restore("vmon3", &policy, true);
 		assert!(
 			open
 				.lines()
@@ -682,7 +697,7 @@ mod tests {
 
 	#[test]
 	fn hooks_accept_proxy_port_above_input_drop() {
-		let rules = hook_rules("tap0", 15001);
+		let rules = hook_rules("tap0", Some(15001));
 		let drop = rules
 			.iter()
 			.position(|(bin, r)| {
@@ -698,6 +713,29 @@ mod tests {
 		// Rules are inserted with -I at the head: later inserts end up first.
 		assert!(accept > drop);
 		assert_eq!(rules[0].1[..3], ["-t", "nat", "PREROUTING"]);
+	}
+
+	#[test]
+	fn without_the_proxy_tcp_is_forwarded_under_the_cidr_policy() {
+		let rules = hook_rules("tap0", None);
+		assert!(
+			rules.iter().all(
+				|(_, r)| !r.contains(&"REDIRECT".to_string()) && !r.contains(&"ACCEPT".to_string())
+			),
+			"{rules:?}"
+		);
+		assert!(rules.iter().any(|(bin, r)| *bin == "iptables"
+			&& r[..3] == ["-t", "filter", "INPUT"]
+			&& r.ends_with(&["DROP".to_string()])));
+		let policy = compiled(&["1.2.3.0/24"], &["0.0.0.0/0"], &[]);
+		for text in [filter_restore("vmon3", &policy, false), open_restore("vmon3", &policy, false)] {
+			assert!(!text.contains("-p tcp"), "{text}");
+			assert!(
+				text.contains("-d 10.0.0.0/8 -j DROP"),
+				"always-denied ranges still apply: {text}"
+			);
+			assert!(text.contains("-d 1.2.3.0/24 -j RETURN"), "{text}");
+		}
 	}
 
 	/// A node-local service that reports what the proxy handed it.
@@ -815,12 +853,12 @@ mod tests {
 		let deny = compiled(&[], &["198.51.100.0/24"], &[]);
 		proxy.set(guest, attached(&deny));
 		// Pooled path: hooks with closed chains first, then the add-only open.
-		install_hooks(tap, proxy.port())
+		install_hooks(tap, Some(proxy.port()))
 			.await
 			.expect("install hooks");
 		let (_, closed) = sh(format!("iptables -w -S {}", entry_chain(tap))).await;
 		assert!(closed.contains("-j DROP"), "closed chains expected:\n{closed}");
-		open_filter(tap, &deny).await.expect("attach policy");
+		open_filter(tap, &deny, true).await.expect("attach policy");
 		let (_, open) = sh(format!("iptables -w -S {}", entry_chain(tap))).await;
 		let goto = open.find(&format!("-g {}", user_chain(tap))).expect("goto");
 		assert!(
@@ -874,7 +912,7 @@ mod tests {
 		// Live update flips the decision.
 		let flipped = compiled(&[], &["203.0.113.0/24"], &[]);
 		proxy.set(guest, attached(&flipped));
-		apply_filter(tap, &flipped).await.expect("update");
+		apply_filter(tap, &flipped, true).await.expect("update");
 		let (_, out) = fetch("198.51.100.1").await;
 		assert!(out.contains("origin-ok"), "after update: {out}");
 		let (_, out) = fetch("203.0.113.1").await;
@@ -883,7 +921,7 @@ mod tests {
 		close_filter(tap).await.expect("close");
 		let (_, closed) = sh(format!("iptables -w -S {}", entry_chain(tap))).await;
 		assert_eq!(closed.lines().filter(|l| l.starts_with("-A")).count(), 1, "{closed}");
-		open_filter(tap, &flipped).await.expect("reopen");
+		open_filter(tap, &flipped, true).await.expect("reopen");
 		// The guest cannot reach host services on the tap address.
 		let (_, out) = sh(format!(
 			"ip netns exec {guest_ns} timeout 3 nc -w 2 172.31.250.1 22 </dev/null; echo rc=$?"
@@ -897,7 +935,7 @@ mod tests {
 		if let Ok(domain) = std::env::var("VMON_EGRESS_DOMAIN") {
 			let domains = compiled(&[domain.as_str()], &["0.0.0.0/0"], &[]);
 			proxy.set(guest, attached(&domains));
-			apply_filter(tap, &domains).await.expect("update");
+			apply_filter(tap, &domains, true).await.expect("update");
 			let curl = |scheme: &str, host: &str| {
 				let port = if scheme == "https" { 443 } else { 80 };
 				sh(format!(
@@ -918,5 +956,175 @@ mod tests {
 		remove(tap);
 		let (_, rules) = sh("iptables-save".to_string()).await;
 		assert!(!rules.contains(tap), "rules left behind:\n{rules}");
+	}
+
+	/// Serves `origin-ok <peer address>` on port 8080 of every address of the
+	/// network namespace `ns`, from a thread that joined it (the listening
+	/// socket stays in that namespace).
+	fn serve_in_netns(ns: &str) {
+		use std::{io::Write as _, os::fd::AsRawFd as _};
+		let path = format!("/run/netns/{ns}");
+		let (ready, listening) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			let file = std::fs::File::open(&path).expect("netns handle");
+			// SAFETY: setns(2) on a valid namespace descriptor; it moves only
+			// this thread.
+			let rc = unsafe { libc::setns(file.as_raw_fd(), libc::CLONE_NEWNET) };
+			assert_eq!(rc, 0, "setns: {}", io::Error::last_os_error());
+			let listener = std::net::TcpListener::bind(("0.0.0.0", 8080)).expect("origin bind");
+			let _ = ready.send(());
+			for mut stream in listener.incoming().flatten() {
+				let peer = stream.peer_addr().map(|peer| peer.ip().to_string());
+				let _ = writeln!(stream, "origin-ok {}", peer.unwrap_or_default());
+			}
+		});
+		listening.recv().expect("origin listening");
+	}
+
+	/// Privileged end-to-end check of forwarded guest TCP
+	/// (`--egress-tcp-proxy false`; run as root on Linux with
+	/// `VMON_EGRESS_NETNS_TEST=1`): a veth "tap" into a guest netns and a
+	/// routed origin netns behind the host. No `REDIRECT`: the CIDR chains
+	/// decide TCP, the origin gets the guest's own connection, and the guest
+	/// still reaches no host service.
+	#[tokio::test]
+	async fn netns_forwarded_tcp_end_to_end() {
+		const TEST_COMMENT: &str = "vmon-egress-test";
+		/// Removes the test's links, namespaces, and rules even when an
+		/// assertion fails.
+		struct Cleanup;
+		impl Drop for Cleanup {
+			fn drop(&mut self) {
+				let run = |cmd: &str| {
+					let _ = std::process::Command::new("sh").arg("-c").arg(cmd).output();
+				};
+				remove("vmonftap0");
+				run(&format!(
+					"iptables -w -S FORWARD | grep -- '--comment {TEST_COMMENT}' | sed 's/^-A/-D/' | \
+					 while read -r rule; do eval iptables -w $rule; done"
+				));
+				for cmd in [
+					"ip netns del vmonfgst",
+					"ip netns del vmonforg",
+					"ip link del vmonftap0",
+					"ip link del vmonforg0",
+				] {
+					run(cmd);
+				}
+			}
+		}
+		if std::env::var_os("VMON_EGRESS_NETNS_TEST").is_none() {
+			return;
+		}
+		let sh = |cmd: String| async move {
+			let out = Command::new("sh")
+				.arg("-c")
+				.arg(&cmd)
+				.output()
+				.await
+				.expect("sh");
+			(
+				out.status.success(),
+				String::from_utf8_lossy(&out.stdout).into_owned()
+					+ &String::from_utf8_lossy(&out.stderr),
+			)
+		};
+		let (tap, guest_ns, origin_ns, origin_link) =
+			("vmonftap0", "vmonfgst", "vmonforg", "vmonforg0");
+		drop(Cleanup);
+		let _cleanup = Cleanup;
+		for cmd in [
+			format!("ip netns add {guest_ns}"),
+			format!("ip link add {tap} type veth peer name eth0 netns {guest_ns}"),
+			format!("ip addr add 172.31.251.1/30 dev {tap} && ip link set {tap} up"),
+			format!(
+				"ip -n {guest_ns} addr add 172.31.251.2/30 dev eth0 && ip -n {guest_ns} link set eth0 \
+				 up && ip -n {guest_ns} link set lo up"
+			),
+			format!("ip -n {guest_ns} route add default via 172.31.251.1"),
+			// Two "public" origins in their own namespace, routed through the
+			// host like any destination of a forwarded packet.
+			format!("ip netns add {origin_ns}"),
+			format!("ip link add {origin_link} type veth peer name eth0 netns {origin_ns}"),
+			format!("ip addr add 172.31.252.1/30 dev {origin_link} && ip link set {origin_link} up"),
+			format!(
+				"ip -n {origin_ns} addr add 172.31.252.2/30 dev eth0 && ip -n {origin_ns} addr add \
+				 192.0.2.1/32 dev eth0 && ip -n {origin_ns} addr add 192.0.2.201/32 dev eth0 && ip -n \
+				 {origin_ns} link set eth0 up && ip -n {origin_ns} link set lo up"
+			),
+			format!("ip -n {origin_ns} route add default via 172.31.252.1"),
+			"ip route add 192.0.2.1/32 via 172.31.252.2 && ip route add 192.0.2.201/32 via \
+			 172.31.252.2"
+				.to_string(),
+			// What the TAP's NAT setup provides on a node (`net::tap`).
+			"echo 1 > /proc/sys/net/ipv4/ip_forward".to_string(),
+			format!("iptables -w -A FORWARD -i {tap} -m comment --comment {TEST_COMMENT} -j ACCEPT"),
+			format!(
+				"iptables -w -A FORWARD -o {tap} -m conntrack --ctstate ESTABLISHED,RELATED -m \
+				 comment --comment {TEST_COMMENT} -j ACCEPT"
+			),
+		] {
+			let (ok, out) = sh(cmd.clone()).await;
+			assert!(ok, "{cmd}: {out}");
+		}
+		serve_in_netns(origin_ns);
+		// A host service on the TAP address.
+		let host = TcpListener::bind(("172.31.251.1", 8080))
+			.await
+			.expect("host bind");
+		tokio::spawn(async move {
+			while let Ok((mut s, _)) = host.accept().await {
+				let _ = s.write_all(b"host-ok\n").await;
+			}
+		});
+		let fetch = |ip: &'static str| {
+			sh(format!(
+				"ip netns exec {guest_ns} sh -c 'exec 3<>/dev/tcp/{ip}/8080 2>/dev/null && timeout 3 \
+				 cat <&3' 2>&1 || ip netns exec {guest_ns} timeout 3 nc -w 2 {ip} 8080 </dev/null"
+			))
+		};
+		install_hooks(tap, None).await.expect("install hooks");
+		let (_, nat) = sh("iptables -w -t nat -S PREROUTING".to_string()).await;
+		assert!(!nat.contains(tap), "no REDIRECT without the proxy:\n{nat}");
+		let (_, input) = sh("iptables -w -S INPUT".to_string()).await;
+		assert!(
+			input
+				.lines()
+				.filter(|line| line.contains(tap))
+				.all(|line| line.ends_with("-j DROP")),
+			"{input}"
+		);
+		let (_, out) = fetch("192.0.2.201").await;
+		assert!(!out.contains("origin-ok"), "closed chains drop forwarded TCP: {out}");
+		let deny = compiled(&[], &["192.0.2.0/25"], &[]);
+		open_filter(tap, &deny, false).await.expect("attach policy");
+		let (_, out) = fetch("192.0.2.201").await;
+		assert!(
+			out.contains("origin-ok 172.31.251.2"),
+			"the allowed origin gets the guest's own connection: {out}"
+		);
+		let (_, out) = fetch("192.0.2.1").await;
+		assert!(!out.contains("origin-ok"), "denied origin must be unreachable: {out}");
+		let (_, out) = fetch("172.31.251.1").await;
+		assert!(!out.contains("host-ok"), "the guest reaches no host service: {out}");
+		// Live update flips the decision.
+		let flipped = compiled(&[], &["192.0.2.128/25"], &[]);
+		apply_filter(tap, &flipped, false).await.expect("update");
+		let (_, out) = fetch("192.0.2.1").await;
+		assert!(out.contains("origin-ok 172.31.251.2"), "after update: {out}");
+		let (_, out) = fetch("192.0.2.201").await;
+		assert!(!out.contains("origin-ok"), "after update: {out}");
+		close_filter(tap).await.expect("close");
+		let (_, out) = fetch("192.0.2.1").await;
+		assert!(!out.contains("origin-ok"), "detached: {out}");
+		remove(tap);
+		let (_, rules) = sh("iptables-save".to_string()).await;
+		assert!(
+			rules
+				.lines()
+				.filter(|line| line.contains(tap))
+				.all(|line| line.contains(TEST_COMMENT)),
+			"rules left behind:\n{rules}"
+		);
 	}
 }
