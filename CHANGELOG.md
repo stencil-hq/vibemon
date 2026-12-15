@@ -35,6 +35,7 @@ All notable changes to this project are recorded here.
 
 ### Fixed
 
+- Peers can fetch a large build whose artifact manifest the holder has not hashed yet: hashing keeps going when the requesting peer gives up after 30 s, instead of starting over with every request and never finishing
 - Regenerating a template snapshot on a node of another CPU type no longer rewrites the template's raw disk image in place, which broke sandboxes and paused sandboxes whose disks sit on that image; the regenerated boot writes to an overlay over it
 - Placement spreads sandboxes over the cluster by each node's advertised `--max-vcpus` and `--max-memory-mb` instead of its overcommitted ceilings, and a node holding the template stops winning once it has handed out its cores or memory: before, every CI job of a release landed on the largest node, overloading it while the others sat idle. A burst of creates also counts the sandboxes the driver just placed, which the nodes' gossiped usage shows only seconds later
 - Sandboxes whose memory briefly peaks past their size slow down instead of having processes OOM-killed (for example two large `rustc` processes at once in a `vmon-large` CI job): the guest agent swaps to a zram device as large as the sandbox's RAM, whose compressed pages may take up to half of it, so a 16 GiB sandbox holds roughly 24–28 GiB of typical build memory. Nothing extra is committed on the host. Templates get it when rebuilt on a node with the new agent

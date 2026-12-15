@@ -298,6 +298,23 @@ impl ArtifactStore {
 	/// The manifest served to peers (`GET /artifacts/{id}/manifest`),
 	/// hashing the served files on first use.
 	pub async fn manifest(&self, build_id: &str) -> Result<Option<ArtifactManifest>> {
+		if self.local_meta(build_id).is_none() {
+			return Ok(None);
+		}
+		// Detached: hashing a multi-GiB image outlasts a peer's 30 s request
+		// timeout, and dropping the request must not throw the work away, or
+		// no peer could ever fetch a build whose manifest isn't cached yet.
+		// The next request reads the manifest this task writes.
+		let store = self.clone();
+		let id = build_id.to_owned();
+		tokio::spawn(async move { store.compute_manifest(&id).await })
+			.await
+			.context("hashing the artifact manifest")?
+	}
+
+	/// [`Self::manifest`]'s cached-or-hashed manifest, under the build's
+	/// manifest lock.
+	async fn compute_manifest(&self, build_id: &str) -> Result<Option<ArtifactManifest>> {
 		let Some(meta) = self.local_meta(build_id) else {
 			return Ok(None);
 		};
@@ -1106,6 +1123,30 @@ mod tests {
 		assert!(store.delete("b1").await.unwrap());
 		assert!(!dir.exists());
 		assert!(!store.delete("b1").await.unwrap());
+	}
+
+	#[tokio::test]
+	async fn a_manifest_request_dropped_mid_hash_still_caches_it() {
+		let data = tempfile::tempdir().unwrap();
+		let store =
+			ArtifactStore::new(data.path(), host(), "s".into(), reqwest::Client::new()).unwrap();
+		let dir = store.build_dir("b1").unwrap();
+		std::fs::create_dir_all(dir.join(SNAPSHOT)).unwrap();
+		std::fs::write(dir.join(ROOTFS), b"rootfs").unwrap();
+		std::fs::write(dir.join(SNAPSHOT).join("current-generation"), b"1").unwrap();
+		store.commit("b1", meta("b1")).await.unwrap();
+		store.manifest("b1").await.unwrap().unwrap();
+		std::fs::remove_file(dir.join(MANIFEST)).unwrap();
+
+		// One poll starts the hashing, then the request is dropped, as a
+		// peer's timed-out request is.
+		let dropped = tokio::time::timeout(std::time::Duration::ZERO, store.manifest("b1")).await;
+		assert!(dropped.is_err(), "the request was not dropped mid-hash");
+		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+		while !dir.join(MANIFEST).exists() {
+			assert!(tokio::time::Instant::now() < deadline, "the dropped hashing was discarded");
+			tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+		}
 	}
 
 	#[tokio::test]
