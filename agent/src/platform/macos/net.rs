@@ -17,6 +17,8 @@ const SCUTIL: &str = "/usr/sbin/scutil";
 const DEFAULT_HOSTNAME: &str = "vibemon";
 /// How long `configd` may take to apply the address.
 const APPLY_WAIT: Duration = Duration::from_secs(10);
+/// How long a setting is retried ([`set`]).
+const SET_WAIT: Duration = Duration::from_secs(10);
 
 /// Point the primary interface at `ip/prefix` via `gw`, set the resolvers if
 /// any are given, and set the host name.
@@ -38,8 +40,8 @@ pub fn apply_net_config(
 
 	set_hostname(hostname)?;
 	let service = service()?;
-	run(NETWORKSETUP, &["-setnetworkserviceenabled", &service, "on"])?;
-	run(NETWORKSETUP, &[
+	set(NETWORKSETUP, &["-setnetworkserviceenabled", &service, "on"])?;
+	set(NETWORKSETUP, &[
 		"-setmanual",
 		&service,
 		&ip.to_string(),
@@ -49,9 +51,23 @@ pub fn apply_net_config(
 	if !dns.is_empty() {
 		let mut args = vec!["-setdnsservers", &service];
 		args.extend(dns.iter().map(String::as_str));
-		run(NETWORKSETUP, &args)?;
+		set(NETWORKSETUP, &args)?;
 	}
 	wait_for_address(ip)
+}
+
+/// [`run`] a command that changes a setting. Early in the boot other services
+/// write the same preferences file, and whoever commits second fails ("stale
+/// version of object"), so a failure is retried for a while.
+fn set(program: &str, args: &[&str]) -> Result<(), String> {
+	let deadline = Instant::now() + SET_WAIT;
+	loop {
+		match run(program, args) {
+			Ok(_) => return Ok(()),
+			Err(err) if Instant::now() >= deadline => return Err(err),
+			Err(_) => thread::sleep(Duration::from_millis(100)),
+		}
+	}
 }
 
 /// Run a tool; its standard output on success. `networksetup` reports errors
@@ -92,7 +108,7 @@ fn set_hostname(requested: Option<&str>) -> Result<(), String> {
 		.map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
 		.collect();
 	for (key, value) in [("HostName", &name), ("ComputerName", &name), ("LocalHostName", &label)] {
-		run(SCUTIL, &["--set", key, value])?;
+		set(SCUTIL, &["--set", key, value])?;
 	}
 	Ok(())
 }
@@ -104,7 +120,7 @@ fn service() -> Result<String, String> {
 	if let Some(service) = service_of(&order()?, IFACE) {
 		return Ok(service);
 	}
-	run(NETWORKSETUP, &["-detectnewhardware"])?;
+	set(NETWORKSETUP, &["-detectnewhardware"])?;
 	service_of(&order()?, IFACE).ok_or_else(|| format!("no network service for {IFACE}"))
 }
 
