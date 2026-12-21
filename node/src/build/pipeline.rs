@@ -45,7 +45,7 @@ use crate::{
 	envd::EnvdClient,
 	gc4::{AgentClient, ExecEvent, ExecRequest, MountRequest},
 	oci::{self, ResolvedImage},
-	vm::{BUILD_VM_PREFIX, Boot, BuildNet, Disk, FsShare, Vm, VmSpec},
+	vm::{Boot, BuildNet, Disk, FsShare, Vm, VmSpec},
 };
 
 const UNPACK_READY: Duration = Duration::from_mins(1);
@@ -1465,15 +1465,18 @@ pub(super) async fn regenerate_snapshot(
 	builder.inner.store.commit(&build_id, meta).await
 }
 
+/// Every phase that runs a VM ([`vm_name`]).
+pub(super) const VM_PHASES: [&str; 3] = ["unpack", "steps", "template"];
+
 /// VM instance name for a build phase (`b-<16 hex>-<phase>`).
-fn vm_name(build_id: &str, phase: &str) -> String {
+pub(super) fn vm_name(build_id: &str, phase: &str) -> String {
 	let id: String = build_id
 		.chars()
 		.filter(char::is_ascii_alphanumeric)
 		.map(|c| c.to_ascii_lowercase())
 		.take(16)
 		.collect();
-	format!("{BUILD_VM_PREFIX}{id}-{phase}")
+	format!("b-{id}-{phase}")
 }
 
 /// Kernel command line booting the generated initramfs (agent as `/init`).

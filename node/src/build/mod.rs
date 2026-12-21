@@ -26,7 +26,7 @@ use std::{
 		Arc,
 		atomic::{AtomicU32, Ordering},
 	},
-	time::Instant,
+	time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -45,7 +45,7 @@ use crate::{
 	artifacts::{ArtifactStore, BUILD_LOG, HostIdentity},
 	macos::MacosBuilds,
 	oci::OciClient,
-	vm::VmRuntime,
+	vm::{ControlClient, VmRuntime},
 };
 
 /// Static configuration of the node's builder.
@@ -196,6 +196,34 @@ impl Builder {
 				initramfs: OnceCell::new(),
 			}),
 		})
+	}
+
+	/// Ends the VMs of builds a previous process of this node was running. The
+	/// builds died with it, but VMMs outlive the node: they would hold memory,
+	/// and a Mac's guest slots, until their deadline. Only builds in this data
+	/// directory: other nodes may share the run directory. Call once, before
+	/// any build starts.
+	pub async fn end_orphaned_vms(&self) {
+		let Ok(builds) = std::fs::read_dir(self.inner.config.data_dir.join("builds")) else {
+			return;
+		};
+		for build in builds.filter_map(Result::ok) {
+			let Ok(id) = build.file_name().into_string() else {
+				continue;
+			};
+			for phase in pipeline::VM_PHASES {
+				let name = pipeline::vm_name(&id, phase);
+				let socket = self.inner.vms.instance_dir(&name).join("api.sock");
+				if socket.exists()
+					&& ControlClient::new(socket)
+						.call("quit", serde_json::Value::Null, Duration::from_secs(10))
+						.await
+						.is_ok()
+				{
+					tracing::info!(vm = name, "ended a build VM of the previous node process");
+				}
+			}
+		}
 	}
 
 	/// The local artifact store.
@@ -477,7 +505,9 @@ fn validate(req: &StartBuild) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-	use std::{path::Path, time::Duration};
+	use std::path::Path;
+
+	use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 	use super::*;
 	use crate::{
@@ -541,6 +571,48 @@ mod tests {
 			force:            false,
 			template_version: crate::api::TemplateVersion::V2_1,
 		}
+	}
+
+	/// A live VMM named `name` in the run directory of [`builder`]; resolves to
+	/// the first method it is asked.
+	fn fake_vmm(dir: &Path, name: &str) -> tokio::task::JoinHandle<String> {
+		let instance = dir.join("run").join(name);
+		std::fs::create_dir_all(&instance).unwrap();
+		let listener = tokio::net::UnixListener::bind(instance.join("api.sock")).unwrap();
+		tokio::spawn(async move {
+			let (mut stream, _) = listener.accept().await.unwrap();
+			stream
+				.write_all(b"{\"vmm\":\"t\",\"api\":1}\n")
+				.await
+				.unwrap();
+			let mut stream = BufReader::new(stream);
+			let mut line = String::new();
+			stream.read_line(&mut line).await.unwrap();
+			let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+			stream
+				.write_all(b"{\"ok\":true,\"result\":{}}\n")
+				.await
+				.unwrap();
+			request["method"].as_str().unwrap().to_owned()
+		})
+	}
+
+	#[tokio::test]
+	async fn a_restarted_node_ends_its_own_build_vms_and_no_other_nodes() {
+		let dir = tempfile::tempdir().unwrap();
+		let builder = builder(dir.path());
+		let (ours, theirs) =
+			("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+		std::fs::create_dir_all(dir.path().join("data/builds").join(ours)).unwrap();
+		// Another node of this user, with its own data directory, is building.
+		let orphan = fake_vmm(dir.path(), &pipeline::vm_name(ours, "steps"));
+		let live = fake_vmm(dir.path(), &pipeline::vm_name(theirs, "steps"));
+
+		builder.end_orphaned_vms().await;
+		let asked = tokio::time::timeout(Duration::from_secs(10), orphan).await;
+		assert_eq!(asked.unwrap().unwrap(), "quit");
+		assert!(!live.is_finished(), "a build of another node was touched");
+		live.abort();
 	}
 
 	/// Sources that fetch the parent build from `url`.

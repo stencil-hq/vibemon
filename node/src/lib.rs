@@ -152,7 +152,6 @@ impl Node {
 		.await
 		.context("starting egress enforcement")?;
 		net.set_egress(egress.clone());
-		vms.end_orphaned_builds().await;
 		let envd_version = vmon_agent::envd::ENVD_VERSION.to_owned();
 		let builder = Builder::new(
 			BuildConfig {
@@ -189,6 +188,7 @@ impl Node {
 			},
 			vms.clone(),
 		)?;
+		builder.end_orphaned_vms().await;
 		let volumes = VolumeStore::new(config.volumes_root()).context("opening volume root")?;
 		let sandboxes = SandboxManager::new(
 			ManagerConfig {

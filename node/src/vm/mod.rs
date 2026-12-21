@@ -230,9 +230,6 @@ impl std::fmt::Debug for VmRuntime {
 	}
 }
 
-/// Starts the name of every build VM; sandbox IDs have no `-`.
-pub const BUILD_VM_PREFIX: &str = "b-";
-
 /// Network attachment for a template-build VM.
 #[derive(Debug)]
 pub struct BuildNet {
@@ -362,32 +359,6 @@ impl VmRuntime {
 		let extra_args = net.build_filter(&dir.join("net-policy.json"))?;
 		let lease = net.acquire_unfiltered().await?;
 		Ok(BuildNet { net: lease.vm_net(), extra_args, lease })
-	}
-
-	/// Ends the build VMs a previous node process left. Their builds died with
-	/// it, but VMMs outlive the node: they would hold memory, and a Mac's guest
-	/// slots, until their deadline.
-	pub async fn end_orphaned_builds(&self) {
-		let Ok(entries) = fs::read_dir(&self.inner.config.run_dir) else {
-			return;
-		};
-		for entry in entries.filter_map(Result::ok) {
-			if !entry
-				.file_name()
-				.to_str()
-				.is_some_and(|name| name.starts_with(BUILD_VM_PREFIX))
-			{
-				continue;
-			}
-			let control = ControlClient::new(entry.path().join("api.sock"));
-			if control
-				.call("quit", Value::Null, Duration::from_secs(10))
-				.await
-				.is_ok()
-			{
-				tracing::info!(vm = ?entry.file_name(), "ended a build VM of a previous node process");
-			}
-		}
 	}
 
 	/// Spawns `vmon vmm` for `spec` and waits until both the control socket
