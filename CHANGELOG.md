@@ -4,6 +4,13 @@ All notable changes to this project are recorded here.
 
 ## Unreleased
 
+### Added (macOS sandboxes)
+
+- Apple Silicon nodes run macOS sandboxes (`vmon serve --macos-slots`, at most two per Mac) with commands, files, terminals, watches, ports, metrics and network rules as on Linux; pause and resume stay on the same Mac
+- Templates start from `fromImage: "macos:<name>"`, an image made by `vmon macos-image` from an installed macOS disk, for example one with Xcode
+- `runs-on: vmon-macos` runs GitHub Actions jobs on a macOS sandbox from `--ci-macos-template` (default `ci-macos`)
+- Signing `vmon` by hand on macOS now also needs the `com.apple.security.virtualization` entitlement, included in `hvf.entitlements` (`just build` applies it)
+
 ### Added (vmon CI)
 
 - GitHub Actions jobs with `runs-on: vmon-small|vmon|vmon-large|vmon-xlarge` (2/4, 4/8, 8/16, 16/32 vCPU/GiB), optionally `/from=<template>` and `/debug`, run on a fresh sandbox each: the raft leader's CI controller creates the sandbox in the team linked to the GitHub account, starts an ephemeral just-in-time runner in it as `user`, and kills it when the job ends. A failed `debug` job keeps its sandbox for 30 minutes. Unknown labels, unlinked accounts, and disallowed public-repository runs are refused with a reason. Capacity and GitHub rate limits are retried every 15 s. Lost webhooks are redelivered and orphaned runners and sandboxes are reaped every minute. Jobs are capped at 6 hours (docs: Operate → CI runners)

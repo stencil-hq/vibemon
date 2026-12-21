@@ -62,7 +62,7 @@ jobs:
 
 ### The macOS template
 
-vmon ships no `ci-macos` template: **build it before the first `vmon-macos` job**, or jobs are refused. It needs a base image made by `vmon macos-image` (see [`--macos-images`](../reference/serve.md)) with Xcode installed and passwordless `sudo` for its default user, plus GitHub's `osx-arm64` runner in that user's `~/actions-runner`:
+vmon ships no `ci-macos` template: **build it before the first `vmon-macos` job**, or jobs are refused. It needs a base image made by `vmon macos-image` (see [macOS sandboxes](macos.md)) with Xcode installed and passwordless `sudo` for its default user, plus GitHub's `osx-arm64` runner in that user's `~/actions-runner`:
 
 ```python
 from e2b import Template

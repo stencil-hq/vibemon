@@ -7,6 +7,7 @@ What to install on each host: the release assets, platform support, host require
 | | Linux / KVM | macOS 15+ / HVF (Apple Silicon) | Windows / WHP |
 |---|---|---|---|
 | Guest arch | x86_64, aarch64 | aarch64 | x86_64 |
+| macOS guests | — | ✅ up to two per Mac ([setup](../operate/macos.md)) | — |
 | node role | ✅ TAP + NAT, transparent egress proxy | ✅ user-mode NAT, in-VMM egress filter | — |
 | driver role | ✅ | ✅ | — |
 | `vmon vmm` | ✅ | ✅ | ✅ (only component that builds) |

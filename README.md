@@ -119,6 +119,7 @@ One Rust binary, three entry points:
 | | Linux / KVM | macOS 15+ / HVF | Windows / WHP |
 |---|---|---|---|
 | Guest arch | x86_64, aarch64 | aarch64 | x86_64 |
+| macOS guests | — | ✅ up to two per Mac ([setup](https://stencil-hq.github.io/vibemon/operate/macos.html)) | — |
 | `vmon vmm` | ✅ | ✅ | ✅ |
 | node role | ✅ TAP + NAT, transparent egress proxy (domains, SOCKS5, HTTPS header rules) | ✅ user-mode NAT, in-VMM egress filter (CIDRs, DNS-learned domains) | — |
 | driver role | ✅ | ✅ | — |

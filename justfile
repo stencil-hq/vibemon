@@ -237,6 +237,18 @@ agent-musl:
     cp "$target_dir/$triple/release/vmon-agent" "$dest/vmon-agent-$arch"
     echo "guest agent -> $dest/vmon-agent-$arch"
 
+# Build the macOS guest agent beside the vmon binary of the current profile,
+# where `vmon macos-image` and the node role look for it.
+[macos]
+agent-macos:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --release -p vmon-agent --bin vmon-agent
+    built="$(dirname "$({{just_executable()}} _bin release)")/vmon-agent"
+    dest="$(dirname "$({{just_executable()}} _bin {{profile}})")/vmon-agent-macos"
+    cp "$built" "$dest"
+    echo "macOS guest agent -> $dest"
+
 # Build the vmon guest kernels (kernel/README.md) into target/kernel/; args go
 # to kernel/build.sh, e.g. `just kernel --arch aarch64`.
 [linux]
