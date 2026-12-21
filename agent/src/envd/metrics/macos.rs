@@ -1,8 +1,27 @@
 //! CPU ticks and VM statistics from Mach, memory size from sysctl.
 
-/// (busy, total) ticks summed over all CPUs.
+/// (busy, total) ticks (100 Hz) summed over all CPUs.
 pub fn cpu_ticks() -> Result<Option<(u64, u64)>, String> {
-	crate::os::cpu_ticks().map(Some)
+	// SAFETY: plain data; zero is a valid value.
+	let mut load: libc::host_cpu_load_info = unsafe { std::mem::zeroed() };
+	let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
+	// SAFETY: `load` holds `count` integers, which the call may fill.
+	#[allow(deprecated, reason = "libc's mach bindings are stable; no mach2 dependency")]
+	let rc = unsafe {
+		libc::host_statistics(
+			libc::mach_host_self(),
+			libc::HOST_CPU_LOAD_INFO,
+			std::ptr::from_mut(&mut load).cast(),
+			&mut count,
+		)
+	};
+	if rc != libc::KERN_SUCCESS {
+		return Err(format!("host_statistics: kern_return {rc}"));
+	}
+	let ticks = |state: libc::c_int| u64::from(load.cpu_ticks[state as usize]);
+	let busy =
+		ticks(libc::CPU_STATE_USER) + ticks(libc::CPU_STATE_SYSTEM) + ticks(libc::CPU_STATE_NICE);
+	Ok(Some((busy, busy + ticks(libc::CPU_STATE_IDLE))))
 }
 
 /// (total, used, cached) bytes; used = total − free − inactive (gopsutil),

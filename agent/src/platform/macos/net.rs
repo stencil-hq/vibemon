@@ -13,7 +13,7 @@ use std::{
 const IFACE: &str = "en0";
 const NETWORKSETUP: &str = "/usr/sbin/networksetup";
 const SCUTIL: &str = "/usr/sbin/scutil";
-/// Host name when neither the request nor the system names one.
+/// Host name when the system names none.
 const DEFAULT_HOSTNAME: &str = "vibemon";
 /// How long `configd` may take to apply the address.
 const APPLY_WAIT: Duration = Duration::from_secs(10);
@@ -22,13 +22,7 @@ const SET_WAIT: Duration = Duration::from_secs(10);
 
 /// Point the primary interface at `ip/prefix` via `gw`, set the resolvers if
 /// any are given, and set the host name.
-pub fn apply_net_config(
-	ip: &str,
-	prefix: u8,
-	gw: &str,
-	dns: &[String],
-	hostname: Option<&str>,
-) -> Result<(), String> {
+pub fn apply_net_config(ip: &str, prefix: u8, gw: &str, dns: &[String]) -> Result<(), String> {
 	let ip = Ipv4Addr::from_str(ip).map_err(|err| format!("ip: {err}"))?;
 	let gw = Ipv4Addr::from_str(gw).map_err(|err| format!("gw: {err}"))?;
 	let mask = Ipv4Addr::from(u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0));
@@ -38,7 +32,7 @@ pub fn apply_net_config(
 			.map_err(|err| format!("dns {server:?}: {err}"))?;
 	}
 
-	set_hostname(hostname)?;
+	set_hostname()?;
 	let service = service()?;
 	set(NETWORKSETUP, &["-setnetworkserviceenabled", &service, "on"])?;
 	set(NETWORKSETUP, &[
@@ -91,11 +85,10 @@ fn run(program: &str, args: &[&str]) -> Result<String, String> {
 	}
 }
 
-fn set_hostname(requested: Option<&str>) -> Result<(), String> {
+fn set_hostname() -> Result<(), String> {
 	// `scutil --get` fails when the name was never set.
-	let name = requested
-		.map(str::to_owned)
-		.or_else(|| run(SCUTIL, &["--get", "HostName"]).ok())
+	let name = run(SCUTIL, &["--get", "HostName"])
+		.ok()
 		.map(|name| name.trim().to_owned())
 		.filter(|name| !name.is_empty())
 		.unwrap_or_else(|| DEFAULT_HOSTNAME.to_owned());

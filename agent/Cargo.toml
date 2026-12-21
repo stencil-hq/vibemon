@@ -40,7 +40,7 @@ tokio.workspace = true
 ruzstd = "0.9"
 tar.workspace = true
 
-# FSEvents and IOKit speak CoreFoundation.
+# FSEvents speaks CoreFoundation.
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation-sys = "0.8"
 

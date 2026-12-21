@@ -186,13 +186,6 @@ impl<W: Write + Send + 'static> Agent<W> {
 		);
 	}
 
-	fn activity(&self, id: u32) {
-		match platform::activity_sample() {
-			Ok(sample) => self.send_resp(id, sample),
-			Err(error) => self.send_error(id, format!("reading guest activity: {error}")),
-		}
-	}
-
 	fn fs_sync(&self, id: u32) {
 		os::sync_filesystems();
 		self.send_resp(id, json!({"ok": true}));
@@ -913,18 +906,12 @@ impl<W: Write + Send + 'static> Agent<W> {
 	}
 
 	fn handle_kill(&self, id: u32, payload: &[u8]) {
-		// Signal numbers on the wire are Linux numbers.
+		// Hosts send only `SIGKILL`, whose number every guest system shares.
 		let requested = serde_json::from_slice::<Value>(payload)
 			.ok()
 			.and_then(|value| value.get("signal").and_then(Value::as_i64));
 		let signal = match requested {
-			Some(signal) if signal > 0 && signal <= i32::MAX as i64 => {
-				let Some(native) = wire::signal_from_wire(signal as i32) else {
-					self.send_error(id, format!("kill: signal {signal} is not supported"));
-					return;
-				};
-				native
-			},
+			Some(signal) if signal > 0 && signal <= i32::MAX as i64 => signal as i32,
 			_ => libc::SIGTERM,
 		};
 
@@ -1162,8 +1149,7 @@ impl<W: Write + Send + 'static> Agent<W> {
 			_ => Vec::new(),
 		};
 
-		let hostname = request.get("hostname").and_then(Value::as_str);
-		match platform::apply_net_config(&ip, prefix, &gw, &dns, hostname) {
+		match platform::apply_net_config(&ip, prefix, &gw, &dns) {
 			Ok(()) => self.send_resp(id, json!({"ok": true})),
 			Err(err) => self.send_error(id, format!("net_config: {err}")),
 		}

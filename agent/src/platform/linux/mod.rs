@@ -215,6 +215,13 @@ pub fn session_context(
 pub const fn default_exec_env(_env: &mut Vec<(String, String)>) {}
 
 impl<W: Write + Send + 'static> Agent<W> {
+	pub fn activity(&self, id: u32) {
+		match activity_sample() {
+			Ok(sample) => self.send_resp(id, sample),
+			Err(error) => self.send_error(id, format!("reading guest activity: {error}")),
+		}
+	}
+
 	pub fn reseed(&self, id: u32, request: &Value) {
 		match entropy::reseed(request) {
 			Ok(()) => self.send_resp(id, json!({"ok": true})),
@@ -526,7 +533,7 @@ fn power_off() {
 	);
 }
 
-pub fn activity_sample() -> io::Result<Value> {
+fn activity_sample() -> io::Result<Value> {
 	let stat = fs::read_to_string("/proc/stat")?;
 	let cpu_ticks = stat
 		.lines()
@@ -783,13 +790,7 @@ fn reboot_guest() -> Result<(), String> {
 }
 
 /// Point `eth0` at `ip/prefix` via `gw`. The host name is PID 1's business.
-pub fn apply_net_config(
-	ip: &str,
-	prefix: u8,
-	gw: &str,
-	dns: &[String],
-	_hostname: Option<&str>,
-) -> Result<(), String> {
+pub fn apply_net_config(ip: &str, prefix: u8, gw: &str, dns: &[String]) -> Result<(), String> {
 	let ip = Ipv4Addr::from_str(ip).map_err(|err| format!("ip: {err}"))?;
 	let gw = Ipv4Addr::from_str(gw).map_err(|err| format!("gw: {err}"))?;
 	let ifname = CString::new(DEFAULT_IFACE).map_err(|err| err.to_string())?;

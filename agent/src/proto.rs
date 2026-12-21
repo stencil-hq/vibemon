@@ -122,6 +122,7 @@ ops! {
 	/// `{}` → `{ok, version, arch}`.
 	Ping = "ping",
 	/// `{}` → `{ok, cpu_ticks, disk_sectors, network_bytes}` (cumulative).
+	/// Linux guests only.
 	Activity = "activity",
 	/// `{cmd:[..], cwd?, env?:{K:V}, tty?, user?:name|uid}` → no RESP on
 	/// success; `STDOUT`/`STDERR` frames then `EXIT {code, signal}`. The host

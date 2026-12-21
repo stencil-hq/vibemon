@@ -2,7 +2,6 @@
 //! that work through macOS interfaces. `launchd` is PID 1, so there is no init
 //! work and nothing to reap.
 
-mod activity;
 mod net;
 
 use std::{
@@ -18,7 +17,6 @@ use std::{
 	thread,
 };
 
-pub use activity::activity_sample;
 pub use net::apply_net_config;
 use serde_json::{Value, json};
 use vmon_agent::{
@@ -208,6 +206,10 @@ pub fn default_exec_env(env: &mut Vec<(String, String)>) {
 impl<W: Write + Send + 'static> Agent<W> {
 	fn unsupported(&self, id: u32, op: &str) {
 		self.send_error(id, format!("{op} is not supported on macOS guests"));
+	}
+
+	pub fn activity(&self, id: u32) {
+		self.unsupported(id, "activity");
 	}
 
 	pub fn reseed(&self, id: u32, _request: &Value) {

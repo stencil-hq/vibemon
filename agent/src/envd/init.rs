@@ -255,18 +255,17 @@ fn install_ca(bundle: &str) -> io::Result<()> {
 	} else {
 		existing
 	};
-	// The files record a bundle only once the store took it.
-	if targets
-		.iter()
-		.any(|target| !std::fs::read_to_string(target).is_ok_and(|text| text.contains(pem.trim())))
-	{
-		os::trust_ca(&pem)?;
-	}
+	let mut trusted = false;
 	for target in targets {
 		let path = Path::new(target);
 		let current = std::fs::read_to_string(path).unwrap_or_default();
 		if current.contains(pem.trim()) {
 			continue;
+		}
+		// The files record a bundle only once the store took it.
+		if !trusted {
+			os::trust_ca(&pem)?;
+			trusted = true;
 		}
 		if let Some(parent) = path.parent() {
 			std::fs::create_dir_all(parent)?;
