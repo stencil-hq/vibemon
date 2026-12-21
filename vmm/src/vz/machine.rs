@@ -5,7 +5,7 @@
 
 use std::{
 	fs,
-	os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
+	os::fd::{FromRawFd, IntoRawFd, OwnedFd},
 	path::{Path, PathBuf},
 	time::Duration,
 };
@@ -458,8 +458,6 @@ impl Machine {
 			// SAFETY: on the machine's queue, with a block the framework copies.
 			unsafe { device.connectToPort_completionHandler(port, &done) };
 		});
-		let fd = rx.recv_timeout(DIAL_TIMEOUT).ok().flatten()?;
-		debug_assert!(fd.as_raw_fd() >= 0);
-		Some(fd)
+		rx.recv_timeout(DIAL_TIMEOUT).ok().flatten()
 	}
 }

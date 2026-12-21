@@ -53,10 +53,9 @@ pub struct NodeConfig {
 	/// macOS guests this node may run at once (`--macos-slots`), at most
 	/// [`crate::macos::MAX_SLOTS`]; 0 = Linux guests only. Apple Silicon only.
 	pub macos_slots:             u32,
-	/// Prepared macOS images (`--macos-images`); `None` =
-	/// `<data_dir>/macos-images`. Clones are instant only on `data_dir`'s
-	/// volume.
-	pub macos_images:            Option<PathBuf>,
+	/// Prepared macOS images (`--macos-images`). Clones are instant only on
+	/// `data_dir`'s volume.
+	pub macos_images:            PathBuf,
 	/// macOS guest agent; `None` = `vmon-agent-macos` beside `vmon_bin`, if
 	/// any. Template builds install it over an older one.
 	pub macos_agent:             Option<PathBuf>,

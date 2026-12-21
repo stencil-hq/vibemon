@@ -30,11 +30,12 @@ use self::argv::{VmSockets, vmm_argv};
 pub use self::control::{ControlClient, VmmError};
 use crate::{
 	gc4::{AgentClient, AgentStream, ConnectError},
+	macos::{GuestFiles, MacosSlot},
 	net::{NetLease, NetManager},
 };
 
 /// How the VM boots.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum Boot {
 	/// Direct kernel boot.
 	Cold { kernel: PathBuf, initrd: Option<PathBuf>, cmdline: String },
@@ -50,17 +51,15 @@ pub enum Boot {
 	Macos(MacosBoot),
 }
 
-/// The files one macOS guest runs from, all of them its own.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Start of a macOS guest.
+#[derive(Clone, Debug)]
 pub struct MacosBoot {
-	/// Raw disk image.
-	pub disk:     PathBuf,
-	/// The framework's auxiliary storage, belonging to `disk`.
-	pub aux:      PathBuf,
-	/// Platform identity (`hardwareModel`, `machineId`).
-	pub identity: PathBuf,
+	/// The guest's own files.
+	pub files:   GuestFiles,
 	/// Saved state to resume instead of booting.
-	pub restore:  Option<PathBuf>,
+	pub restore: Option<PathBuf>,
+	/// Held until the VMM process is gone.
+	pub slot:    MacosSlot,
 }
 
 /// HTTP page source of a [`Boot::RemotePages`] restore: `GET <url>/<page>`
@@ -231,12 +230,17 @@ impl std::fmt::Debug for VmRuntime {
 	}
 }
 
+/// Starts the name of every build VM; sandbox IDs have no `-`.
+pub const BUILD_VM_PREFIX: &str = "b-";
+
 /// Network attachment for a template-build VM.
 #[derive(Debug)]
 pub struct BuildNet {
 	/// Pass as [`VmSpec::net`].
-	pub net: VmNet,
-	lease:   NetLease,
+	pub net:        VmNet,
+	/// Pass as [`VmSpec::extra_args`].
+	pub extra_args: Vec<String>,
+	lease:          NetLease,
 }
 
 impl BuildNet {
@@ -349,11 +353,41 @@ impl VmRuntime {
 		self.inner.config.run_dir.join(name)
 	}
 
-	/// Allocates networking for a template-build VM (unrestricted egress).
-	pub async fn build_network(&self, name: &str) -> anyhow::Result<BuildNet> {
+	/// Allocates networking for a template-build VM: unrestricted egress on a
+	/// TAP, all but the always-denied ranges on user-mode NAT. `dir` is the
+	/// build's directory.
+	pub async fn build_network(&self, name: &str, dir: &Path) -> anyhow::Result<BuildNet> {
 		validate_name(name)?;
-		let lease = self.inner.config.net.acquire_unfiltered().await?;
-		Ok(BuildNet { net: lease.vm_net(), lease })
+		let net = &self.inner.config.net;
+		let extra_args = net.build_filter(&dir.join("net-policy.json"))?;
+		let lease = net.acquire_unfiltered().await?;
+		Ok(BuildNet { net: lease.vm_net(), extra_args, lease })
+	}
+
+	/// Ends the build VMs a previous node process left. Their builds died with
+	/// it, but VMMs outlive the node: they would hold memory, and a Mac's guest
+	/// slots, until their deadline.
+	pub async fn end_orphaned_builds(&self) {
+		let Ok(entries) = fs::read_dir(&self.inner.config.run_dir) else {
+			return;
+		};
+		for entry in entries.filter_map(Result::ok) {
+			if !entry
+				.file_name()
+				.to_str()
+				.is_some_and(|name| name.starts_with(BUILD_VM_PREFIX))
+			{
+				continue;
+			}
+			let control = ControlClient::new(entry.path().join("api.sock"));
+			if control
+				.call("quit", Value::Null, Duration::from_secs(10))
+				.await
+				.is_ok()
+			{
+				tracing::info!(vm = ?entry.file_name(), "ended a build VM of a previous node process");
+			}
+		}
 	}
 
 	/// Spawns `vmon vmm` for `spec` and waits until both the control socket
@@ -361,9 +395,10 @@ impl VmRuntime {
 	/// error carries the console and VMM log tails.
 	pub async fn launch(&self, spec: VmSpec) -> anyhow::Result<Vm> {
 		validate_name(&spec.name)?;
-		if matches!(spec.boot, Boot::Macos(_)) && (spec.disk.is_some() || spec.gpu.is_some()) {
-			bail!("a macOS guest takes no extra disk or GPUs");
-		}
+		let macos_slot = match &spec.boot {
+			Boot::Macos(boot) => Some(boot.slot.clone()),
+			_ => None,
+		};
 		let _permit = self
 			.inner
 			.boot
@@ -438,6 +473,7 @@ impl VmRuntime {
 		let status_dir = run_dir.clone();
 		tokio::spawn(async move {
 			let status = child.wait().await;
+			drop(macos_slot);
 			let exit =
 				VmExit { code: status.ok().and_then(|s| s.code()), reason: read_status(&status_dir) };
 			let _ = exit_tx.send(Some(exit));
@@ -477,8 +513,14 @@ impl VmRuntime {
 
 	/// Re-attaches to a live VMM left by a previous node process (restart
 	/// recovery): verifies the pid, pings the control socket, and reconnects
-	/// the agent with a fresh epoch.
-	pub async fn adopt(&self, name: &str, pid: u32, console_log: PathBuf) -> anyhow::Result<Vm> {
+	/// the agent with a fresh epoch. `macos_slot` is held until it is gone.
+	pub async fn adopt(
+		&self,
+		name: &str,
+		pid: u32,
+		console_log: PathBuf,
+		macos_slot: Option<MacosSlot>,
+	) -> anyhow::Result<Vm> {
 		validate_name(name)?;
 		if !pid_alive(pid) {
 			bail!("vmm pid {pid} is gone");
@@ -494,6 +536,7 @@ impl VmRuntime {
 			while pid_alive(pid) {
 				tokio::time::sleep(Duration::from_millis(500)).await;
 			}
+			drop(macos_slot);
 			let _ = exit_tx.send(Some(VmExit { code: None, reason: read_status(&status_dir) }));
 		});
 		Ok(Vm::new(name.to_owned(), pid, run_dir, control, agent, agent_sock, exit_rx, console_log))

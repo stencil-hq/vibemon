@@ -9,6 +9,10 @@ All notable changes to this project are recorded here.
 - Apple Silicon nodes run macOS sandboxes (`vmon serve --macos-slots`, at most two per Mac) with commands, files, terminals, watches, ports, metrics and network rules as on Linux; pause and resume stay on the same Mac
 - Templates start from `fromImage: "macos:<name>"`, an image made by `vmon macos-image` from an installed macOS disk, for example one with Xcode
 - `runs-on: vmon-macos` runs GitHub Actions jobs on a macOS sandbox from `--ci-macos-template` (default `ci-macos`)
+- Template builds on a Mac node, of Linux templates too, no longer reach private networks or services of the Mac itself, as sandboxes never could; `--egress-internal-allow` still opens ranges
+- Sandboxes on every node can no longer reach `0.0.0.0/8` and multicast addresses, which led to the host or its network
+- Auto-pause keeps a sandbox's files when its memory cannot be saved, instead of killing the sandbox
+- A restarted node ends the build VMs its previous process left behind
 - Signing `vmon` by hand on macOS now also needs the `com.apple.security.virtualization` entitlement, included in `hvf.entitlements` (`just build` applies it)
 
 ### Added (vmon CI)

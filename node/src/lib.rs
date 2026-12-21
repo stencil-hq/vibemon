@@ -135,10 +135,7 @@ impl Node {
 			macos::MAX_SLOTS
 		);
 		let macos_slots = macos::MacosSlots::new(config.macos_slots);
-		let macos_images = config
-			.macos_images
-			.clone()
-			.unwrap_or_else(|| config.data_dir.join("macos-images"));
+		let macos_images = config.macos_images.clone();
 		let vms = VmRuntime::new(VmRuntimeConfig {
 			vmon_bin: config.vmon_bin.clone(),
 			run_dir: config.run_dir.clone(),
@@ -155,6 +152,7 @@ impl Node {
 		.await
 		.context("starting egress enforcement")?;
 		net.set_egress(egress.clone());
+		vms.end_orphaned_builds().await;
 		let envd_version = vmon_agent::envd::ENVD_VERSION.to_owned();
 		let builder = Builder::new(
 			BuildConfig {

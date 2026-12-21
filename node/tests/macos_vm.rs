@@ -76,29 +76,21 @@ async fn sh(vm: &Vm, script: &str) -> (i32, String) {
 }
 
 /// Connects to the agent's vsock port from inside the guest, by every address
-/// that could mean this guest, and exits 1 if the agent ever answers. Without
-/// arguments it prints the guest's own address, which only root may ask for;
-/// the attempts get it as their argument.
+/// that could mean this guest, and exits 1 if the agent ever answers (2 if the
+/// guest does not know its own address).
 const HIJACK: &str = r#"
-#include <fcntl.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/vsock.h>
 #include <unistd.h>
-int main(int argc, char **argv) {
+int main(void) {
 	unsigned own = 0;
 	int answered = 0;
-	if (argc < 2) {
-		int device = open("/dev/vsock", O_RDONLY);
-		if (device < 0 || ioctl(device, IOCTL_VM_SOCKETS_GET_LOCAL_CID, &own)) return 2;
-		printf("%u\n", own);
-		return 0;
-	}
-	unsigned cids[] = { atoi(argv[1]), 1, VMADDR_CID_HOST };
+	if (ioctl(socket(AF_VSOCK, SOCK_STREAM, 0), IOCTL_VM_SOCKETS_GET_LOCAL_CID, &own)) return 2;
+	unsigned cids[] = { own, 1, VMADDR_CID_HOST };
 	alarm(60);
 	for (int i = 0; i < 3; i++) {
 		struct sockaddr_vm to;
@@ -163,8 +155,12 @@ async fn serve_context() -> String {
 	url
 }
 
-/// Builds a template that uses every step kind and a start command.
+/// Builds a template that uses every step kind, a start command, and the
+/// ready command of the SDK's `wait_for_port`. A step also proves that builds
+/// cannot reach services of the Mac.
 async fn build_template(builder: &Builder, image: &str, user: &str) -> ArtifactInfo {
+	let context = serve_context().await;
+	let port = context.rsplit(':').next().unwrap().to_owned();
 	let mut copy = step("COPY", &["app", "/Users/Shared/app", "", ""]);
 	copy.files_hash = Some("ab".repeat(32));
 	let build_id = uuid::Uuid::new_v4().to_string();
@@ -181,19 +177,22 @@ async fn build_template(builder: &Builder, image: &str, user: &str) -> ArtifactI
 			step("USER", &[user]),
 			step("WORKDIR", &[&format!("/Users/{user}/work")]),
 			step("RUN", &["\"$APP/run.sh\" > out && pwd > dir"]),
+			step("RUN", &["curl -fsS -m 20 -o /dev/null https://api.github.com"]),
+			step("RUN", &[&format!("! curl -sS -m 5 -o /dev/null http://10.0.2.2:{port}/")]),
 		],
-		start_cmd:        Some("echo \"$GREETING\" > /tmp/service; exec sleep 100000".into()),
-		ready_cmd:        Some("test -s /tmp/service".into()),
+		start_cmd:        Some(
+			"echo \"$GREETING\" > /tmp/service; exec python3 -m http.server 8123 -d /tmp".into(),
+		),
+		ready_cmd:        Some("[ -n \"$(ss -Htuln sport = :8123)\" ]".into()),
 		vcpus:            VCPUS,
 		memory_mb:        MEMORY_MB,
-		disk_mb:          1024,
+		disk_mb:          200_000,
 		file_sources:     Vec::new(),
 		force:            false,
 		template_version: TemplateVersion::V2_1,
-		guest_os:         GuestOs::Macos,
 	};
 	let started = Instant::now();
-	let sources = Sources { files: vec![serve_context().await], parent: Vec::new() };
+	let sources = Sources { files: vec![context], parent: Vec::new() };
 	builder.start(request, sources).unwrap();
 	let mut offset = 0;
 	loop {
@@ -225,10 +224,10 @@ async fn macos_template_and_sandbox_lifecycle() {
 	let vmon_bin = env_path("VMON_BIN");
 	let image_dir = env_path("VMON_MACOS_IMAGE");
 	let image = Image::open(&image_dir).unwrap();
-	// Beside the image: clones are instant only on the same volume.
+	// On the image's volume, where clones are instant.
 	let data = tempfile::Builder::new()
 		.prefix("vmon-macos-e2e")
-		.tempdir_in(image_dir.parent().unwrap())
+		.tempdir_in(vmon_bin.parent().unwrap())
 		.unwrap();
 	let run_dir = PathBuf::from(format!("/tmp/vmon-mac-{}", std::process::id()));
 
@@ -248,6 +247,7 @@ async fn macos_template_and_sandbox_lifecycle() {
 	})
 	.await
 	.unwrap();
+	vms.net().set_egress(egress.clone());
 	let slots = MacosSlots::new(1);
 	let builder = Builder::new(
 		BuildConfig {
@@ -375,9 +375,7 @@ async fn macos_template_and_sandbox_lifecycle() {
 		.await
 		.unwrap();
 	assert_eq!(sh(&vm, "cc -o /tmp/hijack /tmp/hijack.c").await.0, 0, "the image has no compiler");
-	let (code, own) = sh(&vm, "/tmp/hijack").await;
-	assert_eq!(code, 0, "the guest has no vsock address");
-	let (code, tried) = sh(&vm, &format!("sudo -u {user} /tmp/hijack {own}")).await;
+	let (code, tried) = sh(&vm, &format!("sudo -u {user} /tmp/hijack")).await;
 	eprintln!("agent port from inside the guest: {tried}");
 	assert_eq!(code, 0, "the agent answered a process of its own guest");
 	assert_eq!(sh(&vm, "true").await.0, 0, "the attempts cut off the host's channel");

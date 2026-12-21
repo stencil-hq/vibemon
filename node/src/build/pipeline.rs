@@ -14,7 +14,6 @@
 //!   no shares; runs configure, start/ready, then pause + snapshot.
 
 use std::{
-	collections::BTreeSet,
 	path::{Path, PathBuf},
 	time::{Duration, Instant},
 };
@@ -30,7 +29,7 @@ use super::{
 	cache::{self, CopyPolicy, LayerDef},
 	log::{BuildLog, LineSplitter},
 	provision,
-	steps::{self, BuildContext, CONTEXT_MOUNT, CopySpec, Step},
+	steps::{self, BuildContext, CopySpec, Step},
 };
 use crate::{
 	api::{ArtifactInfo, BuildBase, GuestInit, GuestOs, StartBuild, TemplateVersion},
@@ -45,16 +44,15 @@ use crate::{
 	client::NodeClient,
 	envd::EnvdClient,
 	gc4::{AgentClient, ExecEvent, ExecRequest, MountRequest},
-	macos::MacosSlot,
 	oci::{self, ResolvedImage},
-	vm::{Boot, BuildNet, Disk, FsShare, Vm, VmSpec},
+	vm::{BUILD_VM_PREFIX, Boot, BuildNet, Disk, FsShare, Vm, VmSpec},
 };
 
 const UNPACK_READY: Duration = Duration::from_mins(1);
 const STEPS_READY: Duration = Duration::from_mins(2);
 const TEMPLATE_READY: Duration = Duration::from_mins(5);
 /// VMM hard deadline for any build VM.
-pub(super) const VM_DEADLINE: Duration = Duration::from_hours(3);
+const VM_DEADLINE: Duration = Duration::from_hours(3);
 const OCI_UNPACK_TIMEOUT: Duration = Duration::from_mins(30);
 const PROVISION_TIMEOUT: Duration = Duration::from_mins(20);
 const CONFIGURE_TIMEOUT: Duration = Duration::from_mins(5);
@@ -80,7 +78,7 @@ const HELPER_MEMORY_MB: u64 = 1024;
 const HELPER_VCPUS: u32 = 2;
 /// virtio-fs tags.
 const LAYERS_TAG: &str = "layers";
-pub(super) const CONTEXT_TAG: &str = "context";
+const CONTEXT_TAG: &str = "context";
 const LAYERS_MOUNT: &str = "/mnt/layers";
 const UNPACK_ROOT: &str = "/mnt/root";
 
@@ -146,17 +144,15 @@ const fn outgrows_base(overlay_bytes: u64, base_bytes: u64) -> bool {
 	overlay_bytes > base_bytes
 }
 
-/// Kills a build VM (and releases its network and macOS slot) if the build is
-/// dropped or fails.
+/// Kills a build VM (and releases its network) if the build is dropped or
+/// fails.
 pub(super) struct VmGuard {
-	pub vm:         Option<Vm>,
-	pub net:        Option<BuildNet>,
-	/// Slot of a macOS guest, freed once the VM is gone.
-	pub macos_slot: Option<MacosSlot>,
+	vm:  Option<Vm>,
+	net: Option<BuildNet>,
 }
 
 impl VmGuard {
-	pub const fn vm(&self) -> &Vm {
+	pub(super) const fn vm(&self) -> &Vm {
 		self.vm.as_ref().expect("guard holds a vm until finished")
 	}
 
@@ -170,7 +166,7 @@ impl VmGuard {
 	}
 
 	/// Waits for a guest-initiated power-off, killing the VM after `grace`.
-	pub async fn wait_poweroff(mut self, grace: Duration) -> Result<()> {
+	pub(super) async fn wait_poweroff(mut self, grace: Duration) -> Result<()> {
 		let Some(vm) = self.vm.take() else {
 			return Ok(());
 		};
@@ -188,14 +184,13 @@ impl Drop for VmGuard {
 	fn drop(&mut self) {
 		let Some(vm) = self.vm.take() else { return };
 		let net = self.net.take();
-		let macos_slot = self.macos_slot.take();
 		if vm.exited().is_some() {
 			return;
 		}
 		if let Ok(handle) = tokio::runtime::Handle::try_current() {
 			handle.spawn(async move {
 				vm.kill().await;
-				drop((net, macos_slot));
+				drop(net);
 			});
 		}
 	}
@@ -291,11 +286,7 @@ impl Job {
 					format!("[base] FROM TEMPLATE {build_id}"),
 				)
 			},
-			BuildBase::MacosImage { name } => {
-				return Err(fail(BASE)(anyhow!(
-					"macOS image {name} cannot be the base of a Linux build"
-				)));
-			},
+			BuildBase::MacosImage { .. } => unreachable!("built by the macOS pipeline"),
 		};
 		let base_key =
 			cache::base_key(&base_identity, req.disk_mb, &provision::fingerprint(), &agent_digest);
@@ -440,59 +431,33 @@ impl Job {
 		if needs_provision || refresh_agent || start < last {
 			let steps_started = Instant::now();
 			let to_run: Vec<&LayerPlan> = layers[start + 1..].iter().collect();
-			let copy_hashes: BTreeSet<&str> = to_run
+			let steps: Vec<_> = to_run
 				.iter()
-				.filter_map(|l| match &l.action {
-					Action::Step(Step::Copy(_), Some(hash)) => Some(hash.as_str()),
-					_ => None,
-				})
+				.map(|l| (l.label.as_str(), &l.action))
 				.collect();
-			let context_dir = cfg
-				.data_dir
-				.join("cache")
-				.join("context")
-				.join(&req.template_id);
-			for hash in &copy_hashes {
-				ensure_file_context(&builder, &req, &sources.files, &context_dir, hash)
-					.await
-					.map_err(|e| {
-						let label = to_run
-							.iter()
-							.find(|l| matches!(&l.action, Action::Step(_, Some(h)) if h == hash))
-							.map_or(BASE, |l| l.label.as_str());
-						BuildFailure::new(Some(label), &e)
-					})?;
-			}
-			let shares = if copy_hashes.is_empty() {
-				Vec::new()
-			} else {
-				vec![FsShare::ReadOnly { tag: CONTEXT_TAG.to_owned(), dir: context_dir.clone() }]
-			};
+			let contexts = fetch_contexts(&builder, &req, &sources.files, &steps).await?;
 			let label_on_boot = if needs_provision {
 				BASE
 			} else {
 				to_run.first().map_or(BASE, |l| l.label.as_str())
 			};
 			let size = (req.vcpus.max(HELPER_VCPUS), req.memory_mb.max(HELPER_MEMORY_MB));
-			let guard =
-				boot_helper(&builder, &req.build_id, "steps", size, &rootfs, &build_dir, shares)
-					.await
-					.map_err(fail(label_on_boot))?;
+			// The agent is PID 1.
+			let boot = Boot::Cold {
+				kernel:  cfg.kernel.clone(),
+				initrd:  None,
+				cmdline: kernel_cmdline(&cfg.arch, provision::ENVD_PATH),
+			};
+			let disk = Some(Disk::Direct { path: rootfs.clone(), read_only: false });
+			let guard = boot_steps(&builder, &req.build_id, size, (boot, disk), STEPS_READY, contexts)
+				.await
+				.map_err(fail(label_on_boot))?;
 			let vm = guard.vm().clone();
 			let agent = vm.agent();
-			if !copy_hashes.is_empty() {
-				agent
-					.mount(&MountRequest {
-						source:    CONTEXT_TAG.to_owned(),
-						path:      CONTEXT_MOUNT.to_owned(),
-						fstype:    "virtiofs".to_owned(),
-						read_only: true,
-					})
-					.await
-					.map_err(fail(label_on_boot))?;
-			}
 			if refresh_agent {
-				install_agent(&builder, &agent).await.map_err(fail(BASE))?;
+				install_agent(&agent, &cfg.agent_binary, provision::ENVD_PATH)
+					.await
+					.map_err(fail(BASE))?;
 			}
 			if needs_provision {
 				log.info(Some(BASE), "Provisioning sandbox template");
@@ -745,7 +710,7 @@ async fn unpack(
 		gpu:           None,
 	};
 	let vm = inner.vms.launch(spec).await?;
-	let guard = VmGuard { vm: Some(vm), net: None, macos_slot: None };
+	let guard = VmGuard { vm: Some(vm), net: None };
 	let agent = guard.vm().agent();
 	agent
 		.mount(&MountRequest {
@@ -805,53 +770,96 @@ async fn unpack(
 	guard.wait_poweroff(POWEROFF_GRACE).await
 }
 
-/// Boots the rootfs with the agent as PID 1 and network (steps VM) at
-/// `(vcpus, memory_mb)`.
-async fn boot_helper(
+/// Fetches the file contexts of the COPY steps in `steps` (label and action)
+/// into the template's context directory; that directory, if there are any.
+pub(super) async fn fetch_contexts(
+	builder: &Builder,
+	req: &StartBuild,
+	file_sources: &[String],
+	steps: &[(&str, &Action)],
+) -> Result<Option<PathBuf>, BuildFailure> {
+	let dir = builder
+		.inner
+		.config
+		.data_dir
+		.join("cache")
+		.join("context")
+		.join(&req.template_id);
+	let mut found = false;
+	for (label, action) in steps {
+		if let Action::Step(Step::Copy(_), Some(hash)) = action {
+			ensure_file_context(builder, req, file_sources, &dir, hash)
+				.await
+				.map_err(fail(label))?;
+			found = true;
+		}
+	}
+	Ok(found.then_some(dir))
+}
+
+/// Boots a build's steps VM from `(boot, disk)` at `(vcpus, memory_mb)`, with
+/// network, the host's time and `contexts` mounted for its COPY steps.
+pub(super) async fn boot_steps(
 	builder: &Builder,
 	build_id: &str,
-	phase: &str,
 	(vcpus, memory_mb): (u32, u64),
-	rootfs: &Path,
-	build_dir: &Path,
-	shares: Vec<FsShare>,
+	(boot, disk): (Boot, Option<Disk>),
+	ready_timeout: Duration,
+	contexts: Option<PathBuf>,
 ) -> Result<VmGuard> {
 	let inner = &builder.inner;
-	let name = vm_name(build_id, phase);
-	let net = inner.vms.build_network(&name).await?;
+	let build_dir = inner.store.build_dir(build_id)?;
+	let context_mount = steps::context_mount(match boot {
+		Boot::Macos(_) => GuestOs::Macos,
+		_ => GuestOs::Linux,
+	});
+	let mounted = contexts.is_some();
+	let name = vm_name(build_id, "steps");
+	let net = inner.vms.build_network(&name, &build_dir).await?;
 	let spec = VmSpec {
 		name,
-		boot: Boot::Cold {
-			kernel:  inner.config.kernel.clone(),
-			initrd:  None,
-			cmdline: kernel_cmdline(&inner.config.arch, provision::ENVD_PATH),
-		},
+		boot,
 		vcpus,
 		memory_mb,
-		disk: Some(Disk::Direct { path: rootfs.to_owned(), read_only: false }),
-		shares,
+		disk,
+		shares: contexts
+			.map(|dir| FsShare::ReadOnly { tag: CONTEXT_TAG.to_owned(), dir })
+			.into_iter()
+			.collect(),
 		net: net.net.clone(),
 		snapshot_root: None,
-		console_log: build_dir.join(format!("console-{phase}.log")),
+		console_log: build_dir.join("console-steps.log"),
 		timeout: Some(VM_DEADLINE),
-		ready_timeout: STEPS_READY,
-		extra_args: Vec::new(),
+		ready_timeout,
+		extra_args: net.extra_args.clone(),
 		gpu: None,
 	};
 	let vm = inner.vms.launch(spec).await?;
-	let guard = VmGuard { vm: Some(vm), net: Some(net), macos_slot: None };
+	let guard = VmGuard { vm: Some(vm), net: Some(net) };
 	if let Some(net) = &guard.net {
 		net.configure(guard.vm())
 			.await
 			.context("configuring guest network")?;
 	}
-	sync_clock(&guard.vm().agent()).await?;
+	let agent = guard.vm().agent();
+	sync_clock(&agent).await?;
+	if mounted {
+		agent
+			.mount(&MountRequest {
+				source:    CONTEXT_TAG.to_owned(),
+				path:      context_mount.to_owned(),
+				fstype:    "virtiofs".to_owned(),
+				read_only: true,
+			})
+			.await
+			.context("mounting the uploaded files")?;
+	}
 	Ok(guard)
 }
 
 /// Sets the guest wall clock from the host (TLS needs it; the guest boots at
 /// the epoch).
-pub(super) async fn sync_clock(agent: &AgentClient) -> Result<()> {
+async fn sync_clock(agent: &AgentClient) -> Result<()> {
 	let unix_ns = std::time::SystemTime::now()
 		.duration_since(std::time::UNIX_EPOCH)
 		.map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
@@ -862,16 +870,16 @@ pub(super) async fn sync_clock(agent: &AgentClient) -> Result<()> {
 		.map(drop)
 }
 
-/// Replaces `/usr/bin/envd` with this node's agent (fromTemplate parents built
-/// by older agents).
-async fn install_agent(builder: &Builder, agent: &AgentClient) -> Result<()> {
-	let binary = tokio::fs::read(&builder.inner.config.agent_binary).await?;
-	let staged = format!("{}.new", provision::ENVD_PATH);
+/// Replaces the guest's agent at `path` with this node's `binary` (bases with
+/// an older one). The running agent stays until the next boot.
+pub(super) async fn install_agent(agent: &AgentClient, binary: &Path, path: &str) -> Result<()> {
+	let binary = tokio::fs::read(binary).await?;
+	let staged = format!("{path}.new");
 	agent.fs_write(&staged, 0o755, &binary).await?;
-	let script = format!("chmod 0755 {staged} && mv -f {staged} {}", provision::ENVD_PATH);
+	let script = format!("chmod 0755 {staged} && mv -f {staged} {path}");
 	let (_, stderr, code) = agent.exec(&root_script(&script)).await?.output().await?;
 	if code != 0 {
-		bail!("installing envd failed: {}", String::from_utf8_lossy(&stderr).trim());
+		bail!("installing the guest agent failed: {}", String::from_utf8_lossy(&stderr).trim());
 	}
 	Ok(())
 }
@@ -904,7 +912,7 @@ pub(super) async fn poweroff(agent: &AgentClient) {
 }
 
 /// `/bin/sh -c script` as root with the standard PATH.
-pub(super) fn root_script(script: &str) -> ExecRequest {
+fn root_script(script: &str) -> ExecRequest {
 	ExecRequest {
 		cmd:  vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()],
 		cwd:  Some("/".to_owned()),
@@ -1057,7 +1065,7 @@ async fn run_logged(
 }
 
 /// Fetches and extracts a COPY file context to `<context_dir>/<hash>/`.
-pub(super) async fn ensure_file_context(
+async fn ensure_file_context(
 	builder: &Builder,
 	req: &StartBuild,
 	file_sources: &[String],
@@ -1175,7 +1183,7 @@ pub(super) async fn snapshot_phase(
 		tokio::fs::remove_dir_all(&snapshot_dir).await?;
 	}
 	let name = vm_name(p.build_id, "template");
-	let net = inner.vms.build_network(&name).await?;
+	let net = inner.vms.build_network(&name, &build_dir).await?;
 	let spec = VmSpec {
 		name,
 		boot: Boot::Cold {
@@ -1192,7 +1200,7 @@ pub(super) async fn snapshot_phase(
 		console_log: build_dir.join("console-template.log"),
 		timeout: Some(VM_DEADLINE),
 		ready_timeout: TEMPLATE_READY,
-		extra_args: Vec::new(),
+		extra_args: net.extra_args.clone(),
 		gpu: None,
 	};
 	let boot_started = Instant::now();
@@ -1201,7 +1209,7 @@ pub(super) async fn snapshot_phase(
 		.launch(spec)
 		.await
 		.context("booting the template VM")?;
-	let guard = VmGuard { vm: Some(vm.clone()), net: Some(net), macos_slot: None };
+	let guard = VmGuard { vm: Some(vm.clone()), net: Some(net) };
 	if let Some(net) = &guard.net {
 		net.configure(&vm)
 			.await
@@ -1361,7 +1369,7 @@ pub async fn start_service(
 		None => None,
 	};
 	// Without a ready command there is a start command (see above).
-	let ready = ready_cmd.unwrap_or("sleep 20");
+	let ready = &*ctx.ready_cmd(ready_cmd.unwrap_or("sleep 20"));
 	log.info(format!("Waiting for template to be ready: {ready}"));
 	let ready_started = Instant::now();
 	let result = async {
@@ -1458,14 +1466,14 @@ pub(super) async fn regenerate_snapshot(
 }
 
 /// VM instance name for a build phase (`b-<16 hex>-<phase>`).
-pub(super) fn vm_name(build_id: &str, phase: &str) -> String {
+fn vm_name(build_id: &str, phase: &str) -> String {
 	let id: String = build_id
 		.chars()
 		.filter(char::is_ascii_alphanumeric)
 		.map(|c| c.to_ascii_lowercase())
 		.take(16)
 		.collect();
-	format!("b-{id}-{phase}")
+	format!("{BUILD_VM_PREFIX}{id}-{phase}")
 }
 
 /// Kernel command line booting the generated initramfs (agent as `/init`).

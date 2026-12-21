@@ -62,7 +62,7 @@ Every pooled TAP carries these rules from creation, tagged `-m comment --comment
 
 The policy chains are closed (a single `DROP`) while no sandbox is attached, so a resumed sandbox cannot reach the network before its policy is in place. Attaching a sandbox is one add-only `iptables-restore` that inserts its policy above the `DROP` and runs while the guest configures its network; a live update replaces the chains atomically; detaching resets them to closed in the background.
 
-Template build VMs get a fresh TAP without egress hooks: builds have unrestricted egress.
+Template build VMs get a fresh TAP without egress hooks: builds have unrestricted egress. On macOS nodes, where a guest's connections come from the node's own process, builds are kept off the always-denied ranges like sandboxes.
 
 ## macOS: user-mode NAT
 

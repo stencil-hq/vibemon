@@ -214,22 +214,21 @@ pub async fn start_build(
 	if macos_image.is_some_and(|name| !image::is_valid_name(name)) {
 		return Err(ApiError::bad_request("invalid macOS image name in fromImage"));
 	}
-	let (base, required_arch, guest_os, start_cmd, ready_cmd) = match (from_image, from_template) {
+	let (base, required_arch, start_cmd, ready_cmd) = match (from_image, from_template) {
 		(Some(_), _) if let Some(name) = macos_image => {
 			let base = BuildBase::MacosImage { name: name.to_owned() };
-			(base, None, GuestOs::Macos, req.start_cmd.clone(), req.ready_cmd.clone())
+			(base, None, req.start_cmd.clone(), req.ready_cmd.clone())
 		},
 		(Some(image), _) => {
 			let base = BuildBase::Image {
 				image:    image.to_owned(),
 				registry: req.from_image_registry.clone(),
 			};
-			(base, None, GuestOs::Linux, req.start_cmd.clone(), req.ready_cmd.clone())
+			(base, None, req.start_cmd.clone(), req.ready_cmd.clone())
 		},
 		(None, Some(parent_ref)) => {
 			let parent = parent_build(state, team, parent_ref).await?;
 			let arch = parent.arch.clone();
-			let guest_os = parent.guest_os();
 			let sources = artifact_sources(state, &parent.id).await?;
 			if sources.is_empty() {
 				return Err(ApiError::unavailable(format!(
@@ -245,11 +244,13 @@ pub async fn start_build(
 			let base = BuildBase::Build {
 				build_id: parent.id.clone(),
 				sources:  sources.into_iter().map(|s| s.node_id).collect(),
+				guest_os: parent.guest_os(),
 			};
-			(base, arch, guest_os, start_cmd, ready_cmd)
+			(base, arch, start_cmd, ready_cmd)
 		},
 		(None, None) => unreachable!("validated above"),
 	};
+	let guest_os = base.guest_os();
 
 	for other in state
 		.store
@@ -307,7 +308,6 @@ pub async fn start_build(
 		file_sources,
 		force: req.force,
 		template_version: version,
-		guest_os,
 	};
 	let mut last_error = None;
 	for (node_id, meta) in candidates.into_iter().take(MAX_START_ATTEMPTS) {

@@ -245,24 +245,31 @@ impl Builder {
 		let _finished = handle.finished.clone().drop_guard();
 		let inner = &self.inner;
 		let started = Instant::now();
-		let permit = tokio::select! {
-			permit = inner.permits.acquire() => permit.ok(),
-			() = handle.cancel.cancelled() => None,
+		// The slot first: a build waiting for one, perhaps for hours, is not
+		// building yet and must not hold up others.
+		let admission = async {
+			let slot = match req.from.guest_os() {
+				GuestOs::Linux => None,
+				GuestOs::Macos => Some(inner.config.macos.slots.take().await?),
+			};
+			anyhow::Ok((slot, inner.permits.acquire().await?))
 		};
-		let outcome = match permit {
-			None => Err(None),
-			Some(_permit) => {
+		let admitted = tokio::select! {
+			admitted = admission => admitted.map_err(|e| Some(BuildFailure::new(None, &e))),
+			() = handle.cancel.cancelled() => Err(None),
+		};
+		let outcome = match admitted {
+			Err(failure) => Err(failure),
+			Ok((slot, _permit)) => {
 				handle.state.lock().status = BuildState::Building;
 				inner.running.fetch_add(1, Ordering::Relaxed);
 				let (builder, log) = (self.clone(), handle.log.clone());
 				// Type-erased: the build futures are deep enough to overflow
 				// `Send` inference.
 				let build: Pin<Box<dyn Future<Output = Result<ArtifactInfo, BuildFailure>> + Send>> =
-					match req.guest_os {
-						GuestOs::Linux => {
-							Box::pin(pipeline::Job::new(builder, req.clone(), sources, log).run())
-						},
-						GuestOs::Macos => Box::pin(macos::run(builder, req.clone(), sources, log)),
+					match slot {
+						None => Box::pin(pipeline::Job::new(builder, req.clone(), sources, log).run()),
+						Some(slot) => Box::pin(macos::run(builder, req.clone(), sources, log, slot)),
 					};
 				let result = tokio::select! {
 					result = build => result.map_err(Some),
@@ -519,7 +526,11 @@ mod tests {
 			build_id:         build_id.into(),
 			template_id:      "t".into(),
 			team_id:          "team".into(),
-			from:             BuildBase::Build { build_id: "parent".into(), sources: Vec::new() },
+			from:             BuildBase::Build {
+				build_id: "parent".into(),
+				sources:  Vec::new(),
+				guest_os: GuestOs::Linux,
+			},
 			steps:            Vec::new(),
 			start_cmd:        None,
 			ready_cmd:        None,
@@ -529,7 +540,6 @@ mod tests {
 			file_sources:     Vec::new(),
 			force:            false,
 			template_version: crate::api::TemplateVersion::V2_1,
-			guest_os:         GuestOs::Linux,
 		}
 	}
 

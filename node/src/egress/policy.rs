@@ -31,9 +31,14 @@ pub const ALL_TRAFFIC: &str = "0.0.0.0/0";
 /// `DefaultNameserver`).
 pub const DEFAULT_NAMESERVER: Ipv4Addr = Ipv4Addr::new(8, 8, 8, 8);
 
-/// Destinations sandboxes can never reach unless the node exempts them (E2B
-/// `DeniedSandboxCIDRs`).
-pub const ALWAYS_DENIED: [&str; 9] = [
+/// Destinations sandboxes can never reach unless the node exempts them.
+///
+/// E2B's `DeniedSandboxCIDRs`, plus two ranges that lead to the host or its
+/// network: a connection to `0.0.0.0` reaches the host's own services through
+/// user-mode NAT, and multicast reaches its neighbors.
+pub const ALWAYS_DENIED: [&str; 11] = [
+	"0.0.0.0/8",
+	"224.0.0.0/4",
 	"10.0.0.0/8",
 	"100.64.0.0/10",
 	"127.0.0.0/8",

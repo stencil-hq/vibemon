@@ -950,9 +950,10 @@ under the 104-byte macOS `sun_path` limit.
   VM stays paused; the node resumes it and answers 409
   `nested_virtualization_active` to the memory pause or snapshot
   (snapshot-as-template, fork, handover pause), which the driver returns as
-  409 with that `error_code`; a reaper `autoPause` that fails this way kills
-  the sandbox like any failed auto-pause, and a template build whose start
-  command leaves VMs running fails. In-place VMM `pause`/`resume` keep
+  409 with that `error_code`; a reaper `autoPause` that fails this way, like
+  any whose memory cannot be saved, pauses filesystem-only and kills only if
+  that fails too, and a template build whose start command leaves VMs running
+  fails. In-place VMM `pause`/`resume` keep
   working. `IA32_FEATURE_CONTROL` (Intel) is a migration MSR, so restored
   vCPUs keep VMXON allowed. The VMM integration tests boot their guests with
   the same flag (`tests/common::cmdline`), so they snapshot when they run
@@ -1443,9 +1444,17 @@ the host requirements below).
   unlocked, because macOS withholds the encryption key otherwise.
 - **Slots** (`node::macos::MacosSlots`): `--macos-slots` (0–2, default 0)
   bounds the guests a node runs, since Apple allows two per Mac and the
-  framework refuses a third. Every boot takes a slot first and frees it once
-  its VMM is reaped; a create or resume without a free one is `busy`. An
-  adopted guest takes its slot back after a node restart.
+  framework refuses a third. Every boot takes a slot first, and the task that
+  waits for the VMM process holds it, so it is free exactly when the guest is
+  gone. A create or resume without a free one is `busy`. A build waits for
+  one before it counts as building. An adopted guest takes its slot back after
+  a node restart.
+- **Trust**: a source disk of `vmon macos-image` is untrusted, so root follows
+  no link on it and mounts it `nosuid,nodev`. The directories above an image
+  must be writable by root alone, because the command works by path. Prepared
+  images are open to every team. No guest starts without an egress filter:
+  build VMs get the default policy, since user-mode NAT opens connections as
+  the node's own user and would otherwise reach the Mac's loopback services.
 - **Images** (`node::macos::image`): `vmon macos-image` prepares one from a
   stopped VM in Tart's layout: it clones the disk, mounts the clone's data
   volume, adds the guest agent (`/usr/local/libexec/vmon-agent`) and its
@@ -1454,9 +1463,9 @@ the host requirements below).
   and runs unprivileged.
 - **Builds**: `ArtifactInfo.guest_os = macos` marks a build whose
   `rootfs.ext4` is a raw macOS disk, with `aux.img` and `identity.json`
-  beside it. It has no memory snapshot, so creates always cold-boot. Its tens
-  of GiB are hashed only when a peer asks for the manifest, and never go to
-  the object store.
+  beside it, and peers copy all three. It has no memory snapshot, so creates
+  always cold-boot. Its tens of GiB are hashed only when a peer asks for the
+  manifest, and never go to the object store.
 - **Template builds** (`node::build::macos`): `fromImage: macos:<name>` names
   a prepared image in the node's `--macos-images` directory, which the node
   advertises as feature `macos-image:<name>`; `fromTemplate` works from any
@@ -1470,9 +1479,9 @@ the host requirements below).
   clone, so instant) and drops the machine ID, which gives each guest its own.
   A pause moves the files and the saved state to `paused/<id>/`; a resume
   clones them back with the machine ID kept. Paused state never uploads, so
-  only the same node can resume it, and migration is refused. A snapshot of a
-  running sandbox becomes a build with its disk only. Volumes, bucket mounts
-  and GPUs are refused.
+  only the same node can resume it, and migration and forks are refused. A
+  snapshot of a running sandbox becomes a build with its disk only. Volumes,
+  bucket mounts and GPUs are refused by the driver.
 
 ### 8.7 Metrics and logs
 
@@ -1506,7 +1515,7 @@ served at `/dashboard/` on the public listeners):
   this driver's current route), `publicURL`, `raft` for drivers, `node` for
   nodes: `GET /nodes` status precedence, capacity, `cpuModel`, `cachedBuilds`
   count, this driver's create counters, `gpus: [{address, model, sandbox,
-  problem}]`), and
+  problem}]`, `macosSlots`, `macosUsed`), and
   `history`: the driver's in-memory fleet samples (every 5 s, newest 720,
   oldest first; `nodes` and capacity sums over alive node members, `starts` =
   `sandbox.lifecycle.created|resumed` events since the previous sample via an
@@ -1574,10 +1583,10 @@ next (max 3).
 
 macOS guests (`PlacementRequest.guest_os`, from the build) need a node with
 macOS slots (`sandbox_no_compatible_node` otherwise) and one of them free
-(`sandbox_capacity_unavailable` otherwise), counting the node's published use
-plus this driver's own creates in flight or just placed. The node decides in
-the end and answers `busy`. Builds on a macOS template and prefetches of
-macOS builds pick only such nodes.
+(`sandbox_capacity_unavailable` otherwise) by the use the node publishes the
+moment it changes. The node decides in the end: it answers `busy`, and the
+driver tries another. Builds on a macOS template and prefetches of macOS
+builds pick only such nodes.
 
 Large builds (`scheduler::LARGE_FETCH_BYTES`, 8 GiB): a create never waits
 on a large copy while a holder can take the sandbox. Holders are the alive

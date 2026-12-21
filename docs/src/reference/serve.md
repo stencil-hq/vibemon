@@ -165,7 +165,7 @@ These flags apply to the node role.
 | `--max-vcpus <MAX_VCPUS>` | `VMON_MAX_VCPUS` | host CPUs | vCPUs offered to sandboxes, as advertised in gossip. Placement admits allocated vCPUs up to 4× this value. |
 | `--max-memory-mb <MAX_MEMORY_MB>` | `VMON_MAX_MEMORY_MB` | host memory | Memory offered to sandboxes in MiB. Placement admits allocated guest memory up to 2× this value. |
 | `--macos-slots <MACOS_SLOTS>` | `VMON_MACOS_SLOTS` | `0` | Apple Silicon nodes: macOS sandboxes and builds to run at once, at most 2 (Apple's limit per Mac). `0` runs Linux guests only. Counts only vmon's own guests, so leave room for macOS VMs of other tools. |
-| `--macos-images <MACOS_IMAGES>` | `VMON_MACOS_IMAGES` | `<data-dir>/macos-images` | Directory of macOS images made by `vmon macos-image`. A template starts from one with `fromImage: "macos:<name>"`. Keep it on the same APFS volume as `--data-dir`: disk clones are instant only within a volume. |
+| `--macos-images <MACOS_IMAGES>` | `VMON_MACOS_IMAGES` | `/usr/local/share/vmon/macos-images` | Directory of macOS images made by `vmon macos-image`. A template starts from one with `fromImage: "macos:<name>"`. Keep it on the same APFS volume as `--data-dir`: disk clones are instant only within a volume. |
 | `--macos-agent <MACOS_AGENT>` | `VMON_MACOS_AGENT` | `vmon-agent-macos` next to `vmon`, if any | macOS guest agent. Template builds install it when the base has a different one. |
 | `--hugepage-pool-mb <HUGEPAGE_POOL_MB>` | `VMON_HUGEPAGE_POOL_MB` | `0` | Linux, node role: at startup, write `<value> / 2` to `/proc/sys/vm/nr_hugepages`, which reserves that many MiB of 2 MiB hugetlb pages for sandbox RAM restored from snapshots (create, resume, fork). `0` leaves the host setting alone. |
 

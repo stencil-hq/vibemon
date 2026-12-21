@@ -23,7 +23,7 @@ use std::{
 
 use crate::vmm::{SyncScan, accept_agent_client};
 
-/// Pause between attempts to reach an agent that is not listening yet.
+/// Pause between attempts to reach the agent.
 const DIAL_RETRY: Duration = Duration::from_millis(100);
 /// How often a quiet relay checks for shutdown.
 const POLL_MS: libc::c_int = 200;
@@ -112,12 +112,13 @@ impl<D: FnMut() -> Option<OwnedFd>> Bridge<D> {
 	pub fn run(mut self) -> io::Result<()> {
 		self.listener.set_nonblocking(true)?;
 		while !self.stop.load(Ordering::Relaxed) {
-			let Some(guest) = (self.dial)() else {
-				thread::sleep(DIAL_RETRY);
-				continue;
-			};
-			set_nonblocking(&guest)?;
-			self.serve(&mut File::from(guest))?;
+			if let Some(guest) = (self.dial)() {
+				set_nonblocking(&guest)?;
+				self.serve(&mut File::from(guest))?;
+			}
+			// After a stream that ended too: a guest that accepts and hangs up
+			// must not make this spin.
+			thread::sleep(DIAL_RETRY);
 		}
 		Ok(())
 	}
@@ -186,7 +187,6 @@ impl<D: FnMut() -> Option<OwnedFd>> Bridge<D> {
 					if !alive {
 						client = None;
 						to_client.clear();
-						crate::metrics::record_agent_bridge_disconnect();
 					}
 				} else if scan.seen {
 					client = accept_agent_client(&self.listener, self.launch_uid)?;
@@ -215,7 +215,6 @@ impl<D: FnMut() -> Option<OwnedFd>> Bridge<D> {
 			{
 				client = None;
 				to_client.clear();
-				crate::metrics::record_agent_bridge_disconnect();
 			}
 		}
 		Ok(())

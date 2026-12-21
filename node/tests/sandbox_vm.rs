@@ -199,7 +199,11 @@ async fn harness(boot_concurrency: usize, template_load: Option<&str>) -> Harnes
 			std::fs::metadata(&rootfs).unwrap().len() >> 20,
 			clone.elapsed()
 		);
-		let build_net = vms.build_network("tpl-e2e").await.unwrap();
+		if cfg!(target_os = "macos") {
+			// Build VMs on user-mode NAT start only with its filter.
+			vms.net().set_egress(egress.clone());
+		}
+		let build_net = vms.build_network("tpl-e2e", &build_dir).await.unwrap();
 		let started = Instant::now();
 		let vm = vms
 			.launch(VmSpec {
@@ -218,7 +222,7 @@ async fn harness(boot_concurrency: usize, template_load: Option<&str>) -> Harnes
 				console_log:   build_dir.join("build.log"),
 				timeout:       Some(Duration::from_mins(10)),
 				ready_timeout: Duration::from_mins(1),
-				extra_args:    Vec::new(),
+				extra_args:    build_net.extra_args.clone(),
 				gpu:           None,
 			})
 			.await

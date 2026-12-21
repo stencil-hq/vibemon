@@ -1138,7 +1138,7 @@ fn parse_env_u32(name: &str) -> Result<Option<u32>> {
 	}
 }
 
-pub fn parse_mac(s: &str) -> Result<[u8; 6]> {
+fn parse_mac(s: &str) -> Result<[u8; 6]> {
 	let parts: Vec<&str> = s.split(':').collect();
 	if parts.len() != 6 {
 		bail!("invalid MAC {s} (expected aa:bb:cc:dd:ee:ff)");

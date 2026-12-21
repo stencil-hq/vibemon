@@ -219,10 +219,10 @@ pub struct ServeArgs {
 	#[arg(long, env = "VMON_MACOS_SLOTS", default_value_t = 0)]
 	macos_slots:             u32,
 	/// Directory of macOS images made by `vmon macos-image`; templates start
-	/// from one with `fromImage: macos:<name>` (default:
-	/// <data-dir>/macos-images; keep it on the data directory's volume).
-	#[arg(long, env = "VMON_MACOS_IMAGES")]
-	macos_images:            Option<PathBuf>,
+	/// from one with `fromImage: macos:<name>`. Keep it on the data directory's
+	/// volume.
+	#[arg(long, env = "VMON_MACOS_IMAGES", default_value = vmon_node::macos::image::DEFAULT_DIR)]
+	macos_images:            PathBuf,
 	/// macOS guest agent (default: `vmon-agent-macos` next to vmon, if any).
 	#[arg(long, env = "VMON_MACOS_AGENT")]
 	macos_agent:             Option<PathBuf>,

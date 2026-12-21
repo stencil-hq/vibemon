@@ -456,9 +456,6 @@ pub struct StartBuild {
 	/// Builder semantics derived from the client's SDK version.
 	#[serde(default)]
 	pub template_version: TemplateVersion,
-	/// Guest OS of the base, and so of the build.
-	#[serde(default, skip_serializing_if = "GuestOs::is_linux")]
-	pub guest_os:         GuestOs,
 }
 
 /// Template builder semantics, selected by the driver from the client's
@@ -485,10 +482,26 @@ pub enum BuildBase {
 	Image { image: String, registry: Option<RegistryAuth> },
 	/// Another build's rootfs (`fromTemplate`), held by `sources`.
 	#[serde(rename_all = "camelCase")]
-	Build { build_id: String, sources: Vec<NodeId> },
+	Build {
+		build_id: String,
+		sources:  Vec<NodeId>,
+		#[serde(default, skip_serializing_if = "GuestOs::is_linux")]
+		guest_os: GuestOs,
+	},
 	/// Prepared macOS image on the building node (`fromImage: macos:<name>`).
 	#[serde(rename_all = "camelCase")]
 	MacosImage { name: String },
+}
+
+impl BuildBase {
+	/// Guest OS of the base, and so of the build.
+	pub const fn guest_os(&self) -> GuestOs {
+		match self {
+			Self::Image { .. } => GuestOs::Linux,
+			Self::Build { guest_os, .. } => *guest_os,
+			Self::MacosImage { .. } => GuestOs::Macos,
+		}
+	}
 }
 
 /// Registry credentials (`fromImageRegistry`).

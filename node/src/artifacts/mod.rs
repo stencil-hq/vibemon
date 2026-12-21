@@ -29,7 +29,7 @@ use vmon_cluster::NodeId;
 use crate::{
 	api::{ArtifactFile, ArtifactInfo, ArtifactManifest},
 	client::NodeClient,
-	macos::GuestFiles,
+	macos::{AUX, GuestFiles, IDENTITY},
 };
 
 /// Root filesystem image of a build.
@@ -430,7 +430,7 @@ impl ArtifactStore {
 	}
 
 	/// Installs a snapshot-as-template build captured from a running sandbox:
-	/// moves `snapshot_dir` and `rootfs` (same filesystem) into
+	/// moves `snapshot_dir` and `files` (same filesystem) into
 	/// `builds/<build_id>/` and commits `meta` (node identity fields are set
 	/// from this host, `has_snapshot` follows whether a snapshot was given,
 	/// `created_at_ms` is now).
@@ -438,7 +438,7 @@ impl ArtifactStore {
 		&self,
 		build_id: &str,
 		snapshot_dir: Option<&Path>,
-		rootfs: &Path,
+		files: GuestFiles,
 		meta: ArtifactMeta,
 	) -> Result<ArtifactInfo> {
 		let lock = self.lock(build_id);
@@ -451,10 +451,14 @@ impl ArtifactStore {
 			bail!("build {build_id} already has artifacts");
 		}
 		tokio::fs::create_dir_all(&dir).await?;
-		let (src, dst) = (rootfs.to_owned(), dir.join(ROOTFS));
-		tokio::task::spawn_blocking(move || copy::move_disk(&src, &dst))
-			.await?
-			.with_context(|| format!("moving {} into {build_id}", rootfs.display()))?;
+		let to = GuestFiles::new(&dir, dir.join(ROOTFS));
+		tokio::task::spawn_blocking(move || {
+			files
+				.move_to(&to)
+				.with_context(|| format!("moving {}", files.disk.display()))
+		})
+		.await?
+		.with_context(|| format!("installing {build_id}"))?;
 		if let Some(snapshot) = snapshot_dir {
 			tokio::fs::rename(snapshot, dir.join(SNAPSHOT))
 				.await
@@ -814,14 +818,19 @@ impl ArtifactStore {
 	}
 }
 
-/// Files to fetch from a peer manifest: the rootfs and meta always, the
-/// snapshot only when reusable here. Rejects manifests missing either.
+/// Files to fetch from a peer manifest: the rootfs, its macOS files and meta
+/// always, the snapshot only when reusable here. Rejects manifests missing any.
 fn select_fetch_files(
 	manifest: &ArtifactManifest,
 	with_snapshot: bool,
 ) -> Result<Vec<ArtifactFile>> {
-	for required in [ROOTFS, META] {
-		if !manifest.files.iter().any(|f| f.path == required) {
+	let macos: &[&str] = if manifest.info.guest_os.is_linux() {
+		&[]
+	} else {
+		&[AUX, IDENTITY]
+	};
+	for required in [ROOTFS, META].iter().chain(macos) {
+		if !manifest.files.iter().any(|f| f.path == *required) {
 			bail!("peer manifest lacks {required}");
 		}
 	}
@@ -871,16 +880,19 @@ fn validate_id(id: &str) -> Result<()> {
 }
 
 /// Hashes every served file of a build directory: `rootfs.ext4` (plus its
-/// raw base `rootfs.ext4.base` when it is a block overlay), `meta.json`, and
-/// everything below `snapshot/`, sorted by path.
+/// raw base `rootfs.ext4.base` when it is a block overlay, or the files beside
+/// a macOS disk), `meta.json`, and everything below `snapshot/`, sorted by
+/// path.
 fn hash_tree(dir: &Path) -> Result<Vec<ArtifactFile>> {
 	let mut files = Vec::new();
 	for name in [ROOTFS, META] {
 		files.push(sparse::describe(dir, name)?);
 	}
 	let base = copy::disk_base(Path::new(ROOTFS));
-	if dir.join(&base).is_file() {
-		files.push(sparse::describe(dir, &base.to_string_lossy())?);
+	for name in [base.to_string_lossy().as_ref(), AUX, IDENTITY] {
+		if dir.join(name).is_file() {
+			files.push(sparse::describe(dir, name)?);
+		}
 	}
 	let snapshot = dir.join(SNAPSHOT);
 	if snapshot.is_dir() {
@@ -1131,6 +1143,30 @@ mod tests {
 		assert!(store.delete("b1").await.unwrap());
 		assert!(!dir.exists());
 		assert!(!store.delete("b1").await.unwrap());
+	}
+
+	#[tokio::test]
+	async fn a_macos_build_is_served_and_fetched_with_all_its_files() {
+		let data = tempfile::tempdir().unwrap();
+		let store =
+			ArtifactStore::new(data.path(), host(), "s".into(), reqwest::Client::new()).unwrap();
+		let dir = store.build_dir("m1").unwrap();
+		std::fs::create_dir_all(&dir).unwrap();
+		for file in [ROOTFS, AUX, IDENTITY] {
+			std::fs::write(dir.join(file), file).unwrap();
+		}
+		let mut macos = meta("m1");
+		macos.info.guest_os = crate::api::GuestOs::Macos;
+		macos.info.has_snapshot = false;
+		store.commit("m1", macos).await.unwrap();
+
+		let mut manifest = store.manifest("m1").await.unwrap().unwrap();
+		let fetched = select_fetch_files(&manifest, false).unwrap();
+		let paths: Vec<&str> = fetched.iter().map(|f| f.path.as_str()).collect();
+		assert_eq!(paths, [AUX, IDENTITY, META, ROOTFS]);
+		// Without its boot storage the disk cannot start: not a copy.
+		manifest.files.retain(|f| f.path != AUX);
+		select_fetch_files(&manifest, false).unwrap_err();
 	}
 
 	#[tokio::test]

@@ -23,7 +23,7 @@ use super::{
 	net,
 };
 use crate::{
-	config::{LogFormat, parse_log_format, parse_mac},
+	config::{LogFormat, parse_log_format},
 	control::{self, ApiError, ControlCmd, ControlKind, ControlReply, ControlServer, RunState},
 	result::{Result, err},
 	virtio::net::user::{SharedFilter, UserNet, filter::Policy},
@@ -38,6 +38,10 @@ use crate::{
 /// is written last: a directory without it is not a snapshot.
 const STATE_FILE: &str = "state.vzvmsave";
 const NET_STATE_FILE: &str = "net.state";
+
+/// MAC address of every guest. Each one is alone behind its own user-mode NAT,
+/// and a saved guest resumes only with the address it had.
+const GUEST_MAC: [u8; 6] = [0x02, 0x76, 0x6d, 0x00, 0x00, 0x01];
 
 /// How often a quiet control loop checks the deadline and the guest.
 const TICK: Duration = Duration::from_millis(200);
@@ -61,9 +65,6 @@ struct Args {
 	/// ID is created and saved
 	#[arg(long)]
 	identity:        PathBuf,
-	/// Guest MAC address
-	#[arg(long, value_parser = parse_mac)]
-	mac:             [u8; 6],
 	/// Control socket
 	#[arg(long)]
 	api_sock:        PathBuf,
@@ -79,9 +80,9 @@ struct Args {
 	/// Resume from this snapshot instead of booting
 	#[arg(long)]
 	restore:         Option<PathBuf>,
-	/// Egress policy document
+	/// Egress policy document; without one no guest starts
 	#[arg(long)]
-	user_net_policy: Option<PathBuf>,
+	user_net_policy: PathBuf,
 	/// Stop the guest after this many seconds
 	#[arg(long)]
 	timeout_secs:    Option<u64>,
@@ -134,7 +135,7 @@ struct Guest<'a> {
 	args:     &'a Args,
 	machine:  Arc<Machine>,
 	net:      Arc<UserNet>,
-	filter:   Option<SharedFilter>,
+	filter:   SharedFilter,
 	paused:   bool,
 	started:  Instant,
 	deadline: Option<Instant>,
@@ -146,21 +147,14 @@ fn serve(args: &Args, control: ControlServer, agent: &AgentSocket) -> Result<Vmm
 		.timeout_secs
 		.map(|secs| checked_deadline(started, secs, "--timeout-secs"))
 		.transpose()?;
-	let filter = args
-		.user_net_policy
-		.as_deref()
-		.map(load_net_filter)
-		.transpose()?;
+	let filter = load_net_filter(&args.user_net_policy)?;
 	let net_state = args
 		.restore
 		.as_ref()
 		.map(|dir| fs::read(dir.join(NET_STATE_FILE)))
 		.transpose()
 		.map_err(|e| err(format!("reading saved network state: {e}")))?;
-	let net = Arc::new(match &filter {
-		Some(filter) => UserNet::new_filtered_with_state(args.mac, Arc::clone(filter), net_state)?,
-		None => UserNet::new_with_state(args.mac, net_state)?,
-	});
+	let net = Arc::new(UserNet::new_filtered_with_state(GUEST_MAC, Arc::clone(&filter), net_state)?);
 
 	let stop = Arc::new(AtomicBool::new(false));
 	let (wire, net_thread) = net::start(Arc::clone(&net), Arc::clone(&stop))?;
@@ -170,7 +164,7 @@ fn serve(args: &Args, control: ControlServer, agent: &AgentSocket) -> Result<Vmm
 		disk:     &args.disk,
 		aux:      &args.aux,
 		identity: &args.identity,
-		mac:      args.mac,
+		mac:      GUEST_MAC,
 		net:      wire,
 		shares:   &args.volumes,
 	})?);
@@ -297,12 +291,9 @@ impl Guest<'_> {
 				Err(ApiError::bad_request("a macOS guest has no owner lease"))
 			},
 			ControlKind::SetNetPolicy { policy } => {
-				let filter = self.filter.as_ref().ok_or_else(|| {
-					ApiError::bad_request("set_net_policy requires a VM launched with --user-net-policy")
-				})?;
 				let policy =
 					Policy::from_value(policy).map_err(|e| ApiError::bad_request(e.to_string()))?;
-				filter.lock().set_policy(policy);
+				self.filter.lock().set_policy(policy);
 				Ok(json!({}))
 			},
 		}
@@ -324,8 +315,8 @@ impl Guest<'_> {
 		})
 	}
 
-	/// Saves the paused guest into `dir`. The disk is not part of it: the node
-	/// keeps the guest's disk beside its snapshot.
+	/// Saves the paused guest into `dir`, durably. The disk is not part of it:
+	/// the node keeps the guest's disk beside its snapshot.
 	fn snapshot(&self, dir: &Path) -> Result<()> {
 		fs::create_dir_all(dir)?;
 		let state = dir.join(STATE_FILE);
@@ -336,13 +327,18 @@ impl Guest<'_> {
 				_ => {},
 			}
 		}
-		fs::write(dir.join(NET_STATE_FILE), self.net.save_state()?)?;
+		let sync = |path: &Path| fs::File::open(path)?.sync_all();
+		let net_state = dir.join(NET_STATE_FILE);
+		fs::write(&net_state, self.net.save_state()?)?;
+		sync(&net_state)?;
 		// The framework encrypts the state with a key macOS only hands out to an
 		// unlocked session, and reports a refusal as a bare "permission denied".
 		self.machine.save(&partial).map_err(|e| {
 			err(format!("{e}; saving needs this user logged in on the Mac with the screen unlocked"))
 		})?;
+		sync(&partial)?;
 		fs::rename(&partial, &state)?;
+		sync(dir)?;
 		Ok(())
 	}
 }

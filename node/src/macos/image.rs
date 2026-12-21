@@ -6,7 +6,7 @@
 
 use std::{
 	fs, io,
-	os::unix::fs::{MetadataExt, PermissionsExt, chown, fchown},
+	os::unix::fs::{MetadataExt, PermissionsExt, fchown},
 	path::{Path, PathBuf},
 	process::{Command, Stdio},
 };
@@ -17,6 +17,9 @@ use serde_json::{Value, json};
 
 use super::GuestFiles;
 use crate::{artifacts::copy::clone_disk, oci::sha256_digest};
+
+/// Where prepared images are kept unless `--macos-images` says otherwise.
+pub const DEFAULT_DIR: &str = "/usr/local/share/vmon/macos-images";
 
 /// Disk of a prepared image.
 const DISK: &str = "disk.img";
@@ -100,7 +103,8 @@ pub struct Prepare {
 	/// Stopped VM or cached image in Tart's layout: `disk.img`, `nvram.bin`
 	/// and `config.json`.
 	pub from:  PathBuf,
-	/// New directory for the prepared image; it takes its parent's owner.
+	/// New directory for the prepared image, under directories only root can
+	/// change.
 	pub to:    PathBuf,
 	/// macOS guest agent binary.
 	pub agent: PathBuf,
@@ -118,12 +122,9 @@ pub fn prepare(request: &Prepare) -> anyhow::Result<Image> {
 		"preparing an image needs root: the guest agent must be root-owned on the guest's disk"
 	);
 	ensure!(!request.to.exists(), "{} already exists", request.to.display());
-	let parent = request
-		.to
-		.parent()
-		.filter(|parent| parent.is_dir())
-		.with_context(|| format!("the parent of {} does not exist", request.to.display()))?;
-	let owner = fs::metadata(parent)?;
+	let parent = request.to.parent().context("--to has no parent")?;
+	fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+	ensure_only_root_writes(&fs::canonicalize(parent)?)?;
 	let config: Value = serde_json::from_slice(
 		&fs::read(request.from.join("config.json"))
 			.with_context(|| format!("{} has no config.json", request.from.display()))?,
@@ -150,11 +151,28 @@ pub fn prepare(request: &Prepare) -> anyhow::Result<Image> {
 	install_agent(&files.disk, &dir.join("data"), &agent, &request.user)?;
 	let info = ImageInfo { user: request.user.clone(), agent_digest: sha256_digest(&agent) };
 	fs::write(dir.join(IMAGE), serde_json::to_vec_pretty(&info)?)?;
-	for path in [dir, &files.disk, &files.aux, &files.identity, &dir.join(IMAGE)] {
-		chown(path, Some(owner.uid()), Some(owner.gid()))?;
+	// The node clones the image as another user.
+	for file in [&files.disk, &files.aux, &files.identity, &dir.join(IMAGE)] {
+		fs::set_permissions(file, fs::Permissions::from_mode(0o644))?;
 	}
+	fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
 	fs::rename(dir, &request.to)?;
 	Image::open(&request.to)
+}
+
+/// Refuses the (canonical) directory `dir` unless only root can change it and
+/// every directory above it. This runs as root and works by path: whoever could
+/// swap a directory on the way for a link would aim root's writes.
+fn ensure_only_root_writes(dir: &Path) -> anyhow::Result<()> {
+	for dir in dir.ancestors() {
+		let meta = fs::metadata(dir)?;
+		ensure!(
+			meta.uid() == 0 && meta.mode() & 0o022 == 0,
+			"{} can be changed by others than root; keep images in {DEFAULT_DIR}",
+			dir.display()
+		);
+	}
+	Ok(())
 }
 
 /// Removes an unfinished image.
@@ -178,7 +196,7 @@ fn install_agent(disk: &Path, mount: &Path, agent: &[u8], user: &str) -> anyhow:
 	fs::create_dir(mount)?;
 	run(
 		Command::new("/usr/sbin/diskutil")
-			.args(["mount", "nobrowse", "-mountOptions", "owners", "-mountPoint"])
+			.args(["mount", "nobrowse", "-mountOptions", "owners,nosuid,nodev", "-mountPoint"])
 			.arg(mount)
 			.arg(&volume),
 	)?;
@@ -284,8 +302,7 @@ impl Attached {
 				.args(["-nomount", "-owners", "on", "-plist"])
 				.arg(disk),
 		)?;
-		let (disk, devices) =
-			attached_devices(&list).context("hdiutil attached no partitioned disk")?;
+		let (disk, devices) = attached_devices(&list).context("hdiutil attached nothing")?;
 		Ok(Self { disk, devices })
 	}
 
@@ -316,12 +333,14 @@ impl Drop for Attached {
 
 /// The image's whole disk (`/dev/diskN`) and the names of all its devices in
 /// `hdiutil attach -plist` output. The APFS containers inside are disks of
-/// their own, so the whole one is told by its partition scheme.
+/// their own, so the whole one is told by its partition scheme; a disk without
+/// one has no data volume, but must be detached all the same.
 fn attached_devices(list: &Value) -> Option<(String, Vec<String>)> {
 	let entities = list["system-entities"].as_array()?;
 	let whole = entities
 		.iter()
-		.find(|entity| entity["content-hint"] == "GUID_partition_scheme")?;
+		.find(|entity| entity["content-hint"] == "GUID_partition_scheme")
+		.or_else(|| entities.first())?;
 	let devices = entities
 		.iter()
 		.filter_map(|entity| entity["dev-entry"].as_str())

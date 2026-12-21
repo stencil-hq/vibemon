@@ -197,8 +197,9 @@ Details and the fixes made are listed in [`e2e/README.md`](https://github.com/st
   `Template().from_image("macos:xcode")`) builds a macOS guest on an Apple
   Silicon node, and sandboxes of it are driven by unmodified SDKs. They always
   cold-boot, resume only on the same Mac, snapshot their disk without memory,
-  run as the image's account instead of `user`, and take no volumes, bucket
-  mounts or GPUs ([macOS sandboxes](../operate/macos.md)).
+  cannot be forked (400), run as the image's account instead of `user`, and
+  take no volumes, bucket mounts or GPUs (400)
+  ([macOS sandboxes](../operate/macos.md)).
 
 - **GPU sandboxes (extension).** Upstream E2B has no GPUs. Here a sandbox
   gets whole NVIDIA GPUs (or vGPU VFs) passed through when

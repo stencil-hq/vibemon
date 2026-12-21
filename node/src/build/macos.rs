@@ -6,33 +6,30 @@
 //! clone is instant so no layers are cached, and there is no memory snapshot.
 
 use std::{
-	collections::BTreeSet,
-	path::{Path, PathBuf},
+	path::Path,
 	time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 
 use super::{
 	BuildFailure, Builder, Sources,
 	log::BuildLog,
 	pipeline::{
-		Action, BASE, CONTEXT_TAG, FINALIZE, ServiceLog, VM_DEADLINE, VmGuard, ensure_file_context,
-		execute, fail, format_duration, parent_meta, poweroff, root_script, start_service,
-		sync_clock, vm_name,
+		Action, BASE, FINALIZE, ServiceLog, boot_steps, execute, fail, fetch_contexts,
+		format_duration, install_agent, parent_meta, poweroff, start_service,
 	},
 	steps::{self, BuildContext, Step},
 };
 use crate::{
 	api::{ArtifactInfo, BuildBase, GuestOs, StartBuild},
 	artifacts::{ArtifactMeta, now_ms},
-	gc4::{AgentClient, MountRequest},
 	macos::{
 		GuestFiles, MacosSlot,
 		image::{self, Image},
 	},
 	oci::sha256_digest,
-	vm::{Boot, FsShare, VmSpec},
+	vm::{Boot, MacosBoot},
 };
 
 /// Least memory macOS starts with.
@@ -55,12 +52,13 @@ fn is_set(cmd: Option<&String>) -> bool {
 	cmd.is_some_and(|cmd| !cmd.trim().is_empty())
 }
 
-/// Runs one macOS template build.
+/// Runs one macOS template build in `slot`.
 pub(super) async fn run(
 	builder: Builder,
 	req: StartBuild,
 	sources: Sources,
 	log: BuildLog,
+	slot: MacosSlot,
 ) -> Result<ArtifactInfo, BuildFailure> {
 	let store = &builder.inner.store;
 	let cfg = &builder.inner.config;
@@ -84,6 +82,17 @@ pub(super) async fn run(
 	let base = resolve_base(&builder, &req, &sources, &log)
 		.await
 		.map_err(fail(BASE))?;
+	// The disk keeps the image's size, whatever the build asks for.
+	let disk_mb = tokio::fs::metadata(&base.files.disk)
+		.await
+		.map(|meta| meta.len() >> 20)
+		.map_err(|e| fail(BASE)(e.into()))?;
+	if disk_mb > req.disk_mb {
+		return Err(fail(BASE)(anyhow!(
+			"the base's disk has {disk_mb} MiB, more than the team's limit of {} MiB",
+			req.disk_mb
+		)));
+	}
 	let build_dir = store.build_dir(&req.build_id).map_err(fail(BASE))?;
 	let rootfs = store.rootfs_path(&req.build_id).map_err(fail(BASE))?;
 	let files = GuestFiles::new(&build_dir, rootfs);
@@ -93,7 +102,7 @@ pub(super) async fn run(
 		.map_err(fail(BASE))?;
 	let mut ctx = base.ctx;
 	let mut agent_digest = base.agent_digest;
-	let agent_update = newer_agent(cfg.macos.agent.as_deref(), &agent_digest)
+	let newer_agent = newer_agent(cfg.macos.agent.as_deref(), &agent_digest)
 		.await
 		.map_err(fail(BASE))?;
 	// Neither command set: inherit the parent's pair, as upstream does.
@@ -104,52 +113,24 @@ pub(super) async fn run(
 	};
 
 	let has_service = is_set(start_cmd.as_ref()) || is_set(ready_cmd.as_ref());
-	if !plan.is_empty() || agent_update.is_some() || has_service {
-		let contexts = cfg
-			.data_dir
-			.join("cache")
-			.join("context")
-			.join(&req.template_id);
-		let hashes: BTreeSet<&str> = plan
+	if !plan.is_empty() || newer_agent.is_some() || has_service {
+		let steps: Vec<_> = plan
 			.iter()
-			.filter_map(|(_, _, action)| match action {
-				Action::Step(Step::Copy(_), Some(hash)) => Some(hash.as_str()),
-				_ => None,
-			})
+			.map(|(label, _, action)| (label.as_str(), action))
 			.collect();
-		for hash in &hashes {
-			ensure_file_context(&builder, &req, &sources.files, &contexts, hash)
-				.await
-				.map_err(fail(BASE))?;
-		}
-		let shares = if hashes.is_empty() {
-			Vec::new()
-		} else {
-			vec![FsShare::ReadOnly { tag: CONTEXT_TAG.to_owned(), dir: contexts }]
-		};
-		let shared = !shares.is_empty();
-		log.info(Some(BASE), "Waiting for a macOS guest slot");
-		let slot = cfg.macos.slots.take().await.map_err(fail(BASE))?;
+		let contexts = fetch_contexts(&builder, &req, &sources.files, &steps).await?;
 		let boot_started = Instant::now();
-		let guard = boot(&builder, &req, &files, &build_dir, shares, slot)
+		let boot = Boot::Macos(MacosBoot { files, restore: None, slot });
+		let size = (req.vcpus, req.memory_mb);
+		let guard = boot_steps(&builder, &req.build_id, size, (boot, None), READY, contexts)
 			.await
 			.map_err(fail(BASE))?;
 		log.info(Some(BASE), format!("macOS booted in {}", format_duration(boot_started.elapsed())));
 		let agent = guard.vm().agent();
-		if shared {
-			agent
-				.mount(&MountRequest {
-					source:    CONTEXT_TAG.to_owned(),
-					path:      ctx.context_mount().to_owned(),
-					fstype:    "virtiofs".to_owned(),
-					read_only: true,
-				})
+		if let Some((binary, digest)) = newer_agent {
+			install_agent(&agent, binary, image::AGENT_PATH)
 				.await
-				.context("mounting the uploaded files")
 				.map_err(fail(BASE))?;
-		}
-		if let Some((binary, digest)) = agent_update {
-			update_agent(&agent, &binary).await.map_err(fail(BASE))?;
 			agent_digest = digest;
 		}
 		for (label, text, action) in &plan {
@@ -186,10 +167,6 @@ pub(super) async fn run(
 			.map_err(fail(FINALIZE))?;
 	}
 
-	let disk_mb = tokio::fs::metadata(&files.disk)
-		.await
-		.map(|meta| meta.len() >> 20)
-		.map_err(|e| fail(FINALIZE)(e.into()))?;
 	let info = store
 		.commit(&req.build_id, ArtifactMeta {
 			info: ArtifactInfo {
@@ -252,7 +229,6 @@ async fn resolve_base(
 		BuildBase::Build { build_id, .. } => {
 			log.info(Some(BASE), format!("[base] FROM TEMPLATE {build_id}"));
 			let meta = parent_meta(store, build_id, &sources.parent).await?;
-			ensure!(!meta.info.guest_os.is_linux(), "template build {build_id} is a Linux build");
 			Ok(Base {
 				files:        GuestFiles::new(
 					&store.build_dir(build_id)?,
@@ -264,11 +240,7 @@ async fn resolve_base(
 				agent_digest: meta.agent_digest,
 			})
 		},
-		BuildBase::Image { image, .. } => bail!(
-			"{image} is a Linux image; a macOS template starts from {}<name> or another macOS \
-			 template",
-			image::PREFIX
-		),
+		BuildBase::Image { .. } => unreachable!("built by the Linux pipeline"),
 	}
 }
 
@@ -293,66 +265,14 @@ async fn clone_base(
 }
 
 /// This node's macOS guest agent and its digest, unless the base has it.
-async fn newer_agent(agent: Option<&Path>, current: &str) -> Result<Option<(Vec<u8>, String)>> {
+async fn newer_agent<'a>(
+	agent: Option<&'a Path>,
+	current: &str,
+) -> Result<Option<(&'a Path, String)>> {
 	let Some(path) = agent else { return Ok(None) };
 	let binary = tokio::fs::read(path)
 		.await
 		.with_context(|| format!("reading the macOS guest agent {}", path.display()))?;
 	let digest = sha256_digest(&binary);
-	Ok((digest != current).then_some((binary, digest)))
-}
-
-/// Replaces the agent on the guest's disk; the running one stays until the next
-/// boot.
-async fn update_agent(agent: &AgentClient, binary: &[u8]) -> Result<()> {
-	let path = image::AGENT_PATH;
-	let staged = format!("{path}.new");
-	agent.fs_write(&staged, 0o755, binary).await?;
-	let script = format!("chown root:wheel {staged} && mv -f {staged} {path}");
-	let (_, stderr, code) = agent.exec(&root_script(&script)).await?.output().await?;
-	ensure!(
-		code == 0,
-		"updating the guest agent failed: {}",
-		String::from_utf8_lossy(&stderr).trim()
-	);
-	Ok(())
-}
-
-async fn boot(
-	builder: &Builder,
-	req: &StartBuild,
-	files: &GuestFiles,
-	build_dir: &Path,
-	shares: Vec<FsShare>,
-	slot: MacosSlot,
-) -> Result<VmGuard> {
-	let vms = &builder.inner.vms;
-	let name = vm_name(&req.build_id, "steps");
-	let net = vms.build_network(&name).await?;
-	let console_log: PathBuf = build_dir.join("console-steps.log");
-	let vm = vms
-		.launch(VmSpec {
-			name,
-			boot: Boot::Macos(files.clone().boot(None)),
-			vcpus: req.vcpus,
-			memory_mb: req.memory_mb,
-			disk: None,
-			shares,
-			net: net.net.clone(),
-			snapshot_root: None,
-			console_log,
-			timeout: Some(VM_DEADLINE),
-			ready_timeout: READY,
-			extra_args: Vec::new(),
-			gpu: None,
-		})
-		.await?;
-	let guard = VmGuard { vm: Some(vm), net: Some(net), macos_slot: Some(slot) };
-	if let Some(net) = &guard.net {
-		net.configure(guard.vm())
-			.await
-			.context("configuring guest network")?;
-	}
-	sync_clock(&guard.vm().agent()).await?;
-	Ok(guard)
+	Ok((digest != current).then_some((path, digest)))
 }

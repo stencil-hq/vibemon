@@ -67,7 +67,9 @@ struct MacosImageArgs {
 	/// `config.json`).
 	#[arg(long)]
 	from:  std::path::PathBuf,
-	/// New directory for the prepared image; it takes its parent's owner.
+	/// New directory for the prepared image, by default looked for in
+	/// /usr/local/share/vmon/macos-images. Only root may be able to change the
+	/// directories above it.
 	#[arg(long)]
 	to:    std::path::PathBuf,
 	/// macOS guest agent (default: `vmon-agent-macos` next to vmon).
@@ -94,15 +96,12 @@ fn macos_image(args: MacosImageArgs) -> anyhow::Result<()> {
 
 #[cfg(not(target_os = "windows"))]
 fn run(cli: Cli) -> anyhow::Result<()> {
-	if let Command::MacosImage(args) = cli.command {
-		return macos_image(args);
-	}
 	let runtime = tokio::runtime::Builder::new_multi_thread()
 		.enable_all()
 		.build()?;
 	match cli.command {
 		Command::Serve(args) => runtime.block_on(serve::run(*args)),
 		Command::Admin(args) => runtime.block_on(admin::run(args)),
-		Command::MacosImage(_) => unreachable!("handled above"),
+		Command::MacosImage(args) => macos_image(args),
 	}
 }

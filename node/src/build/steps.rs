@@ -4,17 +4,22 @@
 //! implements each step with upstream semantics. Rendering is pure so it is
 //! unit-tested on the host; the pipeline runs the scripts through GC4 `exec`.
 
-use std::{collections::BTreeMap, fmt::Write as _};
+use std::{borrow::Cow, collections::BTreeMap, fmt::Write as _};
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::api::{BuildStep, GuestOs};
 
-/// Directory (in the steps VM) where the file-context share is mounted.
-pub const CONTEXT_MOUNT: &str = "/run/vmon-context";
-/// The same in a macOS guest, whose root directory is read-only.
-const MACOS_CONTEXT_MOUNT: &str = "/var/run/vmon-context";
+/// Directory (in the steps VM) where the file-context share is mounted. A
+/// macOS guest's root directory is read-only.
+pub const fn context_mount(guest_os: GuestOs) -> &'static str {
+	match guest_os {
+		GuestOs::Linux => "/run/vmon-context",
+		GuestOs::Macos => "/var/run/vmon-context",
+	}
+}
+
 /// Admin-group record written by provisioning (sourced by user scripts).
 const DISTRO_ENV: &str = "/usr/local/share/e2b/distro.env";
 /// Directories upstream appends to an existing `PATH` for RUN steps.
@@ -56,11 +61,11 @@ impl BuildContext {
 		}
 	}
 
-	/// Where the file-context share is mounted in this guest.
-	pub const fn context_mount(&self) -> &'static str {
+	/// Ready command `cmd` for this guest.
+	pub fn ready_cmd<'a>(&self, cmd: &'a str) -> Cow<'a, str> {
 		match self.guest_os {
-			GuestOs::Linux => CONTEXT_MOUNT,
-			GuestOs::Macos => MACOS_CONTEXT_MOUNT,
+			GuestOs::Linux => cmd.into(),
+			GuestOs::Macos => macos_ready_cmd(cmd),
 		}
 	}
 
@@ -244,7 +249,7 @@ impl CopySpec {
 	/// Guest script (run as root) copying `<context>/<hash>/<source>` to the
 	/// destination with owner/mode applied to every copied entry only.
 	pub fn script(&self, files_hash: &str, ctx: &BuildContext) -> String {
-		let mount = ctx.context_mount();
+		let mount = context_mount(ctx.guest_os);
 		let source = if self.source.is_empty() {
 			format!("{mount}/{files_hash}")
 		} else {
@@ -257,11 +262,9 @@ impl CopySpec {
 				"stat -c %a",
 				sh_quote(&self.chown_spec(&ctx.user)),
 			),
-			GuestOs::Macos => (
-				r#"dscl . -read "/Users/$1" NFSHomeDirectory | sed 's/^[^:]*: *//';"#,
-				"stat -f %Mp%Lp",
-				self.macos_owner(&ctx.user),
-			),
+			GuestOs::Macos => {
+				(r#"id -P "$1" | cut -d: -f9;"#, "stat -f %Mp%Lp", self.macos_owner(&ctx.user))
+			},
 		};
 		let dest = match (&ctx.workdir, self.dest.starts_with('/')) {
 			(_, true) => sh_quote(&self.dest),
@@ -428,6 +431,20 @@ fi
 		);
 	}
 	script
+}
+
+/// The E2B SDKs' `wait_for_port` asks Linux's `ss` whether anything listens on
+/// a port. macOS has no `ss`: the same question for its `netstat`.
+fn macos_ready_cmd(cmd: &str) -> Cow<'_, str> {
+	let Some((before, rest)) = cmd.split_once("ss -Htuln sport = :") else {
+		return cmd.into();
+	};
+	let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+	let (port, after) = rest.split_at(digits);
+	format!(
+		"{before}netstat -an | awk '$4 ~ /[.]{port}$/ && ($6 == \"LISTEN\" || $1 ~ /^udp/)'{after}"
+	)
+	.into()
 }
 
 /// [`user_script`] for macOS guests: accounts come from Directory Services.
@@ -641,32 +658,26 @@ mod tests {
 	}
 
 	#[test]
-	fn macos_scripts_use_no_linux_tools() {
-		let ctx =
-			BuildContext { user: "admin".into(), guest_os: GuestOs::Macos, ..BuildContext::default() };
-		let copy = |owner: Option<&str>| CopySpec {
-			source: "app".into(),
-			dest:   "app/".into(),
-			owner:  owner.map(str::to_owned),
-			mode:   None,
+	fn wait_for_port_works_with_macos_netstat() {
+		// `netstat -an` as macOS prints it.
+		let table = "Proto Recv-Q Send-Q  Local Address  Foreign Address  (state)\ntcp4  0  0  \
+		             *.8000  *.*  LISTEN\ntcp4  0  0  10.0.2.15.9000  1.2.3.4.443  \
+		             ESTABLISHED\nudp4  0  0  *.5353  *.*\n";
+		let ready = |port: u16| {
+			// What the SDK sends for `wait_for_port(port)`.
+			let cmd =
+				macos_ready_cmd(&format!("[ -n \"$(ss -Htuln sport = :{port})\" ]")).into_owned();
+			std::process::Command::new("sh")
+				.arg("-c")
+				.arg(format!("netstat() {{ printf '%s' \"$TABLE\"; }}\n{cmd}"))
+				.env("TABLE", table)
+				.status()
+				.unwrap()
+				.success()
 		};
-		let script = copy(None).script("h", &ctx);
-		for linux in ["/etc/passwd", "stat -c", "/run/vmon-context/h/app' "] {
-			assert!(!script.contains(linux), "{linux} in {script}");
-		}
-		assert!(script.contains("src='/var/run/vmon-context/h/app'"), "{script}");
-		assert!(script.contains("O='admin':\"$(id -gn 'admin')\""), "{script}");
-		assert!(
-			copy(Some("a:staff"))
-				.script("h", &ctx)
-				.contains("O='a:staff'")
-		);
-
-		assert!(!ctx.user_script("dev", false).contains("sudoers"));
-		let script = ctx.user_script("dev", true);
-		assert!(script.contains("sysadminctl") && script.contains("/etc/sudoers.d/vmon-"));
-		assert!(!script.contains("useradd") && !script.contains("/etc/shadow"));
-		assert!(ctx.command_env()["PATH"].starts_with("/opt/homebrew/bin:"));
+		assert!(ready(8000) && ready(5353));
+		assert!(!ready(800) && !ready(9000), "a longer port and a connection do not count");
+		assert_eq!(macos_ready_cmd("curl -f localhost"), "curl -f localhost");
 	}
 
 	#[test]

@@ -18,20 +18,15 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use crate::{
 	artifacts::copy::{clone_disk, move_disk, remove_disk},
 	server::ApiError,
-	vm::MacosBoot,
 };
 
 /// Most macOS guests Apple lets one Mac run at once.
 pub const MAX_SLOTS: u32 = 2;
 
-/// MAC address of every macOS guest. Each one is alone behind its own
-/// user-mode NAT, and a saved guest resumes only with the address it had.
-pub const GUEST_MAC: &str = "02:76:6d:00:00:01";
-
 /// Auxiliary storage of a guest or template, beside its disk.
-const AUX: &str = "aux.img";
+pub const AUX: &str = "aux.img";
 /// Platform identity of a guest or template, beside its disk.
-const IDENTITY: &str = "identity.json";
+pub const IDENTITY: &str = "identity.json";
 /// Marks a complete saved state (written last by the VMM's `snapshot`).
 const SAVED_STATE: &str = "state.vzvmsave";
 
@@ -40,7 +35,8 @@ pub fn is_saved_state(dir: &Path) -> bool {
 	dir.join(SAVED_STATE).is_file()
 }
 
-/// The files one macOS guest or template consists of.
+/// The files one macOS guest or template consists of. A Linux guest has only
+/// the disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuestFiles {
 	pub disk:     PathBuf,
@@ -70,11 +66,16 @@ impl GuestFiles {
 		fs::write(&to.identity, serde_json::to_vec(&identity)?)
 	}
 
-	/// Renames these files to `to`.
+	/// Renames the files that exist to `to`.
 	pub fn move_to(&self, to: &Self) -> io::Result<()> {
 		move_disk(&self.disk, &to.disk)?;
-		fs::rename(&self.aux, &to.aux)?;
-		fs::rename(&self.identity, &to.identity)
+		for (from, to) in [(&self.aux, &to.aux), (&self.identity, &to.identity)] {
+			match fs::rename(from, to) {
+				Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+				_ => {},
+			}
+		}
+		Ok(())
 	}
 
 	/// Deletes the files; missing ones are fine.
@@ -88,22 +89,24 @@ impl GuestFiles {
 		}
 		Ok(())
 	}
-
-	/// Boots from these files, or resumes the saved state in `restore`.
-	pub fn boot(self, restore: Option<PathBuf>) -> MacosBoot {
-		MacosBoot { disk: self.disk, aux: self.aux, identity: self.identity, restore }
-	}
 }
 
-/// One running macOS guest's slot; free again when dropped.
-#[derive(Debug)]
+/// One running macOS guest's slot; free again once every clone is dropped.
+/// Whoever watches the VMM process keeps one, so a slot is never free while its
+/// guest runs.
+#[derive(Clone, Debug)]
 pub struct MacosSlot {
+	_held: Arc<HeldSlot>,
+}
+
+#[derive(Debug)]
+struct HeldSlot {
 	/// `None` only while dropping.
 	permit:  Option<OwnedSemaphorePermit>,
 	changed: Arc<Notify>,
 }
 
-impl Drop for MacosSlot {
+impl Drop for HeldSlot {
 	fn drop(&mut self) {
 		// Freed first: whoever is notified must see the slot free.
 		self.permit.take();
@@ -134,7 +137,8 @@ impl MacosSlots {
 
 	fn slot(&self, permit: OwnedSemaphorePermit) -> MacosSlot {
 		self.changed.notify_one();
-		MacosSlot { permit: Some(permit), changed: Arc::clone(&self.changed) }
+		let held = HeldSlot { permit: Some(permit), changed: Arc::clone(&self.changed) };
+		MacosSlot { _held: Arc::new(held) }
 	}
 
 	pub const fn total(&self) -> u32 {
