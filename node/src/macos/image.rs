@@ -1,0 +1,309 @@
+//! Prepared macOS images: what template builds start from.
+//!
+//! An operator prepares one from an installed macOS disk with `vmon
+//! macos-image` as root, because the guest agent must be root-owned on the
+//! guest's data volume. Nodes then only clone it and need no privileges.
+
+use std::{
+	fs, io,
+	os::unix::fs::{MetadataExt, PermissionsExt, chown},
+	path::{Path, PathBuf},
+	process::{Command, Stdio},
+};
+
+use anyhow::{Context, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::GuestFiles;
+use crate::{artifacts::copy::clone_disk, oci::sha256_digest};
+
+/// Disk of a prepared image.
+const DISK: &str = "disk.img";
+/// Facts about a prepared image; written last, so its presence marks the
+/// image complete.
+const IMAGE: &str = "image.json";
+
+/// Where the guest agent lives in a macOS guest.
+pub const AGENT_PATH: &str = "/usr/local/libexec/vmon-agent";
+const AGENT_SERVICE_PATH: &str = "/Library/LaunchDaemons/dev.vibemon.agent.plist";
+const AGENT_SERVICE: &[u8] = include_bytes!("../../../agent/macos/dev.vibemon.agent.plist");
+
+/// `image.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageInfo {
+	user:         String,
+	agent_digest: String,
+}
+
+/// A prepared image on this node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+	pub files:        GuestFiles,
+	/// Account sandboxes and build steps use by default.
+	pub user:         String,
+	/// Digest of the guest agent on the disk.
+	pub agent_digest: String,
+}
+
+impl Image {
+	/// Reads the prepared image in `dir`.
+	pub fn open(dir: &Path) -> anyhow::Result<Self> {
+		let path = dir.join(IMAGE);
+		let bytes = fs::read(&path)
+			.with_context(|| format!("{} is not a prepared macOS image", dir.display()))?;
+		let info: ImageInfo =
+			serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
+		Ok(Self {
+			files:        GuestFiles::new(dir, dir.join(DISK)),
+			user:         info.user,
+			agent_digest: info.agent_digest,
+		})
+	}
+}
+
+/// What to prepare an image from.
+#[derive(Clone, Debug)]
+pub struct Prepare {
+	/// Stopped VM or cached image in Tart's layout: `disk.img`, `nvram.bin`
+	/// and `config.json`.
+	pub from:  PathBuf,
+	/// New directory for the prepared image; it takes its parent's owner.
+	pub to:    PathBuf,
+	/// macOS guest agent binary.
+	pub agent: PathBuf,
+	/// Existing account of the image that sandboxes run as.
+	pub user:  String,
+}
+
+/// Prepares an image; `to` appears only once it is complete.
+pub fn prepare(request: &Prepare) -> anyhow::Result<Image> {
+	ensure!(cfg!(target_os = "macos"), "macOS images can only be prepared on a Mac");
+	// SAFETY: geteuid has no preconditions.
+	let root = unsafe { libc::geteuid() } == 0;
+	ensure!(
+		root,
+		"preparing an image needs root: the guest agent must be root-owned on the guest's disk"
+	);
+	ensure!(!request.to.exists(), "{} already exists", request.to.display());
+	let parent = request
+		.to
+		.parent()
+		.filter(|parent| parent.is_dir())
+		.with_context(|| format!("the parent of {} does not exist", request.to.display()))?;
+	let owner = fs::metadata(parent)?;
+	let config: Value = serde_json::from_slice(
+		&fs::read(request.from.join("config.json"))
+			.with_context(|| format!("{} has no config.json", request.from.display()))?,
+	)?;
+	ensure!(config["os"] == "darwin", "{} is not a macOS image", request.from.display());
+	let model = config["hardwareModel"]
+		.as_str()
+		.context("config.json has no hardwareModel")?;
+	let agent = fs::read(&request.agent)
+		.with_context(|| format!("reading the guest agent {}", request.agent.display()))?;
+
+	let mut name = request.to.as_os_str().to_owned();
+	name.push(".partial");
+	let staging = Staging(PathBuf::from(name));
+	let dir = staging.0.as_path();
+	if dir.exists() {
+		fs::remove_dir_all(dir)?;
+	}
+	fs::create_dir(dir)?;
+	let files = GuestFiles::new(dir, dir.join(DISK));
+	clone_disk(&request.from.join("disk.img"), &files.disk).context("cloning the disk")?;
+	fs::copy(request.from.join("nvram.bin"), &files.aux).context("copying the boot storage")?;
+	fs::write(&files.identity, serde_json::to_vec(&json!({ "hardwareModel": model }))?)?;
+	install_agent(&files.disk, &dir.join("data"), &agent, &request.user)?;
+	let info = ImageInfo { user: request.user.clone(), agent_digest: sha256_digest(&agent) };
+	fs::write(dir.join(IMAGE), serde_json::to_vec_pretty(&info)?)?;
+	for path in [dir, &files.disk, &files.aux, &files.identity, &dir.join(IMAGE)] {
+		chown(path, Some(owner.uid()), Some(owner.gid()))?;
+	}
+	fs::rename(dir, &request.to)?;
+	Image::open(&request.to)
+}
+
+/// Removes an unfinished image.
+struct Staging(PathBuf);
+
+impl Drop for Staging {
+	fn drop(&mut self) {
+		if let Err(error) = fs::remove_dir_all(&self.0)
+			&& error.kind() != io::ErrorKind::NotFound
+		{
+			tracing::warn!(path = %self.0.display(), %error, "removing an unfinished image failed");
+		}
+	}
+}
+
+/// Puts the agent and its service on the data volume of the raw `disk`,
+/// mounted at `mount` meanwhile.
+fn install_agent(disk: &Path, mount: &Path, agent: &[u8], user: &str) -> anyhow::Result<()> {
+	let attached = Attached::new(disk)?;
+	let volume = attached.data_volume()?;
+	fs::create_dir(mount)?;
+	run(
+		Command::new("/usr/sbin/diskutil")
+			.args(["mount", "nobrowse", "-mountOptions", "owners", "-mountPoint"])
+			.arg(mount)
+			.arg(&volume),
+	)?;
+	let written = (|| {
+		let home = mount.join("Users").join(user);
+		ensure!(home.is_dir(), "the image has no account {user:?} (no /Users/{user})");
+		for (path, bytes, mode) in
+			[(AGENT_PATH, agent, 0o755), (AGENT_SERVICE_PATH, AGENT_SERVICE, 0o644)]
+		{
+			let path = mount.join(path.trim_start_matches('/'));
+			if let Some(parent) = path.parent() {
+				fs::create_dir_all(parent)?;
+			}
+			fs::write(&path, bytes)?;
+			chown(&path, Some(0), Some(0))?;
+			fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+		}
+		Ok(())
+	})();
+	let unmounted = run(Command::new("/usr/sbin/diskutil").arg("unmount").arg(mount));
+	written?;
+	unmounted?;
+	attached.detach()?;
+	fs::remove_dir(mount)?;
+	Ok(())
+}
+
+/// Runs `command`, returning its output; its error text on failure.
+fn run(command: &mut Command) -> anyhow::Result<Vec<u8>> {
+	let output = command
+		.stdin(Stdio::null())
+		.output()
+		.with_context(|| format!("running {command:?}"))?;
+	if !output.status.success() {
+		bail!("{command:?} failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+	}
+	Ok(output.stdout)
+}
+
+/// A property list printed by a system tool, as JSON.
+fn property_list(command: &mut Command) -> anyhow::Result<Value> {
+	let plist = run(command)?;
+	let mut convert = Command::new("/usr/bin/plutil")
+		.args(["-convert", "json", "-o", "-", "-"])
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.spawn()?;
+	io::Write::write_all(&mut convert.stdin.take().context("plutil has no stdin")?, &plist)?;
+	let output = convert.wait_with_output()?;
+	ensure!(output.status.success(), "plutil could not convert the output of {command:?}");
+	Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+/// A raw disk image attached to this Mac; detached on drop.
+struct Attached {
+	/// `/dev/diskN` of the whole image.
+	disk:    String,
+	/// Every device of the image, without `/dev/`.
+	devices: Vec<String>,
+}
+
+impl Attached {
+	fn new(disk: &Path) -> anyhow::Result<Self> {
+		let list = property_list(
+			Command::new("/usr/bin/hdiutil")
+				.args(["attach", "-imagekey", "diskimage-class=CRawDiskImage"])
+				.args(["-nomount", "-owners", "on", "-plist"])
+				.arg(disk),
+		)?;
+		let (disk, devices) =
+			attached_devices(&list).context("hdiutil attached no partitioned disk")?;
+		Ok(Self { disk, devices })
+	}
+
+	/// The image's macOS data volume.
+	fn data_volume(&self) -> anyhow::Result<String> {
+		let list =
+			property_list(Command::new("/usr/sbin/diskutil").args(["apfs", "list", "-plist"]))?;
+		data_volume(&list, &self.devices).context("the disk has no macOS data volume")
+	}
+
+	/// Detaches, reporting a failure: a disk still in use must not be cloned.
+	fn detach(mut self) -> anyhow::Result<()> {
+		let disk = std::mem::take(&mut self.disk);
+		run(Command::new("/usr/bin/hdiutil").args(["detach", &disk])).map(drop)
+	}
+}
+
+impl Drop for Attached {
+	fn drop(&mut self) {
+		if !self.disk.is_empty()
+			&& let Err(error) =
+				run(Command::new("/usr/bin/hdiutil").args(["detach", "-force", &self.disk]))
+		{
+			tracing::warn!(disk = self.disk, %error, "detaching a macOS image failed");
+		}
+	}
+}
+
+/// The image's whole disk (`/dev/diskN`) and the names of all its devices in
+/// `hdiutil attach -plist` output. The APFS containers inside are disks of
+/// their own, so the whole one is told by its partition scheme.
+fn attached_devices(list: &Value) -> Option<(String, Vec<String>)> {
+	let entities = list["system-entities"].as_array()?;
+	let whole = entities
+		.iter()
+		.find(|entity| entity["content-hint"] == "GUID_partition_scheme")?;
+	let devices = entities
+		.iter()
+		.filter_map(|entity| entity["dev-entry"].as_str())
+		.map(|device| device.trim_start_matches("/dev/").to_owned())
+		.collect();
+	Some((whole["dev-entry"].as_str()?.to_owned(), devices))
+}
+
+/// The volume with the APFS role `Data` among `devices` in `diskutil apfs list
+/// -plist` output. Other disks of the Mac have one too.
+fn data_volume(list: &Value, devices: &[String]) -> Option<String> {
+	list["Containers"]
+		.as_array()?
+		.iter()
+		.filter_map(|container| container["Volumes"].as_array())
+		.flatten()
+		.filter(|volume| {
+			volume["Roles"]
+				.as_array()
+				.is_some_and(|roles| roles.iter().any(|role| role == "Data"))
+		})
+		.filter_map(|volume| volume["DeviceIdentifier"].as_str())
+		.find(|device| devices.iter().any(|ours| ours == device))
+		.map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn only_the_images_own_data_volume_is_ever_mounted() {
+		// disk9 is the APFS container inside the image disk10.
+		let attached = json!({ "system-entities": [
+			{ "dev-entry": "/dev/disk9", "content-hint": "EF57347C-0000-11AA-AA11-00306543ECAC" },
+			{ "dev-entry": "/dev/disk10s2", "content-hint": "Apple_APFS" },
+			{ "dev-entry": "/dev/disk10", "content-hint": "GUID_partition_scheme" },
+			{ "dev-entry": "/dev/disk9s5", "content-hint": "41504653-0000-11AA-AA11-00306543ECAC" },
+		]});
+		let (disk, devices) = attached_devices(&attached).unwrap();
+		assert_eq!(disk, "/dev/disk10");
+
+		let volume =
+			|device: &str, role: &str| json!({ "DeviceIdentifier": device, "Roles": [role] });
+		let list = json!({ "Containers": [
+			{ "Volumes": [volume("disk3s1", "Data"), volume("disk3s3", "System")] },
+			{ "Volumes": [volume("disk9s1", "System"), volume("disk9s5", "Data")] },
+		]});
+		assert_eq!(data_volume(&list, &devices).as_deref(), Some("disk9s5"));
+		assert_eq!(data_volume(&list, &["disk7".to_owned()]), None, "never the host's own");
+	}
+}

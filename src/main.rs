@@ -3,6 +3,7 @@
 //! - `vmon vmm …` runs the per-VM monitor (spawned by the node role).
 //! - `vmon serve …` runs the node and/or driver roles.
 //! - `vmon admin …` manages teams, users, and API keys in the database.
+//! - `vmon macos-image …` prepares a macOS image for template builds.
 
 #[cfg(not(target_os = "windows"))]
 mod admin;
@@ -54,15 +55,54 @@ enum Command {
 	Serve(Box<serve::ServeArgs>),
 	/// Manage teams, users, and API keys (talks to the database directly).
 	Admin(admin::AdminArgs),
+	/// Prepare a macOS image that templates can start from, on a Mac and as
+	/// root: clones an installed disk and adds the guest agent to the clone.
+	MacosImage(MacosImageArgs),
+}
+
+#[cfg(not(target_os = "windows"))]
+#[derive(clap::Args)]
+struct MacosImageArgs {
+	/// Stopped VM or cached image in Tart's layout (`disk.img`, `nvram.bin`,
+	/// `config.json`).
+	#[arg(long)]
+	from:  std::path::PathBuf,
+	/// New directory for the prepared image; it takes its parent's owner.
+	#[arg(long)]
+	to:    std::path::PathBuf,
+	/// macOS guest agent (default: `vmon-agent-macos` next to vmon).
+	#[arg(long)]
+	agent: Option<std::path::PathBuf>,
+	/// Account of the image that sandboxes and build steps run as.
+	#[arg(long, default_value = "admin")]
+	user:  String,
+}
+
+#[cfg(not(target_os = "windows"))]
+fn macos_image(args: MacosImageArgs) -> anyhow::Result<()> {
+	use vmon_node::macos::image::{Prepare, prepare};
+
+	let agent = match args.agent {
+		Some(agent) => agent,
+		None => std::env::current_exe()?.with_file_name("vmon-agent-macos"),
+	};
+	let to = args.to.clone();
+	prepare(&Prepare { from: args.from, to: args.to, agent, user: args.user })?;
+	println!("prepared {}", to.display());
+	Ok(())
 }
 
 #[cfg(not(target_os = "windows"))]
 fn run(cli: Cli) -> anyhow::Result<()> {
+	if let Command::MacosImage(args) = cli.command {
+		return macos_image(args);
+	}
 	let runtime = tokio::runtime::Builder::new_multi_thread()
 		.enable_all()
 		.build()?;
 	match cli.command {
 		Command::Serve(args) => runtime.block_on(serve::run(*args)),
 		Command::Admin(args) => runtime.block_on(admin::run(args)),
+		Command::MacosImage(_) => unreachable!("handled above"),
 	}
 }

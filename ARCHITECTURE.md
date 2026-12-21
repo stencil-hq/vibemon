@@ -1415,8 +1415,8 @@ flag nothing is mapped there.
 `vmon vmm --macos-guest` runs one macOS guest on Apple's
 Virtualization.framework (Apple Silicon hosts). HVF cannot boot macOS: it needs
 Apple's platform device model, which only the framework provides. Status: the
-node creates, pauses and resumes macOS sandboxes from macOS builds, but
-nothing makes such a build yet, and the guest agent has no macOS build.
+node creates, pauses and resumes macOS sandboxes from macOS builds
+(`node/tests/macos_vm.rs`), but no template build makes such a build yet.
 
 - **Process contract**: same as the Linux VMM: control socket, `agent.sock`
   with the `SYNC` readiness rule, `status.json`, exit reasons,
@@ -1445,9 +1445,17 @@ nothing makes such a build yet, and the guest agent has no macOS build.
   framework refuses a third. Every boot takes a slot first and frees it once
   its VMM is reaped; a create or resume without a free one is `busy`. An
   adopted guest takes its slot back after a node restart.
+- **Images** (`node::macos::image`): `vmon macos-image` prepares one from a
+  stopped VM in Tart's layout: it clones the disk, mounts the clone's data
+  volume, adds the guest agent (`/usr/local/libexec/vmon-agent`) and its
+  LaunchDaemon, and writes `image.json` last. It needs root, because both
+  files must be root-owned in the guest; the node then only clones the image
+  and runs unprivileged.
 - **Builds**: `ArtifactInfo.guest_os = macos` marks a build whose
   `rootfs.ext4` is a raw macOS disk, with `aux.img` and `identity.json`
-  beside it. It has no memory snapshot, so creates always cold-boot.
+  beside it. It has no memory snapshot, so creates always cold-boot. Its tens
+  of GiB are hashed only when a peer asks for the manifest, and never go to
+  the object store.
 - **Sandboxes** (`GuestFiles`): a create clones the build's files (an APFS
   clone, so instant) and drops the machine ID, which gives each guest its own.
   A pause moves the files and the saved state to `paused/<id>/`; a resume

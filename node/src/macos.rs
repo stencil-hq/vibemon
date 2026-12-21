@@ -5,6 +5,8 @@
 //! third, so every boot of one, sandbox or build, first takes a slot here. The
 //! node is the authority: a driver only sees slots through gossip.
 
+pub mod image;
+
 use std::{
 	fs, io,
 	path::{Path, PathBuf},

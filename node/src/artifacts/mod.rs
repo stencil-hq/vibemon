@@ -270,6 +270,11 @@ impl ArtifactStore {
 		.await??;
 		let _ = tokio::fs::remove_file(dir.join(MANIFEST)).await;
 		write_json_atomic(&dir.join(META), &meta).await?;
+		if !meta.info.guest_os.is_linux() {
+			// Tens of GiB, and most clusters have one Mac: hashed only when a
+			// peer asks, and never published to the object store.
+			return Ok(meta.info);
+		}
 		// Hash in the background so the build finishes without waiting; the
 		// first manifest request joins the same computation.
 		let store = self.clone();
