@@ -123,6 +123,7 @@ async fn setup_node(data: PathBuf, cpu_baseline: Option<&str>, vms: Option<&VmRu
 			http:            reqwest::Client::new(),
 			registry_mirror: std::env::var("VMON_REGISTRY_MIRROR").ok(),
 			object_store:    None,
+			macos:           crate::macos::MacosBuilds::default(),
 		},
 		vms.clone(),
 	)
@@ -202,6 +203,7 @@ async fn build_sized(
 		file_sources: Vec::new(),
 		force: false,
 		template_version: TemplateVersion::V2_1,
+		guest_os: crate::api::GuestOs::Linux,
 	};
 	let sources = Sources { files: vec![env.file_source.clone()], parent: Vec::new() };
 	env.builder.start(req, sources).unwrap();

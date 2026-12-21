@@ -165,6 +165,7 @@ async fn harness(boot_concurrency: usize, template_load: Option<&str>) -> Harnes
 			http:            reqwest::Client::new(),
 			registry_mirror: None,
 			object_store:    None,
+			macos:           vmon_node::macos::MacosBuilds::default(),
 		},
 		vms.clone(),
 	)

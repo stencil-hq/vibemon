@@ -135,6 +135,10 @@ impl Node {
 			macos::MAX_SLOTS
 		);
 		let macos_slots = macos::MacosSlots::new(config.macos_slots);
+		let macos_images = config
+			.macos_images
+			.clone()
+			.unwrap_or_else(|| config.data_dir.join("macos-images"));
 		let vms = VmRuntime::new(VmRuntimeConfig {
 			vmon_bin: config.vmon_bin.clone(),
 			run_dir: config.run_dir.clone(),
@@ -176,6 +180,14 @@ impl Node {
 				http,
 				registry_mirror: config.registry_mirror.clone(),
 				object_store: config.object_store.clone(),
+				macos: macos::MacosBuilds {
+					slots:  macos_slots.clone(),
+					images: macos_images.clone(),
+					agent:  assets::resolve_macos_agent(
+						config.macos_agent.as_deref(),
+						&config.vmon_bin,
+					)?,
+				},
 			},
 			vms.clone(),
 		)?;
@@ -275,25 +287,35 @@ impl Node {
 							.await
 							.unwrap_or_default()
 					};
+					let mut features = features.clone();
+					if macos_slots.total() > 0 {
+						// Read every time: images are prepared while the node runs.
+						let images = macos::image::list(&macos_images);
+						features.extend(
+							images
+								.iter()
+								.map(|name| format!("{}{name}", macos::image::FEATURE_PREFIX)),
+						);
+					}
 					let capacity = NodeCapacity {
-						arch:           arch.clone(),
-						backend:        host::backend().to_owned(),
-						os:             host::os().to_owned(),
-						cpu_model:      cpu_model.clone(),
-						cpu_baseline:   cpu_baseline.clone(),
-						cpus:           overrides.cpus.unwrap_or_else(host::cpus),
-						memory_mb:      overrides.memory_mb.unwrap_or_else(host::memory_mb),
-						disk_free_mb:   host::disk_free_mb(&data_dir),
-						vcpus_used:     usage.vcpus,
+						arch: arch.clone(),
+						backend: host::backend().to_owned(),
+						os: host::os().to_owned(),
+						cpu_model: cpu_model.clone(),
+						cpu_baseline: cpu_baseline.clone(),
+						cpus: overrides.cpus.unwrap_or_else(host::cpus),
+						memory_mb: overrides.memory_mb.unwrap_or_else(host::memory_mb),
+						disk_free_mb: host::disk_free_mb(&data_dir),
+						vcpus_used: usage.vcpus,
 						memory_used_mb: usage.memory_mb,
-						sandboxes:      usage.sandboxes,
-						builds:         builder.running(),
-						draining:       false,
-						features:       features.clone(),
-						cached_builds:  builder.artifacts().cached_builds(),
-						gpus:           host_gpus,
-						macos_slots:    macos_slots.total(),
-						macos_used:     macos_slots.used(),
+						sandboxes: usage.sandboxes,
+						builds: builder.running(),
+						draining: false,
+						features,
+						cached_builds: builder.artifacts().cached_builds(),
+						gpus: host_gpus,
+						macos_slots: macos_slots.total(),
+						macos_used: macos_slots.used(),
 					};
 					cluster.update_meta(|meta| {
 						let draining = meta.node.as_ref().is_some_and(|node| node.draining);

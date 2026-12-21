@@ -27,7 +27,8 @@ use objc2_virtualization::{
 	VZFileHandleNetworkDeviceAttachment, VZMACAddress, VZMacAuxiliaryStorage,
 	VZMacGraphicsDeviceConfiguration, VZMacGraphicsDisplayConfiguration, VZMacHardwareModel,
 	VZMacKeyboardConfiguration, VZMacMachineIdentifier, VZMacOSBootLoader,
-	VZMacPlatformConfiguration, VZMacTrackpadConfiguration, VZVirtioBlockDeviceConfiguration,
+	VZMacPlatformConfiguration, VZMacTrackpadConfiguration, VZSharedDirectory,
+	VZSingleDirectoryShare, VZVirtioBlockDeviceConfiguration, VZVirtioFileSystemDeviceConfiguration,
 	VZVirtioNetworkDeviceConfiguration, VZVirtioSocketConnection, VZVirtioSocketDevice,
 	VZVirtioSocketDeviceConfiguration, VZVirtualMachine, VZVirtualMachineConfiguration,
 	VZVirtualMachineDelegate, VZVirtualMachineState,
@@ -60,9 +61,18 @@ struct Identity {
 	machine_id:     Option<String>,
 }
 
+/// A host directory the guest can mount by `tag` (virtio-fs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Share {
+	pub tag:       String,
+	pub dir:       PathBuf,
+	pub read_only: bool,
+}
+
 /// What a machine is built from. A restore needs the same values the state was
 /// saved with.
 pub struct Spec<'a> {
+	pub shares:   &'a [Share],
 	pub cpus:     usize,
 	pub mem_mib:  u64,
 	pub disk:     &'a Path,
@@ -151,6 +161,11 @@ fn configure(spec: Spec<'_>) -> Result<Retained<VZVirtualMachineConfiguration>> 
 	let aux = file_url(spec.aux)?;
 	let mac = spec.mac.map(|byte| format!("{byte:02x}")).join(":");
 	let mac = NSString::from_str(&mac);
+	let shares = spec
+		.shares
+		.iter()
+		.map(|share| Ok((NSString::from_str(&share.tag), file_url(&share.dir)?, share.read_only)))
+		.collect::<Result<Vec<_>>>()?;
 
 	// SAFETY: configuration objects are plain values owned by this thread until
 	// the machine copies them; the network descriptor is open and its ownership
@@ -222,6 +237,22 @@ fn configure(spec: Spec<'_>) -> Result<Retained<VZVirtualMachineConfiguration>> 
 		config.setPointingDevices(&NSArray::from_retained_slice(&[Retained::into_super(
 			VZMacTrackpadConfiguration::new(),
 		)]));
+		let shares: Vec<_> = shares
+			.iter()
+			.map(|(tag, dir, read_only)| {
+				let dir =
+					VZSharedDirectory::initWithURL_readOnly(VZSharedDirectory::alloc(), dir, *read_only);
+				let share =
+					VZSingleDirectoryShare::initWithDirectory(VZSingleDirectoryShare::alloc(), &dir);
+				let device = VZVirtioFileSystemDeviceConfiguration::initWithTag(
+					VZVirtioFileSystemDeviceConfiguration::alloc(),
+					tag,
+				);
+				device.setShare(Some(&share));
+				Retained::into_super(device)
+			})
+			.collect();
+		config.setDirectorySharingDevices(&NSArray::from_retained_slice(&shares));
 		config
 			.validateWithError()
 			.map_err(|e| err(format!("invalid macOS guest configuration: {}", describe(&e))))?;

@@ -7,24 +7,28 @@
 //! an allowed job. The runner start command writes this script (read-only)
 //! before it execs `run.sh`; the runner runs it before the job's first step
 //! and waits for it. A failing hook would not stop the job, so a denial ends
-//! the VM instead (`STOP`) and never returns. It fails closed: wrong repository
-//! → deny; public repository → deny unless public repositories are on and
-//! either anyone may run or both `GITHUB_ACTOR` and `GITHUB_TRIGGERING_ACTOR`
-//! (default `GITHUB_ACTOR`) are allowed (case-insensitive). Private
-//! repositories only check the repository.
+//! the VM instead (`LINUX_STOP`, `MACOS_STOP`) and never returns. It fails
+//! closed: wrong repository → deny; public repository → deny unless public
+//! repositories are on and either anyone may run or both `GITHUB_ACTOR` and
+//! `GITHUB_TRIGGERING_ACTOR` (default `GITHUB_ACTOR`) are allowed
+//! (case-insensitive). Private repositories only check the repository.
 //!
-//! The start command also points the runner at the node's CI cache: the
-//! guest's default gateway (the node side of the sandbox's TAP) serves
+//! On Linux the start command also points the runner at the node's CI cache:
+//! the guest's default gateway (the node side of the sandbox's TAP) serves
 //! GitHub's results service API on [`ci_cache::PORT`]; when it does not
 //! answer its ping (a node without the cache), GitHub's results service is
-//! used as before.
+//! used as before. macOS guests cannot reach the node's cache and always use
+//! GitHub's.
 
-use vmon_node::ci_cache;
+use vmon_node::{api::GuestOs, ci_cache};
 
 use crate::store::ci::PublicPolicy;
 
-/// Path of the hook script in the `ci` image (outside `_work`).
+/// Path of the hook script in the Linux `ci` image (outside `_work`).
 pub const HOOK_PATH: &str = "/home/user/actions-runner/.vmon/job-started.sh";
+/// The runner directory of a macOS template, as `sh` expands it for the
+/// default user.
+const MACOS_RUNNER_DIR: &str = "$HOME/actions-runner";
 /// The guest's IPv4 routing table (default gateway lookup).
 const ROUTE_FILE: &str = "/proc/net/route";
 
@@ -39,7 +43,7 @@ fn quote(value: &str) -> String {
 /// job runs while it is alive: it ends the VM (a guest reboot is a VM exit
 /// on vmon), else kills the runner processes, and never returns. `exit 1`
 /// after it is the last resort.
-const STOP: &str = r#"sync
+const LINUX_STOP: &str = r#"sync
 sudo -n /usr/sbin/reboot -ff >/dev/null 2>&1 || sudo -n /sbin/reboot -f >/dev/null 2>&1
 echo b | sudo -n tee /proc/sysrq-trigger >/dev/null 2>&1
 for p in /proc/[0-9]*; do
@@ -49,9 +53,29 @@ for p in /proc/[0-9]*; do
 done
 while :; do sleep 3600; done"#;
 
-/// The hook script of a runner serving `repo`.
-pub fn job_started_hook(repo: &str, private: bool, policy: &PublicPolicy) -> String {
-	hook(repo, private, policy, STOP)
+/// [`LINUX_STOP`] for a macOS guest. A guest reboot does not end a macOS VM,
+/// only a halt does. The runner runs the hook with `-e`, so no command here
+/// may end the script by failing. BSD `pkill` skips its own ancestors unless
+/// given `-a`, and the whole runner is an ancestor of the hook. The wrapper
+/// scripts die first so that nothing restarts the runner.
+const MACOS_STOP: &str = r"sudo -n /sbin/halt -q >/dev/null 2>&1 || :
+pkill -KILL -a -f '/run(-helper)?\.sh( |$)' || :
+pkill -KILL -a -x 'Runner\.Listener' || :
+pkill -KILL -a -x 'Runner\.Worker' || :
+while :; do sleep 3600 || :; done";
+
+/// The hook script of a `guest_os` runner serving `repo`.
+pub fn job_started_hook(
+	guest_os: GuestOs,
+	repo: &str,
+	private: bool,
+	policy: &PublicPolicy,
+) -> String {
+	let stop = match guest_os {
+		GuestOs::Linux => LINUX_STOP,
+		GuestOs::Macos => MACOS_STOP,
+	};
+	hook(repo, private, policy, stop)
 }
 
 /// [`job_started_hook`] with `stop` run on denial (tests).
@@ -127,18 +151,30 @@ fn results_url(route_file: &str) -> String {
 	)
 }
 
-/// `sh -c` start command of the runner.
+/// `sh -c` start command of a `guest_os` runner.
 ///
-/// Writes the hook from `$<gate_env>`, points the runner at the CI cache
-/// ([`results_url`]), then execs `run.sh` with the JIT config from
-/// `$<jit_env>` (both unset first, so neither reaches the jobs'
-/// environment). Any failure stops before the runner starts.
-pub fn start_command(jit_env: &str, gate_env: &str) -> String {
+/// Writes the hook from `$<gate_env>`, points the runner at the results
+/// service (Linux: [`results_url`]; macOS: GitHub's), then execs `run.sh` with
+/// the JIT config from `$<jit_env>` (both unset first, so neither reaches the
+/// jobs' environment). The Linux command expects to run in the runner
+/// directory; the macOS one changes to it. Any failure stops before the runner
+/// starts.
+pub fn start_command(guest_os: GuestOs, jit_env: &str, gate_env: &str) -> String {
+	let (enter, hook, results) = match guest_os {
+		GuestOs::Linux => (String::new(), HOOK_PATH.to_owned(), results_url(ROUTE_FILE)),
+		GuestOs::Macos => (
+			format!("cd \"{MACOS_RUNNER_DIR}\"; "),
+			format!("\"{MACOS_RUNNER_DIR}/.vmon/job-started.sh\""),
+			format!(
+				"unset VMON_CACHE_URL; export ACTIONS_RESULTS_URL={}",
+				quote(ci_cache::DEFAULT_UPSTREAM)
+			),
+		),
+	};
 	format!(
-		"set -e; h={HOOK_PATH}; c=\"${jit_env}\"; unset {jit_env}; mkdir -p \"${{h%/*}}\"; rm -f \
+		"set -e; {enter}h={hook}; c=\"${jit_env}\"; unset {jit_env}; mkdir -p \"${{h%/*}}\"; rm -f \
 		 \"$h\"; printf '%s' \"${gate_env}\" > \"$h\"; chmod 555 \"$h\"; unset {gate_env}; export \
-		 ACTIONS_RUNNER_HOOK_JOB_STARTED=\"$h\"; {results}; exec ./run.sh --jitconfig \"$c\"",
-		results = results_url(ROUTE_FILE),
+		 ACTIONS_RUNNER_HOOK_JOB_STARTED=\"$h\"; {results}; exec ./run.sh --jitconfig \"$c\""
 	)
 }
 
@@ -207,38 +243,105 @@ mod tests {
 		assert!(!ok && out.contains("public repositories are off"), "{out}");
 	}
 
+	/// Whether `sh` parses `script`.
+	fn parses(script: &str) -> bool {
+		Command::new("sh")
+			.args(["-n", "-c", script])
+			.status()
+			.unwrap()
+			.success()
+	}
+
 	#[test]
 	fn the_real_stop_parses_and_is_baked_in() {
-		let hook = job_started_hook("acme/site", false, &policy(true, false, &["alice"]));
-		assert!(hook.contains("reboot -ff") && hook.contains("Runner.Worker|Runner.Listener"));
-		let status = Command::new("sh")
-			.arg("-n")
-			.arg("-c")
-			.arg(&hook)
-			.status()
-			.unwrap();
-		assert!(status.success(), "the hook is valid sh");
-		let status = Command::new("sh")
-			.arg("-n")
-			.arg("-c")
-			.arg(STOP)
-			.status()
-			.unwrap();
-		assert!(status.success(), "the stop is valid sh");
+		let policy = policy(true, false, &["alice"]);
+		let linux = job_started_hook(GuestOs::Linux, "acme/site", false, &policy);
+		assert!(linux.contains("reboot -ff") && linux.contains("Runner.Worker|Runner.Listener"));
+		assert!(parses(&linux) && parses(LINUX_STOP), "the Linux hook is valid sh");
+		let macos = job_started_hook(GuestOs::Macos, "acme/site", false, &policy);
+		assert!(macos.contains("/sbin/halt -q"), "{macos}");
+		for linux_only in ["/proc", "reboot", "sysrq"] {
+			assert!(!macos.contains(linux_only), "{linux_only}: {macos}");
+		}
+		assert!(parses(&macos) && parses(MACOS_STOP), "the macOS hook is valid sh");
+	}
+
+	#[test]
+	fn a_macos_denial_halts_then_kills_the_runner_and_never_returns() {
+		// Shell functions stand in for the commands of the real stop. `halt` and
+		// `pkill` fail, and the runner runs the hook with `-e`.
+		let stubs = r#"set -e
+exec 3>&1
+sudo() { printf 'sudo %s\n' "$*" >&3; return 1; }
+pkill() { printf 'pkill %s\n' "$*" >&3; return 1; }
+sleep() { printf 'blocked\n' >&3; exit 1; }
+"#;
+		let policy = policy(true, false, &["alice"]);
+		let hook = job_started_hook(GuestOs::Macos, "acme/site", false, &policy);
+		let script = format!("{stubs}{hook}");
+		let env = |actor| vec![("GITHUB_REPOSITORY", "acme/site"), ("GITHUB_ACTOR", actor)];
+		assert_eq!(run(&script, &env("alice")), (true, String::new()));
+		let (ok, out) = run(&script, &env("mallory"));
+		assert!(!ok && out.starts_with("::error::") && out.contains("@mallory"), "{out}");
+		let stopped: Vec<&str> = out.lines().skip(1).collect();
+		assert_eq!(stopped, [
+			"sudo -n /sbin/halt -q",
+			r"pkill -KILL -a -f /run(-helper)?\.sh( |$)",
+			r"pkill -KILL -a -x Runner\.Listener",
+			r"pkill -KILL -a -x Runner\.Worker",
+			"blocked",
+		]);
 	}
 
 	#[test]
 	fn the_start_command_is_valid_sh() {
-		let command = start_command("VMON_CI_JITCONFIG", "VMON_CI_GATE");
-		assert!(command.contains("export ACTIONS_RESULTS_URL="), "{command}");
-		assert!(command.ends_with("exec ./run.sh --jitconfig \"$c\""), "{command}");
-		let status = Command::new("sh")
-			.arg("-n")
+		for guest_os in [GuestOs::Linux, GuestOs::Macos] {
+			let command = start_command(guest_os, "VMON_CI_JITCONFIG", "VMON_CI_GATE");
+			assert!(command.contains("export ACTIONS_RESULTS_URL="), "{command}");
+			assert!(command.ends_with("exec ./run.sh --jitconfig \"$c\""), "{command}");
+			assert!(parses(&command), "the start command is valid sh: {command}");
+		}
+	}
+
+	#[test]
+	fn the_macos_start_command_installs_the_hook_in_the_users_home() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let home = tempfile::tempdir().unwrap();
+		let runner = home.path().join("actions-runner");
+		std::fs::create_dir(&runner).unwrap();
+		let run_sh = runner.join("run.sh");
+		std::fs::write(
+			&run_sh,
+			"#!/bin/sh\nprintf '%s\\n' \"$*\" \"$ACTIONS_RUNNER_HOOK_JOB_STARTED\" \
+			 \"$ACTIONS_RESULTS_URL\" \"${VMON_CACHE_URL-unset}\" \
+			 \"${VMON_CI_JITCONFIG-unset}${VMON_CI_GATE-unset}\"\n",
+		)
+		.unwrap();
+		std::fs::set_permissions(&run_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+		let output = Command::new("sh")
 			.arg("-c")
-			.arg(&command)
-			.status()
+			.arg(start_command(GuestOs::Macos, "VMON_CI_JITCONFIG", "VMON_CI_GATE"))
+			.env_clear()
+			.env("PATH", "/usr/bin:/bin")
+			.env("HOME", home.path())
+			.env("VMON_CACHE_URL", "stale")
+			.env("VMON_CI_JITCONFIG", "jit")
+			.env("VMON_CI_GATE", "gate script")
+			.output()
 			.unwrap();
-		assert!(status.success(), "the start command is valid sh");
+		assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+		let hook = runner.join(".vmon/job-started.sh");
+		assert_eq!(std::fs::read_to_string(&hook).unwrap(), "gate script");
+		assert_eq!(std::fs::metadata(&hook).unwrap().permissions().mode() & 0o777, 0o555);
+		assert_eq!(
+			String::from_utf8_lossy(&output.stdout),
+			format!(
+				"--jitconfig jit\n{}\n{}\nunset\nunsetunset\n",
+				hook.display(),
+				ci_cache::DEFAULT_UPSTREAM
+			)
+		);
 	}
 
 	/// Runs [`results_url`] under `set -e` against a route table `routes`

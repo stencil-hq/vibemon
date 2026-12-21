@@ -12,6 +12,7 @@ pub mod cache;
 #[cfg(test)]
 mod e2e;
 pub mod log;
+mod macos;
 mod pipeline;
 pub mod provision;
 pub mod routes;
@@ -20,6 +21,7 @@ pub mod steps;
 use std::{
 	collections::HashMap,
 	path::PathBuf,
+	pin::Pin,
 	sync::{
 		Arc,
 		atomic::{AtomicU32, Ordering},
@@ -39,8 +41,9 @@ pub use self::{
 	routes::routes,
 };
 use crate::{
-	api::{ArtifactInfo, BuildReason, BuildState, BuildStatus, StartBuild},
+	api::{ArtifactInfo, BuildReason, BuildState, BuildStatus, GuestOs, StartBuild},
 	artifacts::{ArtifactStore, BUILD_LOG, HostIdentity},
+	macos::MacosBuilds,
 	oci::OciClient,
 	vm::VmRuntime,
 };
@@ -75,6 +78,8 @@ pub struct BuildConfig {
 	/// Operator object store: committed builds are published there and
 	/// fetched from there when no peer holds them.
 	pub object_store:    Option<vmon_cloud::s3::S3Client>,
+	/// Builds of macOS guests.
+	pub macos:           MacosBuilds,
 }
 
 /// Builds templates and provides artifacts. Cheap to clone.
@@ -249,9 +254,18 @@ impl Builder {
 			Some(_permit) => {
 				handle.state.lock().status = BuildState::Building;
 				inner.running.fetch_add(1, Ordering::Relaxed);
-				let job = pipeline::Job::new(self.clone(), req.clone(), sources, handle.log.clone());
+				let (builder, log) = (self.clone(), handle.log.clone());
+				// Type-erased: the build futures are deep enough to overflow
+				// `Send` inference.
+				let build: Pin<Box<dyn Future<Output = Result<ArtifactInfo, BuildFailure>> + Send>> =
+					match req.guest_os {
+						GuestOs::Linux => {
+							Box::pin(pipeline::Job::new(builder, req.clone(), sources, log).run())
+						},
+						GuestOs::Macos => Box::pin(macos::run(builder, req.clone(), sources, log)),
+					};
 				let result = tokio::select! {
-					result = job.run() => result.map_err(Some),
+					result = build => result.map_err(Some),
 					() = handle.cancel.cancelled() => Err(None),
 				};
 				inner.running.fetch_sub(1, Ordering::Relaxed);
@@ -492,6 +506,7 @@ mod tests {
 				http:            reqwest::Client::new(),
 				registry_mirror: None,
 				object_store:    None,
+				macos:           MacosBuilds::default(),
 			},
 			vms,
 		)
@@ -514,6 +529,7 @@ mod tests {
 			file_sources:     Vec::new(),
 			force:            false,
 			template_version: crate::api::TemplateVersion::V2_1,
+			guest_os:         GuestOs::Linux,
 		}
 	}
 

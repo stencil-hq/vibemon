@@ -1414,9 +1414,8 @@ flag nothing is mapped there.
 
 `vmon vmm --macos-guest` runs one macOS guest on Apple's
 Virtualization.framework (Apple Silicon hosts). HVF cannot boot macOS: it needs
-Apple's platform device model, which only the framework provides. Status: the
-node creates, pauses and resumes macOS sandboxes from macOS builds
-(`node/tests/macos_vm.rs`), but no template build makes such a build yet.
+Apple's platform device model, which only the framework provides.
+`node/tests/macos_vm.rs` drives all of this on a real guest.
 
 - **Process contract**: same as the Linux VMM: control socket, `agent.sock`
   with the `SYNC` readiness rule, `status.json`, exit reasons,
@@ -1456,12 +1455,22 @@ node creates, pauses and resumes macOS sandboxes from macOS builds
   beside it. It has no memory snapshot, so creates always cold-boot. Its tens
   of GiB are hashed only when a peer asks for the manifest, and never go to
   the object store.
+- **Template builds** (`node::build::macos`): `fromImage: macos:<name>` names
+  a prepared image in the node's `--macos-images` directory, which the node
+  advertises as feature `macos-image:<name>`; `fromTemplate` works from any
+  macOS build. One VM on a clone of the base runs every step, checks the start
+  and ready commands, and shuts down. `COPY` files come through a read-only
+  virtio-fs share. There is no step cache, and no memory snapshot, so every
+  sandbox boots and runs the start command itself. The default user is the
+  image's account; upstream's `USER user` phase does not run. Accounts, homes
+  and modes use macOS tools in the step scripts (`BuildContext::guest_os`).
 - **Sandboxes** (`GuestFiles`): a create clones the build's files (an APFS
   clone, so instant) and drops the machine ID, which gives each guest its own.
   A pause moves the files and the saved state to `paused/<id>/`; a resume
   clones them back with the machine ID kept. Paused state never uploads, so
-  only the same node can resume it, and migration is refused. Volumes, bucket
-  mounts, GPUs and templates from sandboxes are refused.
+  only the same node can resume it, and migration is refused. A snapshot of a
+  running sandbox becomes a build with its disk only. Volumes, bucket mounts
+  and GPUs are refused.
 
 ### 8.7 Metrics and logs
 
@@ -1812,9 +1821,12 @@ secret" is whichever signs what vmon receives.
   setup problem, never a refusal of `PUT /admin/ci/app`, and so is lacking
   Contents: read (tag pushes then keep branch cache scopes). Labels
   (`ci::labels`): exactly one `vmon[-size][/opt…]`
-  label plus at most `self-hosted`/`linux`/`x64`; sizes `vmon-small` 2/4096,
-  `vmon` 4/8192, `vmon-large` 8/16384, `vmon-xlarge` 16/32768 (vCPU/MiB);
-  options `from=<template ref>` (default `--ci-template`, `ci`), `debug`.
+  label plus at most `self-hosted`/`linux`/`x64` (`vmon-macos`:
+  `self-hosted`/`macos`/`arm64`); sizes `vmon-small` 2/4096,
+  `vmon` 4/8192, `vmon-large` 8/16384, `vmon-xlarge` 16/32768, and the macOS
+  guest `vmon-macos` 4/8192 (vCPU/MiB); options `from=<template ref>` (default
+  `--ci-template`, `ci`; `vmon-macos`: `--ci-macos-template`, `ci-macos`),
+  `debug`.
   Other vmon labels refuse the job at intake. `Store::record_ci_job` applies
   the GitHub status (`queued` < `in_progress` < `completed`) only when it
   moves forward, so duplicates, redeliveries, and polls are no-ops.
@@ -1827,10 +1839,13 @@ secret" is whichever signs what vmon receives.
   `vmon-<job>-<n>`. Provisioning runs under a claim (`claim_ci_runner`
   bumps `attempt`; every step commits only under it; claims older than
   16 min are taken over): `lifecycle::create` with `CreateSpec.resources`
-  = the label's size (no env vars, internet on, timeout 6 h 10 min capped by
-  the team's `max_length_hours`, metadata `vmon.ci.job`/`vmon.ci.repo`/
-  `vmon.ci.runner`; a claim first adopts a running sandbox whose
-  `vmon.ci.runner` names the runner) → repository JIT config (name, labels =
+  = the label's size and `CreateSpec.guest_os` = its system (a template build
+  of the other system fails the create with 400, which refuses the job before
+  any sandbox exists; taken macOS slots are a 503, retried), no env vars,
+  internet on, timeout 6 h 10 min capped by the team's `max_length_hours`,
+  metadata `vmon.ci.job`/`vmon.ci.repo`/`vmon.ci.runner` (a claim first
+  adopts a running sandbox whose `vmon.ci.runner` names the runner) →
+  repository JIT config (name, labels =
   the job's vmon label, group 1, work folder `_work`; a 409 name conflict
   deletes the stale registration and retries) → node
   `POST /sandboxes/{id}/processes`: `/bin/sh -c` exec of `./run.sh
@@ -1847,7 +1862,14 @@ secret" is whichever signs what vmon receives.
   reboot -ff`, then sysrq `b`; a guest reboot is a VM exit), else SIGKILLs
   `Runner.Worker`/`Runner.Listener`/`run.sh`/`run-helper.sh` and sleeps
   forever (a hook that merely fails lets `always()` steps and action
-  pre-scripts run). The VM exit reaches the driver as a lost sandbox
+  pre-scripts run). On `vmon-macos` the same command runs with no `user` or
+  `cwd` (envd's default user, `$HOME` set), changes to `$HOME/actions-runner`,
+  writes the gate there, and always exports GitHub's `ACTIONS_RESULTS_URL` (the
+  node's cache is unreachable from macOS guests). Its gate halts the guest
+  (`sudo -n /sbin/halt -q`; a reboot does not end a macOS VM), then `pkill`s
+  the wrapper scripts, listener and worker (with `-a`: they are the hook's
+  ancestors) and sleeps forever; no command of it may fail the script, which
+  the worker runs with `-e`. The VM exit reaches the driver as a lost sandbox
   (reconciler), whose runner then stops as `gone`. Team
   capacity (429), no node capacity (503), and
   GitHub rate limits/5xx retry every 15 s with the reason shown (job

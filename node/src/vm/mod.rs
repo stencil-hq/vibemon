@@ -46,7 +46,7 @@ pub enum Boot {
 	/// only the snapshot's state file must be local.
 	RemotePages { snapshot: PathBuf, pages: RemotePages },
 	/// macOS guest (`--macos-guest`, macOS hosts only). It takes no
-	/// [`VmSpec::disk`], shares or GPU.
+	/// [`VmSpec::disk`] or GPU.
 	Macos(MacosBoot),
 }
 
@@ -361,10 +361,8 @@ impl VmRuntime {
 	/// error carries the console and VMM log tails.
 	pub async fn launch(&self, spec: VmSpec) -> anyhow::Result<Vm> {
 		validate_name(&spec.name)?;
-		if matches!(spec.boot, Boot::Macos(_))
-			&& (spec.disk.is_some() || !spec.shares.is_empty() || spec.gpu.is_some())
-		{
-			bail!("a macOS guest takes no extra disk, shared directories or GPUs");
+		if matches!(spec.boot, Boot::Macos(_)) && (spec.disk.is_some() || spec.gpu.is_some()) {
+			bail!("a macOS guest takes no extra disk or GPUs");
 		}
 		let _permit = self
 			.inner

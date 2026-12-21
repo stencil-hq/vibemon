@@ -29,6 +29,7 @@ use vmon_cluster::NodeId;
 use crate::{
 	api::{ArtifactFile, ArtifactInfo, ArtifactManifest},
 	client::NodeClient,
+	macos::GuestFiles,
 };
 
 /// Root filesystem image of a build.
@@ -384,12 +385,13 @@ impl ArtifactStore {
 	}
 
 	/// Removes the outputs of a build that did not complete: rootfs (with
-	/// its overlay base), snapshot, meta, and manifest. Logs stay.
+	/// its overlay base or macOS files), snapshot, meta, and manifest. Logs
+	/// stay.
 	pub fn discard_outputs(&self, build_id: &str) {
 		let Ok(dir) = self.build_dir(build_id) else {
 			return;
 		};
-		let _ = copy::remove_disk(&dir.join(ROOTFS));
+		let _ = GuestFiles::new(&dir, dir.join(ROOTFS)).remove();
 		for file in [META, MANIFEST] {
 			let _ = std::fs::remove_file(dir.join(file));
 		}

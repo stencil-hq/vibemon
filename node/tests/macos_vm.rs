@@ -1,8 +1,8 @@
 //! Real macOS guest lifecycle test (gated: `VMON_E2E=1`, Apple Silicon only).
 //!
-//! Installs a prepared macOS image as a build, serves the node API over HTTP,
-//! and drives one sandbox through create → envd → commands → network policy →
-//! pause → resume → kill, printing latencies.
+//! Builds a template from a prepared macOS image, serves the node API over
+//! HTTP, and drives one sandbox of it through create → envd → commands →
+//! network policy → snapshot → pause → resume → kill, printing latencies.
 //!
 //! Environment: `VMON_BIN` (signed `vmon`) and `VMON_MACOS_IMAGE` (directory
 //! made by `vmon macos-image`). Run it in the login session of the user, with
@@ -20,17 +20,17 @@ use std::{
 use vmon_cluster::NodeId;
 use vmon_node::{
 	api::{
-		ArtifactInfo, CreateSandbox, GuestInit, GuestOs, NetworkPolicy, PauseSandbox, ResumeSandbox,
-		SandboxState, StartProcess,
+		ArtifactInfo, BuildBase, BuildState, BuildStep, CreateSandbox, GuestInit, GuestOs,
+		NetworkPolicy, PauseSandbox, ResumeSandbox, SandboxState, SnapshotSandbox, StartBuild,
+		StartProcess, TemplateVersion,
 	},
-	artifacts::ArtifactMeta,
-	build::{BuildConfig, Builder},
+	build::{BuildConfig, Builder, Sources},
 	client::NodeClient,
 	egress::{Egress, EgressConfig},
 	envd::EnvdClient,
 	gc4::ExecRequest,
 	host,
-	macos::{GuestFiles, MacosSlots, image::Image},
+	macos::{MacosBuilds, MacosSlots, image::Image},
 	net::{NetManager, NetMode},
 	sandbox::{ManagerConfig, SandboxManager, now_ms},
 	server,
@@ -82,8 +82,94 @@ async fn reaches(vm: &Vm, url: &str) -> bool {
 		.0 == 0
 }
 
+fn step(kind: &str, args: &[&str]) -> BuildStep {
+	BuildStep {
+		kind:       kind.into(),
+		args:       args.iter().map(ToString::to_string).collect(),
+		files_hash: None,
+		force:      false,
+	}
+}
+
+/// Serves one uploaded file context (`app/run.sh`, `app/sub/data`) the way a
+/// node does; returns the node URL.
+async fn serve_context() -> String {
+	let mut archive = tar::Builder::new(Vec::new());
+	for (path, mode, body) in
+		[("app/run.sh", 0o755, "#!/bin/sh\necho ran\n"), ("app/sub/data", 0o640, "data\n")]
+	{
+		let mut header = tar::Header::new_gnu();
+		header.set_size(body.len() as u64);
+		header.set_mode(mode);
+		header.set_cksum();
+		archive
+			.append_data(&mut header, path, body.as_bytes())
+			.unwrap();
+	}
+	let archive = archive.into_inner().unwrap();
+	let app = axum::Router::new().route(
+		"/node/v1/files/{template}/{hash}",
+		axum::routing::get(move || std::future::ready(archive.clone())),
+	);
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let url = format!("http://{}", listener.local_addr().unwrap());
+	tokio::spawn(async move { axum::serve(listener, app).await });
+	url
+}
+
+/// Builds a template that uses every step kind and a start command.
+async fn build_template(builder: &Builder, image: &str, user: &str) -> ArtifactInfo {
+	let mut copy = step("COPY", &["app", "/Users/Shared/app", "", ""]);
+	copy.files_hash = Some("ab".repeat(32));
+	let build_id = uuid::Uuid::new_v4().to_string();
+	let request = StartBuild {
+		build_id:         build_id.clone(),
+		template_id:      "tplmac".into(),
+		team_id:          "team".into(),
+		from:             BuildBase::MacosImage { name: image.into() },
+		steps:            vec![
+			copy,
+			step("ENV", &["GREETING", "hello", "APP", "/Users/Shared/app"]),
+			step("USER", &["dev", "true"]),
+			step("RUN", &["id -un > /Users/Shared/ran-as; sudo -n id -u > /Users/Shared/sudo"]),
+			step("USER", &[user]),
+			step("WORKDIR", &[&format!("/Users/{user}/work")]),
+			step("RUN", &["\"$APP/run.sh\" > out && pwd > dir"]),
+		],
+		start_cmd:        Some("echo \"$GREETING\" > /tmp/service; exec sleep 100000".into()),
+		ready_cmd:        Some("test -s /tmp/service".into()),
+		vcpus:            VCPUS,
+		memory_mb:        MEMORY_MB,
+		disk_mb:          1024,
+		file_sources:     Vec::new(),
+		force:            false,
+		template_version: TemplateVersion::V2_1,
+		guest_os:         GuestOs::Macos,
+	};
+	let started = Instant::now();
+	let sources = Sources { files: vec![serve_context().await], parent: Vec::new() };
+	builder.start(request, sources).unwrap();
+	let mut offset = 0;
+	loop {
+		let status = builder.status(&build_id, offset).unwrap();
+		offset = status.logs_total;
+		for entry in &status.logs {
+			eprintln!("  build {}: {}", entry.step.as_deref().unwrap_or("-"), entry.message);
+		}
+		match status.status {
+			BuildState::Ready => {
+				eprintln!("template build: {:?}", started.elapsed());
+				return status.artifact.unwrap();
+			},
+			BuildState::Error | BuildState::Cancelled => panic!("build failed: {:?}", status.reason),
+			BuildState::Waiting | BuildState::Building => {},
+		}
+		tokio::time::sleep(Duration::from_millis(500)).await;
+	}
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn macos_sandbox_create_run_pause_resume_kill() {
+async fn macos_template_and_sandbox_lifecycle() {
 	if std::env::var("VMON_E2E").as_deref() != Ok("1") {
 		eprintln!("skipping: set VMON_E2E=1");
 		return;
@@ -116,6 +202,7 @@ async fn macos_sandbox_create_run_pause_resume_kill() {
 	})
 	.await
 	.unwrap();
+	let slots = MacosSlots::new(1);
 	let builder = Builder::new(
 		BuildConfig {
 			data_dir:        data.path().to_owned(),
@@ -132,54 +219,23 @@ async fn macos_sandbox_create_run_pause_resume_kill() {
 			http:            reqwest::Client::new(),
 			registry_mirror: None,
 			object_store:    None,
+			macos:           MacosBuilds {
+				slots:  slots.clone(),
+				images: image_dir.parent().unwrap().to_owned(),
+				agent:  None,
+			},
 		},
 		vms.clone(),
 	)
 	.unwrap();
 
-	// The image as a finished build.
-	let build_id = uuid::Uuid::new_v4().to_string();
-	let store = builder.artifacts();
-	let build_dir = store.build_dir(&build_id).unwrap();
-	std::fs::create_dir_all(&build_dir).unwrap();
-	let installed = Instant::now();
-	image
-		.files
-		.clone_to(&GuestFiles::new(&build_dir, store.rootfs_path(&build_id).unwrap()), true)
-		.unwrap();
-	store
-		.commit(&build_id, ArtifactMeta {
-			info:          ArtifactInfo {
-				build_id:        build_id.clone(),
-				node_id:         NodeId(7),
-				arch:            "aarch64".into(),
-				guest_os:        GuestOs::Macos,
-				backend:         host::backend().into(),
-				cpu_baseline:    String::new(),
-				has_snapshot:    false,
-				bytes:           0,
-				base_build_id:   None,
-				base_bytes:      0,
-				envd_version:    vmon_agent::envd::ENVD_VERSION.into(),
-				vcpus:           VCPUS,
-				memory_mb:       MEMORY_MB,
-				disk_mb:         0,
-				default_user:    image.user.clone(),
-				default_workdir: None,
-				env:             BTreeMap::new(),
-			},
-			template_id:   "tplmac".into(),
-			boot_init:     String::new(),
-			start_cmd:     None,
-			ready_cmd:     None,
-			agent_digest:  image.agent_digest.clone(),
-			created_at_ms: 0,
-		})
-		.await
-		.expect("commit the image as a build");
-	eprintln!("image installed as a build: {:?}", installed.elapsed());
+	let name = image_dir.file_name().unwrap().to_str().unwrap();
+	let built = build_template(&builder, name, &image.user).await;
+	assert_eq!((built.guest_os, built.has_snapshot), (GuestOs::Macos, false));
+	assert_eq!(built.default_user, image.user);
+	assert_eq!(slots.used(), 0, "the build kept its slot");
+	let build_id = built.build_id;
 
-	let slots = MacosSlots::new(1);
 	let manager = SandboxManager::new(
 		ManagerConfig {
 			data_dir:                data.path().to_owned(),
@@ -254,6 +310,19 @@ async fn macos_sandbox_create_run_pause_resume_kill() {
 	assert_eq!(code, 0);
 	eprintln!("guest macOS {version}");
 
+	// --- What the template's steps and start command left. ---
+	let user = &image.user;
+	for (script, want) in [
+		("cat /Users/Shared/ran-as /Users/Shared/sudo", "dev\n0".to_owned()),
+		("cat ~USER/work/out ~USER/work/dir", format!("ran\n/Users/{user}/work")),
+		("stat -f '%Su:%Sg %Lp' /Users/Shared/app/run.sh", format!("{user}:staff 755")),
+		("stat -f '%Lp' /Users/Shared/app/sub/data", "640".to_owned()),
+		("cat /tmp/service", "hello".to_owned()),
+	] {
+		let script = script.replace("USER", user);
+		assert_eq!(sh(&vm, &script).await, (0, want), "{script}");
+	}
+
 	// A second guest does not fit; the error lets the driver look elsewhere.
 	let second = CreateSandbox { sandbox_id: "imacostestsandbox0002".into(), ..request.clone() };
 	let refused = client
@@ -299,6 +368,21 @@ async fn macos_sandbox_create_run_pause_resume_kill() {
 		.await
 		.expect("live network update");
 	assert!(!reaches(&vm, "https://api.github.com").await, "a live deny did not apply");
+
+	// --- The running sandbox as a template: its disk, never its memory. ---
+	assert_eq!(sh(&vm, "echo captured > /Users/Shared/captured").await.0, 0);
+	let captured = Instant::now();
+	let snapshot = client
+		.snapshot_sandbox(&id, &SnapshotSandbox {
+			build_id:    uuid::Uuid::new_v4().to_string(),
+			template_id: "tplmac".into(),
+			memory:      true,
+		})
+		.await
+		.expect("snapshot as a template");
+	eprintln!("snapshot as a template: {:?}", captured.elapsed());
+	assert_eq!((snapshot.guest_os, snapshot.has_snapshot), (GuestOs::Macos, false));
+	assert_eq!(sh(&vm, "true").await.0, 0, "the sandbox stopped after its snapshot");
 
 	// --- Pause with memory, unless the Mac's screen is locked. ---
 	let resume = |cold_boot: bool| ResumeSandbox {
@@ -369,6 +453,28 @@ async fn macos_sandbox_create_run_pause_resume_kill() {
 		tokio::time::sleep(Duration::from_millis(100)).await;
 	}
 	assert!(gone(), "slots used: {}, files kept in {}", slots.used(), dir.display());
+
+	// --- The CI job gate stops a refused job by halting its guest. ---
+	client
+		.create_sandbox(&second)
+		.await
+		.expect("the freed slot takes the next guest");
+	let vm = manager.live_vm(&second.sandbox_id).unwrap();
+	client
+		.start_process(&second.sandbox_id, &StartProcess {
+			cmd:  "/bin/sh".into(),
+			args: vec!["-c".into(), "sudo -n /sbin/halt -q".into()],
+			envs: BTreeMap::new(),
+			cwd:  None,
+			user: None,
+		})
+		.await
+		.expect("halt as the default user");
+	let halted = Instant::now();
+	tokio::time::timeout(Duration::from_secs(60), vm.wait())
+		.await
+		.expect("a halted guest must end its VM");
+	eprintln!("halt to VM exit: {:?}", halted.elapsed());
 	drop(data);
 	let _ = std::fs::remove_dir_all(&run_dir);
 }

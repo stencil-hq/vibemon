@@ -24,6 +24,37 @@ const DISK: &str = "disk.img";
 /// image complete.
 const IMAGE: &str = "image.json";
 
+/// Prefix of a template's `fromImage` that names a prepared image.
+pub const PREFIX: &str = "macos:";
+/// Node feature advertising the prepared image that follows it.
+pub const FEATURE_PREFIX: &str = "macos-image:";
+
+/// Whether `name` can name an image: one safe path component.
+pub fn is_valid_name(name: &str) -> bool {
+	(1..=64).contains(&name.len())
+		&& !name.starts_with('.')
+		&& name
+			.bytes()
+			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// Names of the prepared images in `dir`, sorted.
+pub fn list(dir: &Path) -> Vec<String> {
+	let mut names: Vec<String> = fs::read_dir(dir)
+		.into_iter()
+		.flatten()
+		.filter_map(Result::ok)
+		.filter(|entry| entry.path().join(IMAGE).is_file())
+		.filter_map(|entry| entry.file_name().into_string().ok())
+		.filter(|name| is_valid_name(name) && !name.ends_with(PARTIAL))
+		.collect();
+	names.sort_unstable();
+	names
+}
+
+/// Suffix of an image still being prepared.
+const PARTIAL: &str = ".partial";
+
 /// Where the guest agent lives in a macOS guest.
 pub const AGENT_PATH: &str = "/usr/local/libexec/vmon-agent";
 const AGENT_SERVICE_PATH: &str = "/Library/LaunchDaemons/dev.vibemon.agent.plist";
@@ -105,7 +136,7 @@ pub fn prepare(request: &Prepare) -> anyhow::Result<Image> {
 		.with_context(|| format!("reading the guest agent {}", request.agent.display()))?;
 
 	let mut name = request.to.as_os_str().to_owned();
-	name.push(".partial");
+	name.push(PARTIAL);
 	let staging = Staging(PathBuf::from(name));
 	let dir = staging.0.as_path();
 	if dir.exists() {
@@ -284,6 +315,30 @@ fn data_volume(list: &Value, devices: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn image_names_stay_inside_the_images_directory() {
+		for name in ["xcode-27", "tahoe_26.6", "X"] {
+			assert!(is_valid_name(name), "{name}");
+		}
+		for name in ["", "..", ".hidden", "a/b", "../x", "a b", &"x".repeat(65)] {
+			assert!(!is_valid_name(name), "{name}");
+		}
+	}
+
+	#[test]
+	fn only_complete_images_are_listed() {
+		let dir = tempfile::tempdir().unwrap();
+		for (name, complete) in [("b", true), ("a", true), ("c.partial", true), ("d", false)] {
+			let image = dir.path().join(name);
+			fs::create_dir(&image).unwrap();
+			if complete {
+				fs::write(image.join(IMAGE), "{}").unwrap();
+			}
+		}
+		assert_eq!(list(dir.path()), ["a", "b"]);
+		assert_eq!(list(&dir.path().join("missing")), Vec::<String>::new());
+	}
 
 	#[test]
 	fn only_the_images_own_data_volume_is_ever_mounted() {

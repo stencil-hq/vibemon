@@ -255,7 +255,7 @@ fn fake_routes(node: Shared) -> Router {
 		.with_state(node)
 }
 
-fn artifact(build_id: &str) -> ArtifactInfo {
+pub fn artifact(build_id: &str) -> ArtifactInfo {
 	ArtifactInfo {
 		build_id:        build_id.into(),
 		node_id:         NODE,
@@ -400,16 +400,17 @@ pub async fn harness_with(configure: impl FnOnce(&mut DriverConfig)) -> Harness 
 	tokio::spawn(async move { axum::serve(listener, served).await.unwrap() });
 
 	let mut config = DriverConfig {
-		domain:         "e2b.test".into(),
-		public_url:     "http://127.0.0.1:9".into(),
-		admin_token:    Some(ADMIN.into()),
-		cluster_secret: SECRET.into(),
-		data_dir:       dir.path().to_path_buf(),
-		default_limits: TeamLimits::default(),
-		shared_volumes: false,
-		object_store:   None,
-		ci_template:    "ci".into(),
-		ci_github_api:  "https://api.github.com".into(),
+		domain:            "e2b.test".into(),
+		public_url:        "http://127.0.0.1:9".into(),
+		admin_token:       Some(ADMIN.into()),
+		cluster_secret:    SECRET.into(),
+		data_dir:          dir.path().to_path_buf(),
+		default_limits:    TeamLimits::default(),
+		shared_volumes:    false,
+		object_store:      None,
+		ci_template:       "ci".into(),
+		ci_macos_template: "ci-macos".into(),
+		ci_github_api:     "https://api.github.com".into(),
 	};
 	configure(&mut config);
 	let state =
@@ -987,6 +988,7 @@ fn sized(vcpus: u32, memory_mb: u64) -> super::CreateSpec {
 		volume_mounts:         Vec::new(),
 		s3_mounts:             Vec::new(),
 		resources:             Some(super::Resources { vcpus, memory_mb }),
+		guest_os:              None,
 	}
 }
 

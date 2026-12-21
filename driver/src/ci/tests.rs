@@ -13,17 +13,22 @@ use axum::{
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use vmon_node::ci_cache::{
-	index::{self, Reserved},
-	records::CacheScope,
+use vmon_node::{
+	api::{ArtifactInfo, GuestOs},
+	ci_cache::{
+		index::{self, Reserved},
+		records::CacheScope,
+	},
 };
 
 use super::webhook::sign;
 use crate::{
-	lifecycle::tests::{Harness, eventually, harness_with},
+	builds::art_key,
+	lifecycle::tests::{Harness, artifact, eventually, harness_with},
 	store::{
 		self,
 		ci::{CiAppRow, InstallationSeen, JobState, RunnerState},
+		templates::{RegisterBuild, RegisterOutcome},
 	},
 };
 
@@ -657,6 +662,110 @@ async fn webhooks_drive_runners_from_queued_to_teardown() {
 	assert_ne!(status, StatusCode::CONFLICT, "a held job's log is available");
 	let (status, ..) = h.api.call_with_headers("GET", "/admin/ci", &[], None).await;
 	assert_eq!(status, StatusCode::UNAUTHORIZED);
+	h.finish().await;
+}
+
+/// Registers a ready macOS template `alias` for the harness team and gives the
+/// node macOS slots.
+async fn macos_template(h: &Harness, alias: &str) {
+	let build_id = uuid::Uuid::new_v4().to_string();
+	let registered = h
+		.store
+		.register_build(&RegisterBuild {
+			team_id: &h.team.id,
+			namespace: &h.team.slug,
+			alias,
+			new_template_id: "tpl0000000000000000m",
+			build_id: &build_id,
+			tags: &["default".to_owned()],
+			vcpus: 2,
+			memory_mb: 512,
+			disk_mb: 2048,
+			min_free_disk_mb: None,
+			max_concurrent_builds: 10,
+		})
+		.await
+		.unwrap();
+	assert!(matches!(registered, RegisterOutcome::Registered { .. }), "{registered:?}");
+	let artifact = ArtifactInfo { guest_os: GuestOs::Macos, ..artifact(&build_id) };
+	assert!(
+		h.store
+			.finish_build_ready(&build_id, &artifact)
+			.await
+			.unwrap()
+	);
+	h.cluster
+		.kv
+		.put(&art_key(&build_id, artifact.node_id), serde_json::to_vec(&artifact).unwrap(), None)
+		.await
+		.unwrap();
+	h.cluster
+		.update_meta(|meta| meta.node.as_mut().unwrap().macos_slots = 2);
+	eventually("the macOS slots in gossip", || async {
+		h.state
+			.node_members()
+			.iter()
+			.any(|(_, meta)| meta.node.as_ref().is_some_and(|node| node.macos_slots == 2))
+	})
+	.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn macos_jobs_run_only_on_macos_templates() {
+	let (github_url, _github) = fake_github().await;
+	let h = harness_with(|config| {
+		config.ci_github_api = github_url;
+		config.ci_macos_template = "mac-tpl".into();
+	})
+	.await;
+	super::spawn_controller(h.state.clone());
+	configure(&h).await;
+	macos_template(&h, "mac-tpl").await;
+
+	// Each system's size with the other system's template: refused, no sandbox.
+	for (job_id, label, reason) in [
+		(
+			30,
+			"vmon-macos/from=my-tpl",
+			"template 'my-tpl' is a Linux build, but the sandbox needs a macOS guest",
+		),
+		(
+			31,
+			"vmon-small/from=mac-tpl",
+			"template 'mac-tpl' is a macOS build, but the sandbox needs a Linux guest",
+		),
+	] {
+		deliver(&h, "workflow_job", &payload("queued", job_id, &[label], None, true)).await;
+		eventually("the job refused", || async { job_state(&h, job_id).await == JobState::Refused })
+			.await;
+		let job = h.store.ci_job(job_id).await.unwrap().unwrap();
+		assert_eq!(job.reason.as_deref(), Some(reason));
+	}
+	assert_eq!(h.fake.lock().creates.len(), 0, "a refused job gets no sandbox");
+
+	// Without `from=` the macOS default template; the runner starts as its
+	// default user and from that user's home.
+	let labels = ["self-hosted", "macos", "arm64", "vmon-macos"];
+	deliver(&h, "workflow_job", &payload("queued", 32, &labels, None, true)).await;
+	eventually("the macOS runner started", || async { !h.fake.lock().processes.is_empty() }).await;
+	{
+		let fake = h.fake.lock();
+		assert_eq!(fake.creates.len(), 1);
+		let create = &fake.creates[0];
+		assert_eq!((create.vcpus, create.memory_mb), (4, 8192));
+		let (_, process) = &fake.processes[0];
+		assert_eq!((process.user.as_deref(), process.cwd.as_deref()), (None, None));
+		let command = process.args.concat();
+		assert!(command.contains("cd \"$HOME/actions-runner\""), "{command}");
+		assert!(command.ends_with("exec ./run.sh --jitconfig \"$c\""), "{command}");
+		assert!(!command.contains("JIT-"), "the JIT config stays out of argv");
+		assert_eq!(process.envs["VMON_CI_JITCONFIG"], "JIT-vmon-32-1");
+		let gate = &process.envs["VMON_CI_GATE"];
+		assert!(gate.contains("/sbin/halt -q"), "{gate}");
+		for linux_only in ["/home/", "/proc"] {
+			assert!(!command.contains(linux_only) && !gate.contains(linux_only), "{command}");
+		}
+	}
 	h.finish().await;
 }
 

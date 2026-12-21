@@ -1,6 +1,6 @@
 # CI runners (GitHub Actions)
 
-vmon CI runs GitHub Actions jobs on vmon. A job with `runs-on: vmon` (or another vmon size label) gets a fresh sandbox, a microVM booted from the [`ci` template](../concepts/templates.md#the-ci-runner-template), which runs one ephemeral just-in-time (JIT) GitHub runner. The sandbox is killed when the job ends. Jobs can use Docker and `/dev/kvm` inside the sandbox.
+vmon CI runs GitHub Actions jobs on vmon. A job with `runs-on: vmon` (or another vmon size label) gets a fresh sandbox, a microVM booted from the [`ci` template](../concepts/templates.md#the-ci-runner-template), which runs one ephemeral just-in-time (JIT) GitHub runner. The sandbox is killed when the job ends. Jobs can use Docker and `/dev/kvm` inside the sandbox. `runs-on: vmon-macos` jobs run in macOS sandboxes instead, for [Xcode jobs](#xcode-jobs).
 
 ```yaml
 jobs:
@@ -15,32 +15,71 @@ jobs:
 
 1. A GitHub App owned by the operator sends `workflow_job` webhooks to the driver's `POST /ci/github/webhook` on its public listener, directly or through a relay that forwards the raw body unchanged with the `X-GitHub-*` and `X-Hub-Signature-256` headers. The driver checks `X-Hub-Signature-256` (HMAC-SHA256 of the raw body, constant time) with the webhook secret it is configured with, and records the job. A relay either passes GitHub's signature through (vmon holds the app's webhook secret) or verifies it and re-signs the body with a secret of its own (vmon holds the relay's secret).
 2. The raft leader's CI controller checks the job: its labels, the GitHub account's linked team, and for public repositories the account's policy. A refused job never runs, and the reason is shown in the dashboard and `vmon admin ci`.
-3. The controller creates a sandbox in the linked team, registers a repository-level JIT runner with the job's vmon label, and starts `run.sh --jitconfig …` in the sandbox as `user`. GitHub hands the runner a queued job with that label.
+3. The controller creates a sandbox in the linked team, registers a repository-level JIT runner with the job's vmon label, and starts `run.sh --jitconfig …` in the sandbox as `user` (macOS: as the template's default user). GitHub hands the runner a queued job with that label.
 4. When the job completes, the controller removes the runner and kills the sandbox. A failed job with the `debug` option keeps its sandbox for 30 minutes.
 
 Sandboxes count against the linked team's limits like any other sandbox. They get no environment variables or vmon credentials; jobs use GitHub secrets. Each sandbox carries the metadata `vmon.ci.job`, `vmon.ci.repo`, and `vmon.ci.runner`.
 
 ## Labels
 
-A job uses exactly one vmon label, `<size>[/<option>…]`. Besides it, only `self-hosted`, `linux`, and `x64` are allowed (case-insensitive). Jobs without a vmon label are ignored, so other runner pools keep working.
+A job uses exactly one vmon label, `<size>[/<option>…]`. Besides it, only the GitHub default labels of the size's system are allowed (case-insensitive): `self-hosted`, `linux`, and `x64` on Linux sizes; `self-hosted`, `macos`, and `arm64` on `vmon-macos`. Jobs without a vmon label are ignored, so other runner pools keep working.
 
-| Label | vCPUs | Memory |
-|---|---|---|
-| `vmon-small` | 2 | 4 GiB |
-| `vmon` | 4 | 8 GiB |
-| `vmon-large` | 8 | 16 GiB |
-| `vmon-xlarge` | 16 | 32 GiB |
+| Label | System | vCPUs | Memory |
+|---|---|---|---|
+| `vmon-small` | Linux | 2 | 4 GiB |
+| `vmon` | Linux | 4 | 8 GiB |
+| `vmon-large` | Linux | 8 | 16 GiB |
+| `vmon-xlarge` | Linux | 16 | 32 GiB |
+| `vmon-macos` | macOS | 4 | 8 GiB |
 
 | Option | Effect |
 |---|---|
-| `from=<template>` | Boot another template: any reference the linked team resolves (ID, alias, `team-slug/alias`, optional `:tag`). It must derive from `ci` (`Template().from_template("ci")`) so the runner layout holds. In `from=<namespace>/<alias>` the alias is the next segment unless that segment is an option. Default: `--ci-template` (`ci`). |
+| `from=<template>` | Boot another template: any reference the linked team resolves (ID, alias, `team-slug/alias`, optional `:tag`). It must derive from `ci` (`Template().from_template("ci")`), or for `vmon-macos` be a macOS template [laid out like `ci-macos`](#the-macos-template), so the runner layout holds. In `from=<namespace>/<alias>` the alias is the next segment unless that segment is an option. Default: `--ci-template` (`ci`), or `--ci-macos-template` (`ci-macos`) for `vmon-macos`. |
 | `debug` | Keep the sandbox of a failed job for 30 minutes (job state `held`), so the team can inspect it with the E2B SDKs or CLI. |
 
 Examples: `runs-on: vmon`, `runs-on: vmon-large/from=omp-ci`, `runs-on: vmon-xlarge/from=omp-ci/debug`, `runs-on: [self-hosted, vmon-small]`.
 
-Each sandbox also swaps to compressed RAM (zram, as large as its memory), so a job whose memory briefly peaks past its size slows down instead of having a compiler OOM-killed. A job that needs more memory throughout belongs on a larger size.
+Each Linux sandbox also swaps to compressed RAM (zram, as large as its memory), so a job whose memory briefly peaks past its size slows down instead of having a compiler OOM-killed. A job that needs more memory throughout belongs on a larger size.
 
-Unknown sizes or options, a duplicate option, two vmon labels, or another label refuse the job. A size that differs from the template build's size boots the template disk fresh at that size (the start command runs again; about the template's cold boot time) instead of forking its snapshot. Workflows can detect vmon runners with `VMON_CI=1`.
+Unknown sizes or options, a duplicate option, two vmon labels, another label, or a template of the other system (a macOS template for a Linux size, or the reverse) refuse the job. A size that differs from the template build's size boots the template disk fresh at that size (the start command runs again; about the template's cold boot time) instead of forking its snapshot. Workflows can detect vmon runners with `VMON_CI=1`.
+
+## Xcode jobs
+
+`runs-on: vmon-macos` runs a job in a fresh macOS sandbox on an Apple Silicon node with [`--macos-slots`](../reference/serve.md) above 0:
+
+```yaml
+jobs:
+  build:
+    runs-on: vmon-macos          # 4 vCPUs, 8 GiB; also [self-hosted, macos, arm64, vmon-macos]
+    steps:
+      - uses: actions/checkout@v4
+      - run: xcodebuild -scheme App -destination 'platform=macOS' test
+```
+
+- A Mac runs at most two macOS guests. While every macOS slot of the cluster is taken, further jobs stay `waiting` and start as slots free up.
+- Sandboxes cold-boot, so a job starts later than a Linux job.
+- There is no Docker (no `container:` jobs, `services:`, or Docker actions), no nested virtualization, and no node-local cache: `actions/cache` and artifacts use GitHub's services, under GitHub's quotas, and there is no Bazel remote cache.
+
+### The macOS template
+
+vmon ships no `ci-macos` template: **build it before the first `vmon-macos` job**, or jobs are refused. It needs a base image made by `vmon macos-image` (see [`--macos-images`](../reference/serve.md)) with Xcode installed and passwordless `sudo` for its default user, plus GitHub's `osx-arm64` runner in that user's `~/actions-runner`:
+
+```python
+from e2b import Template
+
+VERSION = "2.338.2"  # an actions/runner release
+RUNNER = f"https://github.com/actions/runner/releases/download/v{VERSION}/actions-runner-osx-arm64-{VERSION}.tar.gz"
+
+template = (
+    Template()
+    .from_image("macos:xcode")  # your image
+    .run_cmd(f'mkdir -p "$HOME/actions-runner" && curl -fsSL {RUNNER} | tar -xz -C "$HOME/actions-runner"')
+    .run_cmd('echo VMON_CI=1 > "$HOME/actions-runner/.env"')
+)
+Template.build(template, "ci-macos", cpu_count=4, memory_mb=8192)
+```
+
+The linked team must resolve `ci-macos`: build it in that team, or publish it from a system team. The team's limits apply to the whole macOS disk, so raise `--max-disk-mb` to at least its size.
 
 ## Setup
 
@@ -70,7 +109,7 @@ The app's private key and secrets are stored encrypted with a key derived from t
 
 Anyone who can open a pull request can make a public repository's workflow run code. Public repositories are therefore off by default per account. `vmon admin ci public <account> on --users "alice, @bob"` allows runs whose actor and triggering actor (a re-run's initiator) are both listed; `--anyone` allows every run. Users are checked against GitHub when the policy is saved.
 
-The policy is enforced twice. The controller refuses jobs that fail it, so they get no runner. But JIT runners are registered per repository, and GitHub hands a runner any queued job with matching labels, so a refused job could still start on a runner provisioned for an allowed job. Every runner therefore carries a job gate: before `run.sh` starts, its start command writes `/home/user/actions-runner/.vmon/job-started.sh` (read-only) and sets `ACTIONS_RUNNER_HOOK_JOB_STARTED` to it, with the repository and the account's policy at that moment baked in. The runner runs the hook before the job's first step and waits for it. Unless the checks below pass, the hook prints a `vmon CI refused this job: …` error annotation and ends the sandbox's VM on the spot (`sudo reboot -ff`, which is a VM exit on vmon; without sudo it kills the runner processes and never returns), because a merely failing hook would still let `always()` steps and action pre-scripts run. The checks:
+The policy is enforced twice. The controller refuses jobs that fail it, so they get no runner. But JIT runners are registered per repository, and GitHub hands a runner any queued job with matching labels, so a refused job could still start on a runner provisioned for an allowed job. Every runner therefore carries a job gate: before `run.sh` starts, its start command writes `/home/user/actions-runner/.vmon/job-started.sh` (macOS: `~/actions-runner/.vmon/job-started.sh`, read-only) and sets `ACTIONS_RUNNER_HOOK_JOB_STARTED` to it, with the repository and the account's policy at that moment baked in. The runner runs the hook before the job's first step and waits for it. Unless the checks below pass, the hook prints a `vmon CI refused this job: …` error annotation and ends the sandbox's VM on the spot (Linux: `sudo reboot -ff`, which is a VM exit on vmon; macOS: `sudo halt -q`, since a reboot does not end a macOS VM; without sudo it kills the runner processes and never returns), because a merely failing hook would still let `always()` steps and action pre-scripts run. The checks:
 
 - `GITHUB_REPOSITORY` is the runner's repository, and
 - for a public repository, public repositories are on and either anyone may run or both `GITHUB_ACTOR` and `GITHUB_TRIGGERING_ACTOR` (`GITHUB_ACTOR` when unset) are listed (case-insensitive).
@@ -82,7 +121,7 @@ Private repositories only check the repository. When GitHub reports a refused jo
 | Event | Behaviour |
 |---|---|
 | No capacity (team concurrency limit, no node with room) or GitHub rate limit | The job is `waiting` with the reason; retried every 15 s until it fits or GitHub cancels the job. |
-| Template missing, size over team limits | The job is refused. |
+| Template missing or of the other system, size over team limits | The job is refused. |
 | Other provisioning failures | Retried up to 3 times, then the job is `failed`. |
 | Job completes | Sandbox killed, runner removed from GitHub (retried while GitHub is unavailable). |
 | Job fails with `debug` | Sandbox kept 30 minutes (`held`), then killed. |
@@ -123,7 +162,7 @@ vmon admin ci caches --repo acme/app              # entries of one repository
 vmon admin ci caches delete acme/app --key-prefix cargo-   # drop entries
 ```
 
-The cache needs Linux nodes with TAP networking. Elsewhere the runner falls back to GitHub's results service (GitHub's own cache).
+The cache needs Linux nodes with TAP networking. Elsewhere, and in macOS sandboxes, the runner falls back to GitHub's results service (GitHub's own cache).
 
 ### Bazel remote cache
 

@@ -255,16 +255,17 @@ async fn harness() -> Harness {
 
 	let store = Store::new(driver.kv.clone());
 	let config = DriverConfig {
-		domain:         DOMAIN.into(),
-		public_url:     "http://127.0.0.1".into(),
-		admin_token:    None,
-		cluster_secret: SECRET.into(),
-		data_dir:       dir.path().join("data"),
-		default_limits: TeamLimits::default(),
-		shared_volumes: false,
-		object_store:   None,
-		ci_template:    "ci".into(),
-		ci_github_api:  "https://api.github.com".into(),
+		domain:            DOMAIN.into(),
+		public_url:        "http://127.0.0.1".into(),
+		admin_token:       None,
+		cluster_secret:    SECRET.into(),
+		data_dir:          dir.path().join("data"),
+		default_limits:    TeamLimits::default(),
+		shared_volumes:    false,
+		object_store:      None,
+		ci_template:       "ci".into(),
+		ci_github_api:     "https://api.github.com".into(),
+		ci_macos_template: "ci-macos".into(),
 	};
 	let state = AppState::new(config, store, driver.clone(), Keys::derive(SECRET.as_bytes()));
 

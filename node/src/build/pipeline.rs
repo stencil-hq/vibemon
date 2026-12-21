@@ -33,7 +33,7 @@ use super::{
 	steps::{self, BuildContext, CONTEXT_MOUNT, CopySpec, Step},
 };
 use crate::{
-	api::{ArtifactInfo, BuildBase, GuestInit, StartBuild, TemplateVersion},
+	api::{ArtifactInfo, BuildBase, GuestInit, GuestOs, StartBuild, TemplateVersion},
 	artifacts::{
 		ArtifactMeta, ArtifactStore, ROOTFS, SNAPSHOT, base_cmdline,
 		copy::{
@@ -45,6 +45,7 @@ use crate::{
 	client::NodeClient,
 	envd::EnvdClient,
 	gc4::{AgentClient, ExecEvent, ExecRequest, MountRequest},
+	macos::MacosSlot,
 	oci::{self, ResolvedImage},
 	vm::{Boot, BuildNet, Disk, FsShare, Vm, VmSpec},
 };
@@ -53,7 +54,7 @@ const UNPACK_READY: Duration = Duration::from_mins(1);
 const STEPS_READY: Duration = Duration::from_mins(2);
 const TEMPLATE_READY: Duration = Duration::from_mins(5);
 /// VMM hard deadline for any build VM.
-const VM_DEADLINE: Duration = Duration::from_hours(3);
+pub(super) const VM_DEADLINE: Duration = Duration::from_hours(3);
 const OCI_UNPACK_TIMEOUT: Duration = Duration::from_mins(30);
 const PROVISION_TIMEOUT: Duration = Duration::from_mins(20);
 const CONFIGURE_TIMEOUT: Duration = Duration::from_mins(5);
@@ -79,12 +80,12 @@ const HELPER_MEMORY_MB: u64 = 1024;
 const HELPER_VCPUS: u32 = 2;
 /// virtio-fs tags.
 const LAYERS_TAG: &str = "layers";
-const CONTEXT_TAG: &str = "context";
+pub(super) const CONTEXT_TAG: &str = "context";
 const LAYERS_MOUNT: &str = "/mnt/layers";
 const UNPACK_ROOT: &str = "/mnt/root";
 
-const BASE: &str = "base";
-const FINALIZE: &str = "finalize";
+pub(super) const BASE: &str = "base";
+pub(super) const FINALIZE: &str = "finalize";
 
 /// One template build.
 pub(super) struct Job {
@@ -106,7 +107,7 @@ struct LayerPlan {
 }
 
 #[derive(Clone)]
-enum Action {
+pub(super) enum Action {
 	/// Base materialization (handled separately).
 	Base,
 	/// The template-version-2.1 default user phase.
@@ -145,15 +146,17 @@ const fn outgrows_base(overlay_bytes: u64, base_bytes: u64) -> bool {
 	overlay_bytes > base_bytes
 }
 
-/// Kills a build VM (and releases its network) if the build is dropped or
-/// fails.
-struct VmGuard {
-	vm:  Option<Vm>,
-	net: Option<BuildNet>,
+/// Kills a build VM (and releases its network and macOS slot) if the build is
+/// dropped or fails.
+pub(super) struct VmGuard {
+	pub vm:         Option<Vm>,
+	pub net:        Option<BuildNet>,
+	/// Slot of a macOS guest, freed once the VM is gone.
+	pub macos_slot: Option<MacosSlot>,
 }
 
 impl VmGuard {
-	const fn vm(&self) -> &Vm {
+	pub const fn vm(&self) -> &Vm {
 		self.vm.as_ref().expect("guard holds a vm until finished")
 	}
 
@@ -167,7 +170,7 @@ impl VmGuard {
 	}
 
 	/// Waits for a guest-initiated power-off, killing the VM after `grace`.
-	async fn wait_poweroff(mut self, grace: Duration) -> Result<()> {
+	pub async fn wait_poweroff(mut self, grace: Duration) -> Result<()> {
 		let Some(vm) = self.vm.take() else {
 			return Ok(());
 		};
@@ -185,19 +188,20 @@ impl Drop for VmGuard {
 	fn drop(&mut self) {
 		let Some(vm) = self.vm.take() else { return };
 		let net = self.net.take();
+		let macos_slot = self.macos_slot.take();
 		if vm.exited().is_some() {
 			return;
 		}
 		if let Ok(handle) = tokio::runtime::Handle::try_current() {
 			handle.spawn(async move {
 				vm.kill().await;
-				drop(net);
+				drop((net, macos_slot));
 			});
 		}
 	}
 }
 
-fn fail(step: &str) -> impl FnOnce(anyhow::Error) -> BuildFailure + '_ {
+pub(super) fn fail(step: &str) -> impl FnOnce(anyhow::Error) -> BuildFailure + '_ {
 	move |error| BuildFailure::new(Some(step), &error)
 }
 
@@ -286,6 +290,11 @@ impl Job {
 					identity,
 					format!("[base] FROM TEMPLATE {build_id}"),
 				)
+			},
+			BuildBase::MacosImage { name } => {
+				return Err(fail(BASE)(anyhow!(
+					"macOS image {name} cannot be the base of a Linux build"
+				)));
 			},
 		};
 		let base_key =
@@ -383,6 +392,7 @@ impl Job {
 					env:       meta.info.env.clone(),
 					boot_init: meta.boot_init.clone(),
 					has_bash:  false,
+					guest_os:  GuestOs::Linux,
 				};
 				(ctx, 0)
 			},
@@ -417,6 +427,7 @@ impl Job {
 					env:       resolved.config.env_map(),
 					boot_init: String::new(),
 					has_bash:  false,
+					guest_os:  GuestOs::Linux,
 				};
 				(ctx, 0)
 			},
@@ -614,7 +625,7 @@ impl Job {
 				build_id: req.build_id.clone(),
 				node_id: cfg.node_id,
 				arch: cfg.arch.clone(),
-				guest_os: crate::api::GuestOs::Linux,
+				guest_os: GuestOs::Linux,
 				backend: cfg.backend.clone(),
 				cpu_baseline: cfg.cpu_baseline.clone(),
 				has_snapshot: true,
@@ -683,7 +694,7 @@ async fn reroot_if_outgrown(
 }
 
 /// Local metadata of a `fromTemplate` parent, fetching it from peers if needed.
-async fn parent_meta(
+pub(super) async fn parent_meta(
 	store: &ArtifactStore,
 	build_id: &str,
 	sources: &[String],
@@ -734,7 +745,7 @@ async fn unpack(
 		gpu:           None,
 	};
 	let vm = inner.vms.launch(spec).await?;
-	let guard = VmGuard { vm: Some(vm), net: None };
+	let guard = VmGuard { vm: Some(vm), net: None, macos_slot: None };
 	let agent = guard.vm().agent();
 	agent
 		.mount(&MountRequest {
@@ -828,7 +839,7 @@ async fn boot_helper(
 		gpu: None,
 	};
 	let vm = inner.vms.launch(spec).await?;
-	let guard = VmGuard { vm: Some(vm), net: Some(net) };
+	let guard = VmGuard { vm: Some(vm), net: Some(net), macos_slot: None };
 	if let Some(net) = &guard.net {
 		net.configure(guard.vm())
 			.await
@@ -840,7 +851,7 @@ async fn boot_helper(
 
 /// Sets the guest wall clock from the host (TLS needs it; the guest boots at
 /// the epoch).
-async fn sync_clock(agent: &AgentClient) -> Result<()> {
+pub(super) async fn sync_clock(agent: &AgentClient) -> Result<()> {
 	let unix_ns = std::time::SystemTime::now()
 		.duration_since(std::time::UNIX_EPOCH)
 		.map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
@@ -883,7 +894,7 @@ async fn capture_layer(
 }
 
 /// GC4 `poweroff`; the reply may be lost when the guest powers off quickly.
-async fn poweroff(agent: &AgentClient) {
+pub(super) async fn poweroff(agent: &AgentClient) {
 	if let Err(error) = agent
 		.request_timeout(Op::Poweroff, serde_json::Value::Null, Duration::from_secs(30))
 		.await
@@ -893,7 +904,7 @@ async fn poweroff(agent: &AgentClient) {
 }
 
 /// `/bin/sh -c script` as root with the standard PATH.
-fn root_script(script: &str) -> ExecRequest {
+pub(super) fn root_script(script: &str) -> ExecRequest {
 	ExecRequest {
 		cmd:  vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()],
 		cwd:  Some("/".to_owned()),
@@ -904,7 +915,7 @@ fn root_script(script: &str) -> ExecRequest {
 }
 
 /// Runs one non-base layer.
-async fn execute(
+pub(super) async fn execute(
 	agent: &AgentClient,
 	action: &Action,
 	ctx: &mut BuildContext,
@@ -977,7 +988,7 @@ async fn execute(
 			Ok(())
 		},
 		Action::Step(Step::User { name, sudo }, _) => {
-			run_script(agent, &steps::user_script(name, *sudo), log, label).await?;
+			run_script(agent, &ctx.user_script(name, *sudo), log, label).await?;
 			ctx.user.clone_from(name);
 			Ok(())
 		},
@@ -1046,7 +1057,7 @@ async fn run_logged(
 }
 
 /// Fetches and extracts a COPY file context to `<context_dir>/<hash>/`.
-async fn ensure_file_context(
+pub(super) async fn ensure_file_context(
 	builder: &Builder,
 	req: &StartBuild,
 	file_sources: &[String],
@@ -1190,7 +1201,7 @@ pub(super) async fn snapshot_phase(
 		.launch(spec)
 		.await
 		.context("booting the template VM")?;
-	let guard = VmGuard { vm: Some(vm.clone()), net: Some(net) };
+	let guard = VmGuard { vm: Some(vm.clone()), net: Some(net), macos_slot: None };
 	if let Some(net) = &guard.net {
 		net.configure(&vm)
 			.await
@@ -1447,7 +1458,7 @@ pub(super) async fn regenerate_snapshot(
 }
 
 /// VM instance name for a build phase (`b-<16 hex>-<phase>`).
-fn vm_name(build_id: &str, phase: &str) -> String {
+pub(super) fn vm_name(build_id: &str, phase: &str) -> String {
 	let id: String = build_id
 		.chars()
 		.filter(char::is_ascii_alphanumeric)

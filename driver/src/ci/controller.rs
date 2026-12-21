@@ -25,7 +25,7 @@ use std::{
 
 use axum::http::StatusCode;
 use chrono::Utc;
-use vmon_node::api::StartProcess;
+use vmon_node::api::{GuestOs, StartProcess};
 
 use super::{
 	cache, gate,
@@ -79,7 +79,8 @@ const MAX_REDELIVERIES: u32 = 3;
 const REDELIVER_WINDOW: chrono::Duration = chrono::Duration::hours(24);
 /// Pages of failed deliveries (100 each) read per reconcile.
 const REDELIVER_PAGES: u32 = 10;
-/// Directory of the runner in the `ci` image, and its user.
+/// Directory of the runner in the Linux `ci` image, and its user. A macOS
+/// template keeps the runner in its default user's home instead.
 const RUNNER_DIR: &str = "/home/user/actions-runner";
 const RUNNER_USER: &str = "user";
 /// Sandbox metadata keys.
@@ -445,12 +446,18 @@ async fn create_sandbox(
 	let timeout_s = i64::try_from(SANDBOX_TIMEOUT.as_secs())
 		.unwrap_or(i64::MAX)
 		.min(max_s);
+	let guest_os = runner.spec.size.guest_os();
+	let default_template = match guest_os {
+		GuestOs::Linux => &state.config.ci_template,
+		GuestOs::Macos => &state.config.ci_macos_template,
+	};
 	let spec = CreateSpec {
 		template_ref:          runner
 			.spec
 			.template
 			.clone()
-			.unwrap_or_else(|| state.config.ci_template.clone()),
+			.unwrap_or_else(|| default_template.clone()),
+		guest_os:              Some(guest_os),
 		timeout_ms:            limits::validate_timeout(timeout_s, team.limits.max_length_hours)
 			.map_err(|error| create_failed(runner, &error))?,
 		flags:                 limits::lifecycle_flags(Some(false), None, Some(false))
@@ -564,7 +571,8 @@ async fn provision(state: &AppState, name: &str) {
 			return;
 		},
 	};
-	let started = start_runner(state, &sandbox_id, jit.encoded_jit_config, gate).await;
+	let guest_os = runner.spec.size.guest_os();
+	let started = start_runner(state, &sandbox_id, guest_os, jit.encoded_jit_config, gate).await;
 	match started {
 		Ok(pid) => {
 			tracing::info!(runner = name, sandbox = %sandbox_id, pid, "CI runner started");
@@ -638,14 +646,16 @@ async fn gate_for(state: &AppState, runner: &CiRunnerRow) -> Result<String, Stri
 		.map_err(|error| format!("reading the account failed: {error}"))?
 		.map(|account| account.public)
 		.unwrap_or_default();
-	Ok(gate::job_started_hook(&runner.repo, private, &policy))
+	Ok(gate::job_started_hook(runner.spec.size.guest_os(), &runner.repo, private, &policy))
 }
 
 /// Starts the runner as the runner user (detached): writes the job gate
-/// hook, then `run.sh --jitconfig <config>` ([`gate::start_command`]).
+/// hook, then `run.sh --jitconfig <config>` ([`gate::start_command`]). The
+/// runner user of a macOS guest is its template's default user.
 async fn start_runner(
 	state: &AppState,
 	sandbox_id: &str,
+	guest_os: GuestOs,
 	jit: String,
 	gate: String,
 ) -> Result<u32, String> {
@@ -654,12 +664,16 @@ async fn start_runner(
 		.map_err(|error| error.message)?
 		.ok_or_else(|| format!("sandbox {sandbox_id} is not running"))?;
 	let client = state.node(route.node_id).map_err(|error| error.message)?;
+	let (cwd, user) = match guest_os {
+		GuestOs::Linux => (Some(RUNNER_DIR.into()), Some(RUNNER_USER.into())),
+		GuestOs::Macos => (None, None),
+	};
 	let request = StartProcess {
-		cmd:  "/bin/sh".into(),
-		args: vec!["-c".into(), gate::start_command(JIT_ENV, GATE_ENV)],
+		cmd: "/bin/sh".into(),
+		args: vec!["-c".into(), gate::start_command(guest_os, JIT_ENV, GATE_ENV)],
 		envs: BTreeMap::from([(JIT_ENV.to_owned(), jit), (GATE_ENV.to_owned(), gate)]),
-		cwd:  Some(RUNNER_DIR.into()),
-		user: Some(RUNNER_USER.into()),
+		cwd,
+		user,
 	};
 	client
 		.start_process(sandbox_id, &request)

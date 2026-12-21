@@ -6,8 +6,9 @@ use std::collections::{BTreeSet, HashMap};
 
 use serde::Deserialize;
 use vmon_cluster::{MemberMeta, NodeId};
-use vmon_node::api::{
-	BuildBase, BuildReason, BuildStep, GuestOs, RegistryAuth, StartBuild, TemplateVersion,
+use vmon_node::{
+	api::{BuildBase, BuildReason, BuildStep, GuestOs, RegistryAuth, StartBuild, TemplateVersion},
+	macos::image,
 };
 
 use super::{
@@ -209,7 +210,15 @@ pub async fn start_build(
 	let steps = lower_steps(&req.steps).map_err(ApiError::bad_request)?;
 	let file_sources = file_sources(state, &template.id, &steps).await?;
 
+	let macos_image = from_image.and_then(|image| image.strip_prefix(image::PREFIX));
+	if macos_image.is_some_and(|name| !image::is_valid_name(name)) {
+		return Err(ApiError::bad_request("invalid macOS image name in fromImage"));
+	}
 	let (base, required_arch, guest_os, start_cmd, ready_cmd) = match (from_image, from_template) {
+		(Some(_), _) if let Some(name) = macos_image => {
+			let base = BuildBase::MacosImage { name: name.to_owned() };
+			(base, None, GuestOs::Macos, req.start_cmd.clone(), req.ready_cmd.clone())
+		},
 		(Some(image), _) => {
 			let base = BuildBase::Image {
 				image:    image.to_owned(),
@@ -259,8 +268,17 @@ pub async fn start_build(
 		"steps": steps,
 	});
 	let statuses = node_statuses(state).await?;
-	let candidates =
+	let mut candidates =
 		builder_candidates(&state.node_members(), required_arch.as_deref(), guest_os, &statuses);
+	if let Some(name) = macos_image {
+		candidates.retain(|(_, meta)| has_macos_image(meta, name));
+		if candidates.is_empty() {
+			return Err(
+				ApiError::unavailable(format!("no available node has the macOS image '{name}'"))
+					.with_code("sandbox_no_compatible_node"),
+			);
+		}
+	}
 	if candidates.is_empty() {
 		return Err(
 			ApiError::unavailable(match (guest_os, required_arch) {
@@ -289,6 +307,7 @@ pub async fn start_build(
 		file_sources,
 		force: req.force,
 		template_version: version,
+		guest_os,
 	};
 	let mut last_error = None;
 	for (node_id, meta) in candidates.into_iter().take(MAX_START_ATTEMPTS) {
@@ -508,6 +527,15 @@ pub(super) fn builder_candidates(
 	out
 }
 
+/// Whether a node advertises the prepared macOS image `name`.
+fn has_macos_image(meta: &MemberMeta, name: &str) -> bool {
+	meta.node.as_ref().is_some_and(|cap| {
+		cap.features
+			.iter()
+			.any(|feature| feature.strip_prefix(image::FEATURE_PREFIX) == Some(name))
+	})
+}
+
 /// Free capacity score: memory headroom plus 1 GiB per free vCPU, minus
 /// 2 GiB per running build.
 fn free_score(meta: &MemberMeta) -> i64 {
@@ -617,8 +645,14 @@ mod tests {
 			ids(&builder_candidates(members, Some("aarch64"), GuestOs::Macos, &HashMap::new()))
 		};
 		assert!(of_macos(&members).is_empty(), "ARM alone does not run macOS");
-		members[1].1.node.as_mut().unwrap().macos_slots = 1;
+		let cap = members[1].1.node.as_mut().unwrap();
+		cap.macos_slots = 1;
+		cap.features = vec!["net-user".into(), "macos-image:xcode-27".into()];
 		assert_eq!(of_macos(&members), [2]);
+
+		assert!(has_macos_image(&members[1].1, "xcode-27"));
+		assert!(!has_macos_image(&members[1].1, "xcode"), "a prefix is not the image");
+		assert!(!has_macos_image(&members[0].1, "xcode-27"));
 	}
 
 	#[test]

@@ -456,6 +456,9 @@ pub struct StartBuild {
 	/// Builder semantics derived from the client's SDK version.
 	#[serde(default)]
 	pub template_version: TemplateVersion,
+	/// Guest OS of the base, and so of the build.
+	#[serde(default, skip_serializing_if = "GuestOs::is_linux")]
+	pub guest_os:         GuestOs,
 }
 
 /// Template builder semantics, selected by the driver from the client's
@@ -483,6 +486,9 @@ pub enum BuildBase {
 	/// Another build's rootfs (`fromTemplate`), held by `sources`.
 	#[serde(rename_all = "camelCase")]
 	Build { build_id: String, sources: Vec<NodeId> },
+	/// Prepared macOS image on the building node (`fromImage: macos:<name>`).
+	#[serde(rename_all = "camelCase")]
+	MacosImage { name: String },
 }
 
 /// Registry credentials (`fromImageRegistry`).

@@ -2047,7 +2047,7 @@ impl SandboxManager {
 			return Err(ApiError::gpu_memory_snapshot(id));
 		}
 		if !entry.state.lock().meta.guest_os.is_linux() {
-			return Err(ApiError::invalid("templates cannot be made from macOS sandboxes yet"));
+			return self.snapshot_macos(id, &entry, &req).await;
 		}
 		let _ops = entry.ops.lock().await;
 		let (vm, meta) = {
@@ -2162,6 +2162,72 @@ impl SandboxManager {
 				Err(ApiError::internal(format!("installing build {}: {error:#}", req.build_id)))
 			},
 		}
+	}
+
+	/// [`Self::snapshot`] of a macOS sandbox: its disk becomes the build.
+	/// Memory is never part of it, since a saved guest cannot be forked, so
+	/// sandboxes of the build boot fresh.
+	async fn snapshot_macos(
+		&self,
+		id: &str,
+		entry: &Entry,
+		req: &SnapshotSandbox,
+	) -> Result<ArtifactInfo, ApiError> {
+		let _ops = entry.ops.lock().await;
+		let (vm, meta) = {
+			let state = entry.state.lock();
+			let vm = state
+				.live
+				.as_ref()
+				.map(|live| live.vm.clone())
+				.ok_or_else(|| ApiError::conflict(format!("sandbox {id} is not running")))?;
+			(vm, state.meta.clone())
+		};
+		let store = self.builder.artifacts();
+		let invalid = |e: anyhow::Error| ApiError::invalid(format!("{e:#}"));
+		let dir = store.build_dir(&req.build_id).map_err(invalid)?;
+		let rootfs = store.rootfs_path(&req.build_id).map_err(invalid)?;
+		let source = store.local_meta(&meta.build_id).ok_or_else(|| {
+			ApiError::not_found(format!("source build {} has no local artifacts", meta.build_id))
+		})?;
+		fs::create_dir_all(&dir).map_err(ApiError::internal)?;
+		vm.agent()
+			.fs_sync()
+			.await
+			.map_err(|e| ApiError::internal(format!("flushing the guest's disk: {e:#}")))?;
+		vm.pause().await.map_err(ApiError::from)?;
+		let (from, to) = (entry.paths.macos_files(), GuestFiles::new(&dir, rootfs));
+		let cloned = tokio::task::spawn_blocking(move || from.clone_to(&to, true)).await;
+		let resumed = vm.resume().await;
+		let committed = async {
+			cloned??;
+			store
+				.commit(&req.build_id, ArtifactMeta {
+					info: ArtifactInfo {
+						build_id: req.build_id.clone(),
+						envd_version: meta.envd_version.clone(),
+						vcpus: meta.vcpus,
+						memory_mb: meta.memory_mb,
+						..source.info
+					},
+					template_id: req.template_id.clone(),
+					created_at_ms: now_ms(),
+					..source
+				})
+				.await
+		}
+		.await;
+		if let Err(error) = resumed {
+			tracing::error!(
+				sandbox = id,
+				error = format!("{error:#}"),
+				"resume after snapshot failed"
+			);
+		}
+		committed.map_err(|error| {
+			store.discard_outputs(&req.build_id);
+			ApiError::internal(format!("capturing {id} as build {}: {error:#}", req.build_id))
+		})
 	}
 
 	/// Sandbox dir of a known or recently ended sandbox (metrics/logs outlive

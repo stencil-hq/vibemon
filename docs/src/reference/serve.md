@@ -165,6 +165,8 @@ These flags apply to the node role.
 | `--max-vcpus <MAX_VCPUS>` | `VMON_MAX_VCPUS` | host CPUs | vCPUs offered to sandboxes, as advertised in gossip. Placement admits allocated vCPUs up to 4× this value. |
 | `--max-memory-mb <MAX_MEMORY_MB>` | `VMON_MAX_MEMORY_MB` | host memory | Memory offered to sandboxes in MiB. Placement admits allocated guest memory up to 2× this value. |
 | `--macos-slots <MACOS_SLOTS>` | `VMON_MACOS_SLOTS` | `0` | Apple Silicon nodes: macOS sandboxes and builds to run at once, at most 2 (Apple's limit per Mac). `0` runs Linux guests only. Counts only vmon's own guests, so leave room for macOS VMs of other tools. |
+| `--macos-images <MACOS_IMAGES>` | `VMON_MACOS_IMAGES` | `<data-dir>/macos-images` | Directory of macOS images made by `vmon macos-image`. A template starts from one with `fromImage: "macos:<name>"`. Keep it on the same APFS volume as `--data-dir`: disk clones are instant only within a volume. |
+| `--macos-agent <MACOS_AGENT>` | `VMON_MACOS_AGENT` | `vmon-agent-macos` next to `vmon`, if any | macOS guest agent. Template builds install it when the base has a different one. |
 | `--hugepage-pool-mb <HUGEPAGE_POOL_MB>` | `VMON_HUGEPAGE_POOL_MB` | `0` | Linux, node role: at startup, write `<value> / 2` to `/proc/sys/vm/nr_hugepages`, which reserves that many MiB of 2 MiB hugetlb pages for sandbox RAM restored from snapshots (create, resume, fork). `0` leaves the host setting alone. |
 
 The hugepage write sets the absolute size of the host pool; it does not add to the current size. It needs root. The kernel can grant fewer pages than requested when contiguous memory is short. vmon logs the result either way. On other platforms a non-zero value logs a warning and is otherwise ignored. For the trade-offs, see [Hugepages](../operate/serve.md#hugepages).
@@ -175,7 +177,8 @@ Driver role, [vmon CI](../operate/ci.md). The GitHub App's credentials are not f
 
 | Flag | Env var | Default | Description |
 |---|---|---|---|
-| `--ci-template <CI_TEMPLATE>` | `VMON_CI_TEMPLATE` | `ci` | Template of CI runner sandboxes whose `runs-on` label has no `from=` option, resolved in the linked team like any template reference. |
+| `--ci-template <CI_TEMPLATE>` | `VMON_CI_TEMPLATE` | `ci` | Template of CI runner sandboxes whose `runs-on` label has no `from=` option (`vmon-macos` excepted), resolved in the linked team like any template reference. |
+| `--ci-macos-template <CI_MACOS_TEMPLATE>` | `VMON_CI_MACOS_TEMPLATE` | `ci-macos` | The same for `runs-on: vmon-macos`: a macOS template, which the operator [builds first](../operate/ci.md#the-macos-template). |
 | `--ci-github-api <CI_GITHUB_API>` | `VMON_CI_GITHUB_API` | `https://api.github.com` | Hidden. GitHub REST API base URL; tests point it at a fake GitHub. The dashboard's manifest flow derives the web URL from it (`https://github.com` for the default). |
 | `--ci-cache-mb <CI_CACHE_MB>` | `VMON_CI_CACHE_MB` | `0` | Disk this node's copies of CI cache archives (`ci-cache/blobs/`) may occupy, in MiB. Least recently used copies are evicted beyond it; an archive whose last copy goes takes its cache entries with it. `0` means 10% of the filesystem holding the data directory, at most a fifth of its free space (plus the copies already held) at start. |
 | `--ci-bazel-cache-mb <CI_BAZEL_CACHE_MB>` | `VMON_CI_BAZEL_CACHE_MB` | `0` | Disk the node-local [Bazel remote cache](../operate/ci.md#bazel-remote-cache) (`ci-cache/bazel/`) may occupy, in MiB. Least recently used entries are evicted beyond it. `0` means 5% of the filesystem holding the data directory, at most a fifth of its free space (plus the entries already held) at start. |

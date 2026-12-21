@@ -106,7 +106,7 @@ pub struct MacosSlots {
 }
 
 impl MacosSlots {
-	/// `total` slots; 0 = this node runs no macOS guests.
+	/// `total` slots; 0 (the default) = this node runs no macOS guests.
 	pub fn new(total: u32) -> Self {
 		Self { total, free: Arc::new(Semaphore::new(total as usize)) }
 	}
@@ -137,6 +137,23 @@ impl MacosSlots {
 		anyhow::ensure!(self.total > 0, "this node runs no macOS guests");
 		Ok(Arc::clone(&self.free).acquire_owned().await?)
 	}
+}
+
+impl Default for MacosSlots {
+	fn default() -> Self {
+		Self::new(0)
+	}
+}
+
+/// What template builds of macOS guests need; the default builds none.
+#[derive(Clone, Debug, Default)]
+pub struct MacosBuilds {
+	/// Shared with the sandbox manager.
+	pub slots:  MacosSlots,
+	/// Directory of prepared images ([`image`]).
+	pub images: PathBuf,
+	/// macOS guest agent, installed over an older one in a base.
+	pub agent:  Option<PathBuf>,
 }
 
 #[cfg(test)]

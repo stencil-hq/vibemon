@@ -15,28 +15,30 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct DriverConfig {
 	/// Sandbox domain (`<port>-<id>.<domain>`); the API lives at `api.<domain>`.
-	pub domain:         String,
+	pub domain:            String,
 	/// Public base URL of this driver (used in signed upload URLs).
-	pub public_url:     String,
+	pub public_url:        String,
 	/// Value accepted in `X-Admin-Token`; `None` disables admin auth.
-	pub admin_token:    Option<String>,
+	pub admin_token:       Option<String>,
 	/// Shared cluster secret (bearer for node calls, HKDF input for [`Keys`]).
-	pub cluster_secret: String,
+	pub cluster_secret:    String,
 	/// Directory for driver-local files (build file contexts awaiting a
 	/// builder).
-	pub data_dir:       PathBuf,
+	pub data_dir:          PathBuf,
 	/// Limits applied to teams created without explicit limits.
-	pub default_limits: TeamLimits,
+	pub default_limits:    TeamLimits,
 	/// Volumes live on storage every node sees (`--shared-volumes`):
 	/// `volumes.node_id` stays NULL and any node can serve them.
-	pub shared_volumes: bool,
+	pub shared_volumes:    bool,
 	/// Operator object store (`--object-store`): removes portable paused
 	/// state on kill.
-	pub object_store:   Option<vmon_cloud::s3::S3Client>,
+	pub object_store:      Option<vmon_cloud::s3::S3Client>,
 	/// Default template of CI runner sandboxes (`--ci-template`).
-	pub ci_template:    String,
+	pub ci_template:       String,
+	/// Default template of macOS CI runner sandboxes (`--ci-macos-template`).
+	pub ci_macos_template: String,
 	/// GitHub REST API base URL of CI (`--ci-github-api`).
-	pub ci_github_api:  String,
+	pub ci_github_api:     String,
 }
 
 /// Per-team resource limits (E2B tier limits), stored in the team record.

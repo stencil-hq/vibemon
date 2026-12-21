@@ -2,14 +2,16 @@
 //!
 //! A job is vmon's when one of its labels is a size label family member
 //! (`vmon`, `vmon-<x>`, either optionally followed by `/options`). Such a job
-//! needs exactly one of them, plus at most the GitHub default labels
-//! `self-hosted`, `linux`, and `x64` (case-insensitive); anything else refuses
-//! the job with a reason. Options: `from=<template>` (a template reference,
-//! whose `namespace/alias` form takes the next segment too) and `debug`.
+//! needs exactly one of them, plus at most the GitHub default labels of its
+//! guest system (case-insensitive): `self-hosted`, `linux`, and `x64`, or for
+//! `vmon-macos` `self-hosted`, `macos`, and `arm64`; anything else refuses the
+//! job with a reason. Options: `from=<template>` (a template reference, whose
+//! `namespace/alias` form takes the next segment too) and `debug`.
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use vmon_node::api::GuestOs;
 
 /// Runner sizes (`runs-on` size labels).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,11 +24,13 @@ pub enum Size {
 	Large,
 	#[serde(rename = "vmon-xlarge")]
 	XLarge,
+	#[serde(rename = "vmon-macos")]
+	Macos,
 }
 
 impl Size {
-	/// Every size, smallest first.
-	pub const ALL: [Self; 4] = [Self::Small, Self::Medium, Self::Large, Self::XLarge];
+	/// Every size: the Linux ones smallest first, then macOS.
+	pub const ALL: [Self; 5] = [Self::Small, Self::Medium, Self::Large, Self::XLarge, Self::Macos];
 
 	/// The size label.
 	pub const fn label(self) -> &'static str {
@@ -35,13 +39,31 @@ impl Size {
 			Self::Medium => "vmon",
 			Self::Large => "vmon-large",
 			Self::XLarge => "vmon-xlarge",
+			Self::Macos => "vmon-macos",
+		}
+	}
+
+	/// The guest system a job of this size runs on; its template must be a
+	/// build of that system.
+	pub const fn guest_os(self) -> GuestOs {
+		match self {
+			Self::Small | Self::Medium | Self::Large | Self::XLarge => GuestOs::Linux,
+			Self::Macos => GuestOs::Macos,
+		}
+	}
+
+	/// The GitHub default labels allowed next to this size label.
+	const fn companions(self) -> [&'static str; 3] {
+		match self.guest_os() {
+			GuestOs::Linux => ["self-hosted", "linux", "x64"],
+			GuestOs::Macos => ["self-hosted", "macos", "arm64"],
 		}
 	}
 
 	pub const fn vcpus(self) -> u32 {
 		match self {
 			Self::Small => 2,
-			Self::Medium => 4,
+			Self::Medium | Self::Macos => 4,
 			Self::Large => 8,
 			Self::XLarge => 16,
 		}
@@ -50,7 +72,7 @@ impl Size {
 	pub const fn memory_mb(self) -> u64 {
 		match self {
 			Self::Small => 4096,
-			Self::Medium => 8192,
+			Self::Medium | Self::Macos => 8192,
 			Self::Large => 16384,
 			Self::XLarge => 32768,
 		}
@@ -75,7 +97,8 @@ pub struct RunnerSpec {
 	/// The whole vmon label as the job spelled it (the JIT runner's label).
 	pub label:    String,
 	pub size:     Size,
-	/// `from=` template reference (default: `--ci-template`).
+	/// `from=` template reference (default: `--ci-template`, or
+	/// `--ci-macos-template` for `vmon-macos`).
 	#[serde(default)]
 	pub template: Option<String>,
 	/// Keep the sandbox of a failed job for [`super::HOLD`].
@@ -92,9 +115,6 @@ pub enum Labels {
 	/// A vmon job that must never run, with the reason.
 	Refused(String),
 }
-
-/// Labels allowed next to the vmon label.
-const DEFAULT_LABELS: [&str; 3] = ["self-hosted", "linux", "x64"];
 
 /// Whether `label` belongs to the vmon label family.
 fn is_vmon(label: &str) -> bool {
@@ -118,20 +138,24 @@ pub fn parse(labels: &[String]) -> Labels {
 			names.join(", ")
 		));
 	};
+	// The size decides which other labels may accompany it.
+	let spec = match parse_label(label) {
+		Ok(spec) => spec,
+		Err(reason) => return Labels::Refused(reason),
+	};
+	let allowed = spec.size.companions();
 	if let Some(other) = labels.iter().find(|candidate| {
 		!is_vmon(candidate)
-			&& !DEFAULT_LABELS
+			&& !allowed
 				.iter()
 				.any(|default| default.eq_ignore_ascii_case(candidate))
 	}) {
+		let [first, second, third] = allowed;
 		return Labels::Refused(format!(
-			"label '{other}' cannot accompany '{label}' (only self-hosted, linux, and x64 can)"
+			"label '{other}' cannot accompany '{label}' (only {first}, {second}, and {third} can)"
 		));
 	}
-	match parse_label(label) {
-		Ok(spec) => Labels::Spec(spec),
-		Err(reason) => Labels::Refused(reason),
-	}
+	Labels::Spec(spec)
 }
 
 fn parse_label(label: &str) -> Result<RunnerSpec, String> {
@@ -211,6 +235,7 @@ mod tests {
 		] {
 			let spec = spec(&[label]);
 			assert_eq!((spec.size.vcpus(), spec.size.memory_mb()), (vcpus, memory), "{label}");
+			assert_eq!(spec.size.guest_os(), GuestOs::Linux);
 			assert_eq!((spec.template, spec.debug), (None, false));
 			assert_eq!(spec.label, label);
 		}
@@ -231,6 +256,43 @@ mod tests {
 
 		let parsed = spec(&["vmon/from=acme/omp-ci/debug"]);
 		assert_eq!((parsed.template.as_deref(), parsed.debug), (Some("acme/omp-ci"), true));
+	}
+
+	#[test]
+	fn macos_jobs_take_their_own_default_labels() {
+		for raw in [
+			&["vmon-macos"][..],
+			&["Self-Hosted", "vmon-macos"],
+			&["vmon-macos", "macOS"],
+			&["vmon-macos", "ARM64"],
+			&["self-hosted", "macos", "arm64", "VMON-macOS"],
+		] {
+			let spec = spec(raw);
+			assert_eq!(spec.size, Size::Macos, "{raw:?}");
+			assert_eq!((spec.size.vcpus(), spec.size.memory_mb()), (4, 8192));
+			assert_eq!(spec.size.guest_os(), GuestOs::Macos);
+			assert_eq!((spec.template, spec.debug), (None, false));
+		}
+		let parsed = spec(&["vmon-macos/from=acme/xcode/debug", "macos"]);
+		assert_eq!((parsed.template.as_deref(), parsed.debug), (Some("acme/xcode"), true));
+
+		for other in ["linux", "X64", "gpu"] {
+			let reason = refused(&["macos", "vmon-macos", other]);
+			let expected = format!(
+				"label '{other}' cannot accompany 'vmon-macos' (only self-hosted, macos, and arm64 \
+				 can)"
+			);
+			assert_eq!(reason, expected);
+		}
+		for label in ["vmon-small", "vmon", "vmon-large", "vmon-xlarge"] {
+			for other in ["macos", "arm64"] {
+				let reason = refused(&["linux", label, other]);
+				let expected = format!(
+					"label '{other}' cannot accompany '{label}' (only self-hosted, linux, and x64 can)"
+				);
+				assert_eq!(reason, expected);
+			}
+		}
 	}
 
 	#[test]

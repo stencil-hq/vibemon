@@ -30,7 +30,7 @@ use serde_json::json;
 use vmon_cluster::NodeId;
 use vmon_node::{
 	api::{
-		ArtifactInfo, CreateSandbox, GuestInit, NetworkPolicy, PauseSandbox, ResumeSandbox,
+		ArtifactInfo, CreateSandbox, GuestInit, GuestOs, NetworkPolicy, PauseSandbox, ResumeSandbox,
 		RouteState, SandboxInfo, SandboxRoute, SandboxState as NodeSandboxState, SnapshotSandbox,
 		VolumeMount,
 	},
@@ -119,6 +119,9 @@ pub struct CreateSpec {
 	/// Size override (driver-internal, e.g. CI runners; not on the E2B API).
 	/// A size other than the build's cold-boots the template disk at it.
 	pub resources:             Option<Resources>,
+	/// Guest system the template's build must have (driver-internal, e.g. CI
+	/// runners); `None` takes either.
+	pub guest_os:              Option<GuestOs>,
 }
 
 /// vCPUs and memory of a sandbox other than its template build's.
@@ -186,6 +189,16 @@ pub fn unix_ms(at: DateTime<Utc>) -> u64 {
 pub async fn create(state: &AppState, team: &Team, spec: CreateSpec) -> ApiResult<SandboxRef> {
 	let resolved = builds::resolve_template(state, team, &spec.template_ref).await?;
 	let mut artifact = resolved.artifact;
+	if let Some(wanted) = spec.guest_os
+		&& wanted != artifact.guest_os
+	{
+		return Err(ApiError::bad_request(format!(
+			"template '{}' is a {} build, but the sandbox needs a {} guest",
+			spec.template_ref,
+			guest_name(artifact.guest_os),
+			guest_name(wanted)
+		)));
+	}
 	let cold_boot = resize(&mut artifact, spec.resources)?;
 	check_resources(team, &artifact)?;
 	let gpus = limits::requested_gpus(&spec.metadata, &artifact.env)?;
@@ -219,6 +232,13 @@ pub async fn create(state: &AppState, team: &Team, spec: CreateSpec) -> ApiResul
 		cold_boot,
 	};
 	launch(state, plan).await
+}
+
+const fn guest_name(guest_os: GuestOs) -> &'static str {
+	match guest_os {
+		GuestOs::Linux => "Linux",
+		GuestOs::Macos => "macOS",
+	}
 }
 
 /// Applies a size override to `artifact` (so placement, admission, the route,
@@ -811,7 +831,7 @@ fn paused_meta(
 		ended_at_ms: None,
 		gpus: Vec::new(),
 		// Only for state in the object store, which macOS pauses never enter.
-		guest_os: vmon_node::api::GuestOs::Linux,
+		guest_os: GuestOs::Linux,
 	}
 }
 

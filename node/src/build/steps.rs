@@ -9,15 +9,20 @@ use std::{collections::BTreeMap, fmt::Write as _};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::api::BuildStep;
+use crate::api::{BuildStep, GuestOs};
 
 /// Directory (in the steps VM) where the file-context share is mounted.
 pub const CONTEXT_MOUNT: &str = "/run/vmon-context";
+/// The same in a macOS guest, whose root directory is read-only.
+const MACOS_CONTEXT_MOUNT: &str = "/var/run/vmon-context";
 /// Admin-group record written by provisioning (sourced by user scripts).
 const DISTRO_ENV: &str = "/usr/local/share/e2b/distro.env";
 /// Directories upstream appends to an existing `PATH` for RUN steps.
 const PATH_SUFFIX: &str = ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// The same for macOS guests, where Homebrew comes first.
+const MACOS_DEFAULT_PATH: &str =
+	"/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
 /// Mutable build state carried across layers (and stored with cached layers).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +38,8 @@ pub struct BuildContext {
 	pub boot_init: String,
 	/// Whether `/bin/bash` exists (RUN uses `bash -l -c`, else `sh -c`).
 	pub has_bash:  bool,
+	#[serde(default)]
+	pub guest_os:  GuestOs,
 }
 
 impl BuildContext {
@@ -45,6 +52,23 @@ impl BuildContext {
 			env:       meta.info.env.clone(),
 			boot_init: meta.boot_init.clone(),
 			has_bash:  true,
+			guest_os:  meta.info.guest_os,
+		}
+	}
+
+	/// Where the file-context share is mounted in this guest.
+	pub const fn context_mount(&self) -> &'static str {
+		match self.guest_os {
+			GuestOs::Linux => CONTEXT_MOUNT,
+			GuestOs::Macos => MACOS_CONTEXT_MOUNT,
+		}
+	}
+
+	/// Guest script for `USER name [true]`.
+	pub fn user_script(&self, name: &str, sudo: bool) -> String {
+		match self.guest_os {
+			GuestOs::Linux => user_script(name, sudo),
+			GuestOs::Macos => macos_user_script(name, sudo),
 		}
 	}
 
@@ -52,9 +76,11 @@ impl BuildContext {
 	/// rule.
 	pub fn command_env(&self) -> BTreeMap<String, String> {
 		let mut env = self.env.clone();
-		let path = match env.get("PATH") {
-			Some(path) if !path.is_empty() => format!("{path}{PATH_SUFFIX}"),
-			_ => DEFAULT_PATH.to_owned(),
+		let path = match (env.get("PATH"), self.guest_os) {
+			(Some(path), GuestOs::Linux) if !path.is_empty() => format!("{path}{PATH_SUFFIX}"),
+			(Some(path), GuestOs::Macos) if !path.is_empty() => format!("{path}:{MACOS_DEFAULT_PATH}"),
+			(_, GuestOs::Linux) => DEFAULT_PATH.to_owned(),
+			(_, GuestOs::Macos) => MACOS_DEFAULT_PATH.to_owned(),
 		};
 		env.insert("PATH".to_owned(), path);
 		env
@@ -203,13 +229,39 @@ impl CopySpec {
 		}
 	}
 
+	/// Shell word for the owner of copied entries on macOS, where accounts have
+	/// no group of their own name: without a group, the account's primary one.
+	fn macos_owner(&self, current_user: &str) -> String {
+		match &self.owner {
+			Some(owner) if owner.contains(':') => sh_quote(owner),
+			owner => {
+				let user = sh_quote(owner.as_deref().unwrap_or(current_user));
+				format!("{user}:\"$(id -gn {user})\"")
+			},
+		}
+	}
+
 	/// Guest script (run as root) copying `<context>/<hash>/<source>` to the
 	/// destination with owner/mode applied to every copied entry only.
 	pub fn script(&self, files_hash: &str, ctx: &BuildContext) -> String {
+		let mount = ctx.context_mount();
 		let source = if self.source.is_empty() {
-			format!("{CONTEXT_MOUNT}/{files_hash}")
+			format!("{mount}/{files_hash}")
 		} else {
-			format!("{CONTEXT_MOUNT}/{files_hash}/{}", self.source)
+			format!("{mount}/{files_hash}/{}", self.source)
+		};
+		// The account's home, a file's octal mode, and the owner to set.
+		let (home, stat, owner) = match ctx.guest_os {
+			GuestOs::Linux => (
+				r#"h=$(awk -F: -v u="$1" '$1==u {print $6}' /etc/passwd); echo "${h:-/root}";"#,
+				"stat -c %a",
+				sh_quote(&self.chown_spec(&ctx.user)),
+			),
+			GuestOs::Macos => (
+				r#"dscl . -read "/Users/$1" NFSHomeDirectory | sed 's/^[^:]*: *//';"#,
+				"stat -f %Mp%Lp",
+				self.macos_owner(&ctx.user),
+			),
 		};
 		let dest = match (&ctx.workdir, self.dest.starts_with('/')) {
 			(_, true) => sh_quote(&self.dest),
@@ -223,7 +275,7 @@ impl CopySpec {
 		let mode = self.mode.map(|m| format!("{m:o}")).unwrap_or_default();
 		format!(
 			r#"set -eu
-user_home() {{ h=$(awk -F: -v u="$1" '$1==u {{print $6}}' /etc/passwd); echo "${{h:-/root}}"; }}
+user_home() {{ {home} }}
 src={src}
 dest={dest}
 O={owner}
@@ -241,7 +293,7 @@ if [ -d "$src" ] && [ ! -L "$src" ]; then
 	D=$dest
 	export D
 	cd "$src"
-	find . -mindepth 1 -exec sh -c 'for p; do t="$D/${{p#./}}"; [ -L "$p" ] || m=${{M:-$(stat -c %a "$p")}}; chown -h "$O" "$t"; [ -L "$t" ] || chmod "$m" "$t"; done' sh {{}} +
+	find . -mindepth 1 -exec sh -c 'for p; do t="$D/${{p#./}}"; [ -L "$p" ] || m=${{M:-$({stat} "$p")}}; chown -h "$O" "$t"; [ -L "$t" ] || chmod "$m" "$t"; done' sh {{}} +
 	if [ "$created" = 1 ]; then chown -h "$O" "$dest"; fi
 else
 	case "$dest" in
@@ -251,14 +303,13 @@ else
 	mkdir -p "$(dirname "$target")"
 	rm -f "$target"
 	cp -P -p "$src" "$target"
-	[ -L "$src" ] || m=${{M:-$(stat -c %a "$src")}}
+	[ -L "$src" ] || m=${{M:-$({stat} "$src")}}
 	chown -h "$O" "$target"
 	# chown clears setuid/setgid, so the mode is (re)applied afterwards.
 	[ -L "$target" ] || chmod "$m" "$target"
 fi
 "#,
 			src = sh_quote(&source),
-			owner = sh_quote(&self.chown_spec(&ctx.user)),
 			mode = sh_quote(&mode),
 		)
 	}
@@ -374,6 +425,31 @@ if ! grep -q "^$u ALL=(ALL:ALL) NOPASSWD: ALL" /etc/sudoers; then
 	echo "$u ALL=(ALL:ALL) NOPASSWD: ALL" >>/etc/sudoers
 fi
 "#
+		);
+	}
+	script
+}
+
+/// [`user_script`] for macOS guests: accounts come from Directory Services.
+fn macos_user_script(name: &str, sudo: bool) -> String {
+	let mut script = format!(
+		r#"set -eu
+u={name}
+if ! id -u "$u" >/dev/null 2>&1; then
+	sysadminctl -addUser "$u" -home "/Users/$u" -shell /bin/zsh 2>&1
+	id -u "$u" >/dev/null
+	createhomedir -c -u "$u" >/dev/null
+fi
+"#,
+		name = sh_quote(name)
+	);
+	if sudo {
+		// Named by uid: sudo skips files whose name has a dot.
+		script.push_str(
+			r#"f=/etc/sudoers.d/vmon-$(id -u "$u")
+printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$u" >"$f"
+chmod 0440 "$f"
+"#,
 		);
 	}
 	script
@@ -562,6 +638,35 @@ mod tests {
 		assert_eq!(argv[3], "echo $0");
 		let ctx = BuildContext::default();
 		assert!(ctx.shell_argv("x")[2].ends_with("exec /bin/sh -c \"$0\""));
+	}
+
+	#[test]
+	fn macos_scripts_use_no_linux_tools() {
+		let ctx =
+			BuildContext { user: "admin".into(), guest_os: GuestOs::Macos, ..BuildContext::default() };
+		let copy = |owner: Option<&str>| CopySpec {
+			source: "app".into(),
+			dest:   "app/".into(),
+			owner:  owner.map(str::to_owned),
+			mode:   None,
+		};
+		let script = copy(None).script("h", &ctx);
+		for linux in ["/etc/passwd", "stat -c", "/run/vmon-context/h/app' "] {
+			assert!(!script.contains(linux), "{linux} in {script}");
+		}
+		assert!(script.contains("src='/var/run/vmon-context/h/app'"), "{script}");
+		assert!(script.contains("O='admin':\"$(id -gn 'admin')\""), "{script}");
+		assert!(
+			copy(Some("a:staff"))
+				.script("h", &ctx)
+				.contains("O='a:staff'")
+		);
+
+		assert!(!ctx.user_script("dev", false).contains("sudoers"));
+		let script = ctx.user_script("dev", true);
+		assert!(script.contains("sysadminctl") && script.contains("/etc/sudoers.d/vmon-"));
+		assert!(!script.contains("useradd") && !script.contains("/etc/shadow"));
+		assert!(ctx.command_env()["PATH"].starts_with("/opt/homebrew/bin:"));
 	}
 
 	#[test]

@@ -19,7 +19,7 @@ use vmon_agent::proto::AGENT_VSOCK_PORT;
 
 use super::{
 	bridge::Bridge,
-	machine::{GuestStop, Machine, Spec},
+	machine::{GuestStop, Machine, Share, Spec},
 	net,
 };
 use crate::{
@@ -73,6 +73,9 @@ struct Args {
 	/// Directory that `snapshot` writes named snapshots into
 	#[arg(long)]
 	snapshot_root:   Option<PathBuf>,
+	/// Share a host directory with the guest: `tag:dir[:ro]` (repeatable)
+	#[arg(long = "volume", value_parser = parse_share)]
+	volumes:         Vec<Share>,
 	/// Resume from this snapshot instead of booting
 	#[arg(long)]
 	restore:         Option<PathBuf>,
@@ -88,6 +91,18 @@ struct Args {
 	/// Log filter
 	#[arg(long, default_value = "info")]
 	log_level:       String,
+}
+
+fn parse_share(value: &str) -> std::result::Result<Share, String> {
+	let (value, read_only) = value
+		.strip_suffix(":ro")
+		.map_or((value, false), |value| (value, true));
+	match value.split_once(':') {
+		Some((tag, dir)) if !tag.is_empty() && dir.starts_with('/') => {
+			Ok(Share { tag: tag.to_owned(), dir: dir.into(), read_only })
+		},
+		_ => Err("expected tag:/absolute/dir[:ro]".to_owned()),
+	}
 }
 
 /// Boots or resumes one macOS guest and serves it until it ends.
@@ -157,6 +172,7 @@ fn serve(args: &Args, control: ControlServer, agent: &AgentSocket) -> Result<Vmm
 		identity: &args.identity,
 		mac:      args.mac,
 		net:      wire,
+		shares:   &args.volumes,
 	})?);
 	if let Some(dir) = &args.restore {
 		machine.restore(&dir.join(STATE_FILE))?;

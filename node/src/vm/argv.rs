@@ -12,6 +12,16 @@ pub(super) struct VmSockets<'a> {
 	pub agent: &'a Path,
 }
 
+/// `--volume` value sharing `dir` under `tag`.
+fn volume(tag: &str, dir: &Path, read_only: bool) -> OsString {
+	let mut value = OsString::from(format!("{tag}:"));
+	value.push(dir);
+	if read_only {
+		value.push(":ro");
+	}
+	value
+}
+
 /// Arguments of a macOS guest. Its network is always the user-mode NAT.
 fn macos_argv(spec: &VmSpec, guest: &MacosBoot, sockets: &VmSockets<'_>) -> Vec<OsString> {
 	let mut args: Vec<OsString> = vec!["--macos-guest".into()];
@@ -26,6 +36,13 @@ fn macos_argv(spec: &VmSpec, guest: &MacosBoot, sockets: &VmSockets<'_>) -> Vec<
 	flag("--agent-sock", sockets.agent.into());
 	if let Some(root) = &spec.snapshot_root {
 		flag("--snapshot-root", root.into());
+	}
+	for share in &spec.shares {
+		let (tag, dir, read_only) = match share {
+			FsShare::ReadOnly { tag, dir } => (tag, dir, true),
+			FsShare::Volume { tag, dir, read_only } => (tag, dir, *read_only),
+		};
+		flag("--volume", volume(tag, dir, read_only));
 	}
 	if let Some(state) = &guest.restore {
 		flag("--restore", state.into());
@@ -107,12 +124,7 @@ pub(super) fn vmm_argv(
 				flag("--fs-dir", Some(dir.into()));
 			},
 			FsShare::Volume { tag, dir, read_only } => {
-				let mut value = OsString::from(format!("{tag}:"));
-				value.push(dir);
-				if *read_only {
-					value.push(":ro");
-				}
-				flag("--volume", Some(value));
+				flag("--volume", Some(volume(tag, dir, *read_only)));
 			},
 		}
 	}
@@ -313,18 +325,16 @@ mod tests {
 			identity: "/s/identity.json".into(),
 			restore:  None,
 		};
-		let spec = VmSpec {
-			disk: None,
-			shares: Vec::new(),
-			net: VmNet::User,
-			..spec(Boot::Macos(guest.clone()))
-		};
+		let spec = VmSpec { disk: None, net: VmNet::User, ..spec(Boot::Macos(guest.clone())) };
 		let args = render(&spec, VmmIsolation::Default);
 		assert_eq!(args[0], "--macos-guest");
 		assert_eq!(value_of(&args, "--disk"), ["/s/disk.img"]);
 		assert_eq!(value_of(&args, "--mem"), ["512"]);
 		assert_eq!(value_of(&args, "--user-net-policy"), ["/s/policy.json"]);
-		for linux in ["--kernel", "--rootfs", "--net", "--rng", "--no-sandbox", "--restore"] {
+		assert_eq!(value_of(&args, "--volume"), ["ctx:/ctx:ro", "v0:/vol/a", "v1:/vol/b:ro"]);
+		for linux in
+			["--kernel", "--rootfs", "--net", "--rng", "--no-sandbox", "--restore", "--fs-tag"]
+		{
 			assert!(!args.iter().any(|arg| arg == linux), "{linux} in {args:?}");
 		}
 
