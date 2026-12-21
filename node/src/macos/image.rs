@@ -6,7 +6,7 @@
 
 use std::{
 	fs, io,
-	os::unix::fs::{MetadataExt, PermissionsExt, chown},
+	os::unix::fs::{MetadataExt, PermissionsExt, chown, fchown},
 	path::{Path, PathBuf},
 	process::{Command, Stdio},
 };
@@ -188,13 +188,8 @@ fn install_agent(disk: &Path, mount: &Path, agent: &[u8], user: &str) -> anyhow:
 		for (path, bytes, mode) in
 			[(AGENT_PATH, agent, 0o755), (AGENT_SERVICE_PATH, AGENT_SERVICE, 0o644)]
 		{
-			let path = mount.join(path.trim_start_matches('/'));
-			if let Some(parent) = path.parent() {
-				fs::create_dir_all(parent)?;
-			}
-			fs::write(&path, bytes)?;
-			chown(&path, Some(0), Some(0))?;
-			fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+			install_file(mount, path, bytes, mode, (0, 0))
+				.with_context(|| format!("installing {path} on the image"))?;
 		}
 		Ok(())
 	})();
@@ -203,6 +198,47 @@ fn install_agent(disk: &Path, mount: &Path, agent: &[u8], user: &str) -> anyhow:
 	unmounted?;
 	attached.detach()?;
 	fs::remove_dir(mount)?;
+	Ok(())
+}
+
+/// Writes `bytes` as the new file `path` of the volume mounted at `mount`,
+/// with this mode and `(uid, gid)`.
+///
+/// The volume's content is not trusted and this runs as the Mac's root, so no
+/// symbolic link is followed: an absolute one leads onto the Mac's own disk.
+fn install_file(
+	mount: &Path,
+	path: &str,
+	bytes: &[u8],
+	mode: u32,
+	(uid, gid): (u32, u32),
+) -> anyhow::Result<()> {
+	let (dirs, name) = path
+		.trim_start_matches('/')
+		.rsplit_once('/')
+		.context("the path has no directory")?;
+	let mut at = mount.to_owned();
+	for dir in dirs.split('/') {
+		at.push(dir);
+		match fs::symlink_metadata(&at) {
+			Ok(meta) => ensure!(meta.is_dir(), "{} is not a real directory", at.display()),
+			Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&at)?,
+			Err(e) => return Err(e.into()),
+		}
+	}
+	at.push(name);
+	// Removes a link itself, never what it points to.
+	match fs::remove_file(&at) {
+		Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+		_ => {},
+	}
+	let mut file = fs::OpenOptions::new()
+		.write(true)
+		.create_new(true)
+		.open(&at)?;
+	io::Write::write_all(&mut file, bytes)?;
+	fchown(&file, Some(uid), Some(gid))?;
+	file.set_permissions(fs::Permissions::from_mode(mode))?;
 	Ok(())
 }
 
@@ -324,6 +360,35 @@ mod tests {
 		for name in ["", "..", ".hidden", "a/b", "../x", "a b", &"x".repeat(65)] {
 			assert!(!is_valid_name(name), "{name}");
 		}
+	}
+
+	#[test]
+	fn a_link_planted_in_the_image_never_redirects_a_write() {
+		let dir = tempfile::tempdir().unwrap();
+		let (volume, host) = (dir.path().join("volume"), dir.path().join("host"));
+		fs::create_dir_all(volume.join("usr/local")).unwrap();
+		fs::create_dir_all(&host).unwrap();
+		fs::write(host.join("agent"), b"host file").unwrap();
+		let meta = fs::metadata(dir.path()).unwrap();
+		let owner = (meta.uid(), meta.gid());
+		let install = || install_file(&volume, "/usr/local/libexec/agent", b"new", 0o755, owner);
+
+		// A linked directory is refused.
+		let libexec = volume.join("usr/local/libexec");
+		std::os::unix::fs::symlink(&host, &libexec).unwrap();
+		install().unwrap_err();
+		assert_eq!(fs::read(host.join("agent")).unwrap(), b"host file");
+
+		// A linked file is replaced, not written through.
+		fs::remove_file(&libexec).unwrap();
+		fs::create_dir(&libexec).unwrap();
+		std::os::unix::fs::symlink(host.join("agent"), libexec.join("agent")).unwrap();
+		install().unwrap();
+		assert_eq!(fs::read(host.join("agent")).unwrap(), b"host file");
+		let installed = fs::symlink_metadata(libexec.join("agent")).unwrap();
+		assert!(installed.is_file());
+		assert_eq!(installed.permissions().mode() & 0o7777, 0o755);
+		assert_eq!(fs::read(libexec.join("agent")).unwrap(), b"new");
 	}
 
 	#[test]

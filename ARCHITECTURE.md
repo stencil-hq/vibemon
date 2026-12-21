@@ -1415,7 +1415,9 @@ flag nothing is mapped there.
 `vmon vmm --macos-guest` runs one macOS guest on Apple's
 Virtualization.framework (Apple Silicon hosts). HVF cannot boot macOS: it needs
 Apple's platform device model, which only the framework provides.
-`node/tests/macos_vm.rs` drives all of this on a real guest.
+`node/tests/macos_vm.rs` drives it on a real guest. Not verified yet: saving
+and restoring a guest's memory, because the test Mac's screen was locked (see
+the host requirements below).
 
 - **Process contract**: same as the Linux VMM: control socket, `agent.sock`
   with the `SYNC` readiness rule, `status.json`, exit reasons,

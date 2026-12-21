@@ -113,18 +113,37 @@ fn vsock_listen(port: u32) -> io::Result<OwnedFd> {
 	Ok(socket)
 }
 
+/// The next connection from the host. The channel runs commands as root, so a
+/// process of the guest itself must never get it.
 fn vsock_accept(listener: &OwnedFd) -> io::Result<UnixStream> {
-	// SAFETY: `listener` is a listening socket; the peer address is not wanted.
-	let fd =
-		unsafe { libc::accept(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut()) };
-	if fd < 0 {
-		return Err(io::Error::last_os_error());
+	loop {
+		// SAFETY: plain data; zero is a valid value.
+		let mut peer: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
+		let mut len = size_of::<libc::sockaddr_vm>() as libc::socklen_t;
+		// SAFETY: `listener` is a listening socket, and `peer` is writable for
+		// the `len` bytes given.
+		let fd = unsafe {
+			libc::accept(listener.as_raw_fd(), std::ptr::from_mut(&mut peer).cast(), &mut len)
+		};
+		if fd < 0 {
+			return Err(io::Error::last_os_error());
+		}
+		// SAFETY: a freshly accepted fd we own.
+		let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+		// Copied out: the struct is packed.
+		let cid = peer.svm_cid;
+		if cid != libc::VMADDR_CID_HOST {
+			logging::emit(
+				Level::Warn,
+				"refused an agent connection from inside the guest",
+				json!({"cid": cid}),
+			);
+			continue;
+		}
+		set_cloexec(&fd)?;
+		// `UnixStream` only reads, writes, and shuts down, on any stream socket.
+		return Ok(UnixStream::from(fd));
 	}
-	// SAFETY: a freshly accepted fd we own.
-	let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-	set_cloexec(&fd)?;
-	// `UnixStream` only reads, writes, and shuts down, on any stream socket.
-	Ok(UnixStream::from(fd))
 }
 
 /// A random (version 4) UUID.

@@ -75,6 +75,52 @@ async fn sh(vm: &Vm, script: &str) -> (i32, String) {
 	(code, String::from_utf8_lossy(&stdout).trim().to_owned())
 }
 
+/// Connects to the agent's vsock port from inside the guest, by every address
+/// that could mean this guest, and exits 1 if the agent ever answers. Without
+/// arguments it prints the guest's own address, which only root may ask for;
+/// the attempts get it as their argument.
+const HIJACK: &str = r#"
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/vsock.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+	unsigned own = 0;
+	int answered = 0;
+	if (argc < 2) {
+		int device = open("/dev/vsock", O_RDONLY);
+		if (device < 0 || ioctl(device, IOCTL_VM_SOCKETS_GET_LOCAL_CID, &own)) return 2;
+		printf("%u\n", own);
+		return 0;
+	}
+	unsigned cids[] = { atoi(argv[1]), 1, VMADDR_CID_HOST };
+	alarm(60);
+	for (int i = 0; i < 3; i++) {
+		struct sockaddr_vm to;
+		struct timeval wait = { 5, 0 };
+		char reply[9];
+		int s = socket(AF_VSOCK, SOCK_STREAM, 0);
+		memset(&to, 0, sizeof to);
+		to.svm_len = sizeof to;
+		to.svm_family = AF_VSOCK;
+		to.svm_port = 4904;
+		to.svm_cid = cids[i];
+		setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
+		int connected = connect(s, (struct sockaddr *)&to, sizeof to) == 0;
+		long got = connected ? read(s, reply, sizeof reply) : -1;
+		printf("cid %u: connected %d, read %ld; ", cids[i], connected, got);
+		if (got > 0) answered = 1;
+		close(s);
+	}
+	return answered;
+}
+"#;
+
 /// Whether the guest gets any HTTP answer from `url`.
 async fn reaches(vm: &Vm, url: &str) -> bool {
 	sh(vm, &format!("/usr/bin/curl -sS -m 15 -o /dev/null {url}"))
@@ -322,6 +368,19 @@ async fn macos_template_and_sandbox_lifecycle() {
 		let script = script.replace("USER", user);
 		assert_eq!(sh(&vm, &script).await, (0, want), "{script}");
 	}
+
+	// --- An unprivileged process of the guest cannot take over the agent. ---
+	vm.agent()
+		.fs_write("/tmp/hijack.c", 0o644, HIJACK.as_bytes())
+		.await
+		.unwrap();
+	assert_eq!(sh(&vm, "cc -o /tmp/hijack /tmp/hijack.c").await.0, 0, "the image has no compiler");
+	let (code, own) = sh(&vm, "/tmp/hijack").await;
+	assert_eq!(code, 0, "the guest has no vsock address");
+	let (code, tried) = sh(&vm, &format!("sudo -u {user} /tmp/hijack {own}")).await;
+	eprintln!("agent port from inside the guest: {tried}");
+	assert_eq!(code, 0, "the agent answered a process of its own guest");
+	assert_eq!(sh(&vm, "true").await.0, 0, "the attempts cut off the host's channel");
 
 	// A second guest does not fit; the error lets the driver look elsewhere.
 	let second = CreateSandbox { sandbox_id: "imacostestsandbox0002".into(), ..request.clone() };
