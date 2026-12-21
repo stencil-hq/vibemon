@@ -4,10 +4,7 @@
 //! user/workdir, sandbox identity, CA bundle, volume mounts, and CPU target
 //! (newest timestamp wins).
 
-use std::{
-	collections::BTreeMap, ffi::CString, io, net::SocketAddr, os::unix::ffi::OsStrExt, path::Path,
-	sync::Arc, time::Instant,
-};
+use std::{collections::BTreeMap, io, net::SocketAddr, path::Path, sync::Arc, time::Instant};
 
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::Deserialize;
@@ -19,13 +16,17 @@ use super::{
 	time,
 };
 
-/// System trust-store bundles a CA is appended to (those that exist).
-const CA_BUNDLES: [&str; 4] = [
-	"/etc/ssl/certs/ca-certificates.crt",
-	"/etc/pki/tls/certs/ca-bundle.crt",
-	"/etc/ssl/cert.pem",
-	"/etc/ssl/ca-bundle.pem",
-];
+#[cfg_attr(target_os = "linux", path = "init/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "init/macos.rs")]
+mod os;
+
+/// What a volume is mounted from.
+pub enum VolumeSource<'a> {
+	/// virtio-fs tag (vmon).
+	VirtioFs(&'a str),
+	/// `host:/export`, `NFSv3` over TCP (upstream E2B).
+	Nfs(&'a str),
+}
 
 /// A volume to mount before workloads run. `tag` = `virtio-fs` (vmon);
 /// `nfs_target` = `host:/export` `NFSv3` over TCP (upstream E2B).
@@ -155,10 +156,7 @@ pub async fn handle(
 	// SAFETY: sysconf is always safe.
 	let online = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
 	h.insert("x-envd-cpus", HeaderValue::from(online));
-	if let Some((total, ..)) = std::fs::read_to_string("/proc/meminfo")
-		.ok()
-		.and_then(|m| super::metrics::parse_meminfo(&m))
-	{
+	if let Some(total) = super::metrics::mem_total() {
 		h.insert("x-envd-memory", HeaderValue::from(total));
 	}
 	if host_ns.is_some() {
@@ -192,8 +190,11 @@ async fn apply(
 		.await
 		.map_err(|e| e.to_string())??;
 	}
-	if let Some(bundle) = req.ca_bundle.as_deref().filter(|b| !b.trim().is_empty()) {
-		install_ca(bundle).map_err(|e| format!("install CA bundle: {e}"))?;
+	if let Some(bundle) = req.ca_bundle.filter(|b| !b.trim().is_empty()) {
+		tokio::task::spawn_blocking(move || install_ca(&bundle))
+			.await
+			.map_err(|e| e.to_string())?
+			.map_err(|e| format!("install CA bundle: {e}"))?;
 	}
 	if let Some(ip) = req.hyperloop_ip.as_deref().filter(|ip| !ip.is_empty()) {
 		let _ = set_events_host(ip);
@@ -228,7 +229,7 @@ async fn apply(
 		*state.cpu_target.lock() = (target, 0);
 		let st = state.clone();
 		tokio::task::spawn_blocking(move || {
-			let attempts = hotplug_cpus(target);
+			let attempts = os::hotplug_cpus(target);
 			let mut t = st.cpu_target.lock();
 			if t.0 == target {
 				t.1 = attempts;
@@ -238,51 +239,29 @@ async fn apply(
 	Ok(())
 }
 
-/// Bring CPUs `0..target` online and the rest offline (best effort);
-/// returns the number of sysfs writes attempted.
-fn hotplug_cpus(target: u32) -> u32 {
-	let mut attempts = 0;
-	let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") else {
-		return 0;
-	};
-	for e in entries.filter_map(Result::ok) {
-		let name = e.file_name();
-		let Some(n) = name
-			.to_str()
-			.and_then(|s| s.strip_prefix("cpu"))
-			.and_then(|s| s.parse::<u32>().ok())
-		else {
-			continue;
-		};
-		let online = e.path().join("online");
-		if n == 0 || !online.exists() {
-			continue;
-		}
-		let want = if n < target { "1" } else { "0" };
-		if std::fs::read_to_string(&online).is_ok_and(|v| v.trim() == want) {
-			continue;
-		}
-		attempts += 1;
-		let _ = std::fs::write(&online, want);
-	}
-	attempts
-}
-
-/// Append `bundle` to every existing trust-store file (creating the Debian
-/// path when none exists); idempotent.
+/// Trust `bundle`: add it to the system's trust store where that is not a file
+/// (the macOS keychain), then append it to every existing trust-store file
+/// (creating the first when none exists); idempotent.
 fn install_ca(bundle: &str) -> io::Result<()> {
 	let mut pem = bundle.trim().to_owned();
 	pem.push('\n');
-	let existing: Vec<&str> = CA_BUNDLES
+	let existing: Vec<&str> = os::CA_BUNDLES
 		.iter()
 		.copied()
 		.filter(|p| Path::new(p).exists())
 		.collect();
 	let targets = if existing.is_empty() {
-		vec![CA_BUNDLES[0]]
+		vec![os::CA_BUNDLES[0]]
 	} else {
 		existing
 	};
+	// The files record a bundle only once the store took it.
+	if targets
+		.iter()
+		.any(|target| !std::fs::read_to_string(target).is_ok_and(|text| text.contains(pem.trim())))
+	{
+		os::trust_ca(&pem)?;
+	}
 	for target in targets {
 		let path = Path::new(target);
 		let current = std::fs::read_to_string(path).unwrap_or_default();
@@ -321,46 +300,22 @@ fn set_events_host(ip: &str) -> io::Result<()> {
 	std::fs::write("/etc/hosts", out)
 }
 
-fn is_mounted(path: &str) -> bool {
-	std::fs::read_to_string("/proc/self/mountinfo")
-		.is_ok_and(|m| m.lines().any(|l| l.split_whitespace().nth(4) == Some(path)))
-}
-
 fn mount_volume(tag: Option<&str>, nfs_target: Option<&str>, path: &str) -> Result<(), String> {
 	if !path.starts_with('/') {
 		return Err(format!("volume mount path must be absolute: {path}"));
 	}
-	if is_mounted(path) {
+	if os::is_mounted(path) {
 		return Ok(());
 	}
 	std::fs::create_dir_all(path).map_err(|e| format!("create {path}: {e}"))?;
-	let (source, fstype, data) = match (tag, nfs_target) {
-		(Some(tag), _) => (tag.to_owned(), "virtiofs", String::new()),
-		(None, Some(target)) => {
-			let host = target.split_once(':').map_or(target, |(h, _)| h);
-			(
-				target.to_owned(),
-				"nfs",
-				format!("vers=3,proto=tcp,nolock,mountproto=tcp,addr={host},mountaddr={host}"),
-			)
-		},
+	let source = match (tag, nfs_target) {
+		(Some(tag), _) => VolumeSource::VirtioFs(tag),
+		(None, Some(target)) => VolumeSource::Nfs(target),
 		(None, None) => {
 			return Err(format!("volume mount for {path} has neither tag nor nfs_target"));
 		},
 	};
-	let c = |s: &str| CString::new(s).map_err(|_| format!("invalid mount argument: {s:?}"));
-	let (src, dst, ty, dat) = (
-		c(&source)?,
-		CString::new(Path::new(path).as_os_str().as_bytes()).map_err(|_| "bad path".to_owned())?,
-		c(fstype)?,
-		c(&data)?,
-	);
-	// SAFETY: all arguments are valid NUL-terminated strings.
-	let rc = unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), ty.as_ptr(), 0, dat.as_ptr().cast()) };
-	if rc != 0 {
-		return Err(format!("mount {source} ({fstype}) at {path}: {}", io::Error::last_os_error()));
-	}
-	Ok(())
+	os::mount(source, path)
 }
 
 #[cfg(test)]

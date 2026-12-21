@@ -13,9 +13,7 @@ use super::{
 	users::{self, User},
 	watch::Registry as Watchers,
 };
-
-/// Directory holding the `.E2B_*` identity files.
-pub const RUN_DIR: &str = "/run/e2b";
+pub use crate::os::RUN_DIR;
 
 /// Values `/init` sets and later requests consume.
 #[derive(Debug, Default)]
@@ -125,7 +123,7 @@ impl EnvdState {
 	}
 }
 
-/// Write `/run/e2b/<name>` (best effort: identity files are informational).
+/// Write `<RUN_DIR>/<name>` (best effort: identity files are informational).
 pub fn write_run_file(name: &str, value: &str) {
 	let dir = Path::new(RUN_DIR);
 	if std::fs::create_dir_all(dir).is_ok() {

@@ -5,6 +5,10 @@
 
 use std::net::{IpAddr, SocketAddr};
 
+#[cfg_attr(target_os = "linux", path = "auth/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "auth/macos.rs")]
+mod os;
+
 use base64::Engine;
 use http::{HeaderMap, Method};
 use sha2::{Digest, Sha256};
@@ -151,61 +155,14 @@ pub fn basic_auth_user(headers: &HeaderMap) -> Result<Option<String>, String> {
 }
 
 /// True when `peer` is a loopback connection whose socket (the client end)
-/// is owned by uid 0 — the agent's GC4 tunnel or an in-guest root process.
-/// Looked up in `/proc/net/tcp{,6}` by matching the 4-tuple.
+/// is owned by root: the agent's GC4 tunnel or, on Linux, any in-guest root
+/// process. A macOS guest recognizes the tunnel only.
 pub fn peer_is_local_root(peer: SocketAddr, local: SocketAddr) -> bool {
-	if !peer.ip().is_loopback() && !is_mapped_loopback(peer.ip()) {
-		return false;
-	}
-	["/proc/net/tcp", "/proc/net/tcp6"].iter().any(|table| {
-		std::fs::read_to_string(table).is_ok_and(|text| socket_uid(&text, peer, local) == Some(0))
-	})
+	(peer.ip().is_loopback() || is_mapped_loopback(peer.ip())) && os::root_owns(peer, local)
 }
 
 fn is_mapped_loopback(ip: IpAddr) -> bool {
 	matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()))
-}
-
-/// uid of the socket in a `/proc/net/tcp*` table whose local address is
-/// `owner_side` and remote address is `other_side`.
-fn socket_uid(table: &str, owner_side: SocketAddr, other_side: SocketAddr) -> Option<u32> {
-	table.lines().skip(1).find_map(|line| {
-		let cols: Vec<&str> = line.split_whitespace().collect();
-		if cols.len() < 8 {
-			return None;
-		}
-		let local = parse_proc_addr(cols[1])?;
-		let remote = parse_proc_addr(cols[2])?;
-		(same_endpoint(local, owner_side) && same_endpoint(remote, other_side))
-			.then(|| cols[7].parse().ok())?
-	})
-}
-
-fn same_endpoint(a: SocketAddr, b: SocketAddr) -> bool {
-	let canon = |ip: IpAddr| match ip {
-		IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-		v4 @ IpAddr::V4(_) => v4,
-	};
-	a.port() == b.port() && canon(a.ip()) == canon(b.ip())
-}
-
-/// Parse `0100007F:C35F` / 32-hex-digit IPv6 forms (host-endian u32 words).
-fn parse_proc_addr(s: &str) -> Option<SocketAddr> {
-	let (ip_hex, port_hex) = s.split_once(':')?;
-	let port = u16::from_str_radix(port_hex, 16).ok()?;
-	let ip = match ip_hex.len() {
-		8 => IpAddr::V4(u32::from_str_radix(ip_hex, 16).ok()?.to_ne_bytes().into()),
-		32 => {
-			let mut bytes = [0u8; 16];
-			for (i, chunk) in bytes.chunks_mut(4).enumerate() {
-				let word = u32::from_str_radix(ip_hex.get(i * 8..i * 8 + 8)?, 16).ok()?;
-				chunk.copy_from_slice(&word.to_ne_bytes());
-			}
-			IpAddr::V6(bytes.into())
-		},
-		_ => return None,
-	};
-	Some(SocketAddr::new(ip, port))
 }
 
 #[cfg(test)]
@@ -309,20 +266,5 @@ mod tests {
 		);
 		assert_eq!(basic_auth_user(&headers(&[("authorization", "Bearer abc")])).unwrap(), None);
 		assert!(basic_auth_user(&headers(&[("authorization", "Basic !!!")])).is_err());
-	}
-
-	#[test]
-	fn proc_net_tcp_lookup() {
-		let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   \
-		             uid  timeout inode\n0: 0100007F:C35F 0100007F:9C40 01 00000000:00000000 \
-		             00:00000000 00000000  1000        0 1 1\n1: 0100007F:9C40 0100007F:C35F 01 \
-		             00000000:00000000 00:00000000 00000000     0        0 2 1\n";
-		let envd: SocketAddr = "127.0.0.1:50015".parse().unwrap();
-		let client: SocketAddr = "127.0.0.1:40000".parse().unwrap();
-		// The client's socket (local=client, remote=envd) is owned by uid 0.
-		assert_eq!(socket_uid(table, client, envd), Some(0));
-		assert_eq!(socket_uid(table, envd, client), Some(1000));
-		assert_eq!(socket_uid(table, "127.0.0.1:1".parse().unwrap(), envd), None);
-		assert!(!peer_is_local_root("10.0.0.2:5".parse().unwrap(), envd));
 	}
 }

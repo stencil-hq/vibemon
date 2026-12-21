@@ -3465,6 +3465,7 @@ version = "0.4.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "core-foundation-sys",
  "flate2",
  "futures",
  "http",

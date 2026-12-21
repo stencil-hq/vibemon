@@ -34,8 +34,6 @@ use super::{
 	watch,
 };
 
-/// Default `PATH` for spawned processes when the agent provides none.
-const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// Body limit for unary RPCs and small JSON endpoints.
 const MAX_UNARY_BODY: usize = connect::MAX_MESSAGE_BYTES;
 /// `Accept-Post` (RFC 9110 §15.5.16 suggests it for 415 responses).
@@ -117,7 +115,7 @@ pub(super) fn build_state(config: &EnvdConfig) -> Arc<EnvdState> {
 		.iter()
 		.rev()
 		.find(|(k, _)| k == "PATH")
-		.map_or_else(|| DEFAULT_PATH.to_owned(), |(_, v)| v.clone());
+		.map_or_else(|| crate::os::DEFAULT_PATH.to_owned(), |(_, v)| v.clone());
 	let template_env = config
 		.env
 		.iter()
@@ -217,16 +215,8 @@ pub fn run_standalone(args: &[String]) -> std::io::Result<()> {
 		})?;
 	}
 	// The standalone server must reap orphans of the processes it spawns.
-	// SAFETY: prctl(PR_SET_CHILD_SUBREAPER) only changes this process's flag.
-	unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
-	let handle = spawn(config)?;
-	std::thread::spawn(|| {
-		loop {
-			std::thread::sleep(Duration::from_millis(200));
-			crate::reaper::reap_untracked();
-		}
-	});
-	handle.join();
+	crate::os::adopt_orphans();
+	spawn(config)?.join();
 	Ok(())
 }
 

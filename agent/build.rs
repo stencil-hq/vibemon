@@ -1,7 +1,7 @@
 //! Generates Rust types (prost) and canonical proto3 JSON impls (pbjson) for
 //! the vendored E2B envd protos, consumed by `src/envd/pb.rs`. Uses protox, so
-//! no `protoc` is needed. A no-op unless the target OS is Linux (the envd
-//! server only exists in the guest build).
+//! no `protoc` is needed. A no-op unless the target OS is Linux or macOS (the
+//! systems the envd server is built for).
 
 use std::env;
 
@@ -10,7 +10,7 @@ const PROTOS: [&str; 2] = ["process/process.proto", "filesystem/filesystem.proto
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
 	println!("cargo:rerun-if-changed=build.rs");
-	if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+	if !matches!(env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("linux" | "macos")) {
 		return Ok(());
 	}
 	for proto in PROTOS {
