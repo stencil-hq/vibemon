@@ -1138,7 +1138,7 @@ fn parse_env_u32(name: &str) -> Result<Option<u32>> {
 	}
 }
 
-fn parse_mac(s: &str) -> Result<[u8; 6]> {
+pub fn parse_mac(s: &str) -> Result<[u8; 6]> {
 	let parts: Vec<&str> = s.split(':').collect();
 	if parts.len() != 6 {
 		bail!("invalid MAC {s} (expected aa:bb:cc:dd:ee:ff)");
@@ -1234,7 +1234,7 @@ fn parse_boot_mode(s: &str) -> Result<BootMode> {
 	}
 }
 
-fn parse_log_format(s: &str) -> Result<LogFormat> {
+pub fn parse_log_format(s: &str) -> Result<LogFormat> {
 	match s {
 		"text" => Ok(LogFormat::Text),
 		"json" => Ok(LogFormat::Json),

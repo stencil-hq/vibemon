@@ -1408,6 +1408,38 @@ flag nothing is mapped there.
   `ovnfs.reply_wait_ns` (request sent to first reply byte) and
   `ovnfs.spin_hits` (replies that arrived while polling).
 
+### 8.10 macOS guests (`vmm::vz`)
+
+`vmon vmm --macos-guest` runs one macOS guest on Apple's
+Virtualization.framework (Apple Silicon hosts). HVF cannot boot macOS: it needs
+Apple's platform device model, which only the framework provides. Status: the
+engine exists; the node does not launch it yet, and the guest agent has no
+macOS build.
+
+- **Process contract**: same as the Linux VMM: control socket, `agent.sock`
+  with the `SYNC` readiness rule, `status.json`, exit reasons,
+  `--user-net-policy` and `set_net_policy`. `snapshot` with a `base`,
+  `disk_snapshot` and `rearm_owner_lease` are refused with `bad_request`.
+- **Inputs**: `--disk` (raw image), `--aux` (the framework's auxiliary
+  storage), `--identity` (JSON `{hardwareModel, machineId}`, base64) and
+  `--mac`. The hardware model belongs to the installed disk. A missing
+  `machineId` is created and saved before the first boot, so every guest gets
+  its own.
+- **Agent channel**: the guest agent listens on vsock port 4904
+  (`proto::AGENT_VSOCK_PORT`) and the VMM connects, again whenever the stream
+  ends. Host clients see the same single-client channel as on Linux.
+- **Network**: the NIC is a datagram socket pair whose host end feeds
+  `UserNet`, so the user-mode NAT and egress filter of §8.4 apply unchanged.
+- **Saved state**: `snapshot` writes `net.state`, then `state.vzvmsave` (its
+  presence marks the snapshot complete); `--restore DIR` resumes it. The state
+  opens only on the Mac and user account that wrote it, with the same disk,
+  identity, MAC and sizes: no forks, no migration, no remote paging.
+- **Host requirements**: the binary needs the
+  `com.apple.security.virtualization` entitlement (`hvf.entitlements`). The
+  user must be logged in on the Mac; saving also needs that session's screen
+  unlocked, because macOS withholds the encryption key otherwise. Apple allows
+  two running macOS guests per Mac.
+
 ### 8.7 Metrics and logs
 
 - Every 5 s per running sandbox: envd `GET /metrics` via tunnel →
