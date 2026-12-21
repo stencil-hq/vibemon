@@ -66,6 +66,10 @@ pub struct FakeNode {
 	deleted_artifacts: Vec<String>,
 	/// The next this many creates fail like a node out of disk.
 	fail_creates:      u32,
+	/// The next this many creates are refused as `busy` (no free macOS slot).
+	busy_creates:      u32,
+	/// Pauses that save memory fail, as on a Mac with a locked screen.
+	fail_memory_pause: bool,
 	/// The next this many snapshots fail like a node out of disk.
 	fail_snapshots:    u32,
 	/// How long a create takes (a booting VM).
@@ -110,6 +114,11 @@ async fn fake_create(State(node): State<Shared>, Json(req): Json<CreateSandbox>)
 	if node.fail_creates > 0 {
 		node.fail_creates -= 1;
 		return disk_full(&format!("vm {} failed to start", req.sandbox_id));
+	}
+	if node.busy_creates > 0 {
+		node.busy_creates -= 1;
+		let body = ErrorBody { code: "busy".into(), message: "no free macOS slot".into() };
+		return (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
 	}
 	let info = info(&req);
 	node.sandboxes.insert(req.sandbox_id.clone(), info.clone());
@@ -164,6 +173,9 @@ async fn fake_pause(
 ) -> Result<Json<SandboxInfo>, StatusCode> {
 	let mut node = node.lock();
 	node.pauses.push((id.clone(), req.memory));
+	if req.memory && node.fail_memory_pause {
+		return Err(StatusCode::INTERNAL_SERVER_ERROR);
+	}
 	if req.handover {
 		node.migration.handovers.push(id.clone());
 	}
@@ -698,6 +710,26 @@ async fn create_timeout_autopause_connect_kill_and_admission_limit() {
 	h.finish().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_pause_that_cannot_save_memory_pauses_without_it() {
+	let h = harness().await;
+	h.fake.lock().fail_memory_pause = true;
+	let body = json!({"templateID": "my-tpl", "timeout": 1, "autoPause": true});
+	let (status, created, _) = h.api.call("POST", "/v2/sandboxes", Some(body)).await;
+	assert_eq!(status, StatusCode::CREATED, "{created}");
+	let id = created["sandboxID"].as_str().unwrap().to_owned();
+	eventually("route removed", || async { get_route(&h.cluster.kv, &id).await.unwrap().is_none() })
+		.await;
+	{
+		let fake = h.fake.lock();
+		assert_eq!(fake.pauses, [(id.clone(), true), (id.clone(), false)]);
+		assert!(fake.kills.is_empty(), "{:?}", fake.kills);
+	}
+	let (_, detail, _) = h.api.call("GET", &format!("/sandboxes/{id}"), None).await;
+	assert_eq!(detail["state"], "paused");
+	h.finish().await;
+}
+
 /// Regression: a resume whose reply was lost (timeout) while the node did
 /// resume must keep the sandbox — dropping its route made the reconciler kill
 /// the VM and delete the paused state.
@@ -815,6 +847,14 @@ async fn failed_creates_and_forks_release_capacity_and_fork_builds_are_reclaimed
 	assert_eq!(h.admitted().await, 0);
 	let routes = list_routes(kv).await.unwrap();
 	assert!(routes.is_empty(), "unexpected routes: {routes:?}");
+
+	// A node that answers `busy` is skipped; with no other node that is a lack
+	// of capacity, not a failed create.
+	h.fake.lock().busy_creates = 1;
+	let (status, refused) = h.create().await;
+	assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+	assert_eq!(refused["error_code"], "sandbox_capacity_unavailable");
+	assert_eq!(h.admitted().await, 0);
 
 	let (status, source) = h.create().await;
 	assert_eq!(status, StatusCode::CREATED, "{source}");

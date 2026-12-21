@@ -69,12 +69,18 @@ from e2b import Template
 
 VERSION = "2.338.2"  # an actions/runner release
 RUNNER = f"https://github.com/actions/runner/releases/download/v{VERSION}/actions-runner-osx-arm64-{VERSION}.tar.gz"
+# `actions/setup-python`'s macOS builds only run from this directory.
+TOOL_CACHE = "/Users/runner/hostedtoolcache"
 
 template = (
     Template()
     .from_image("macos:xcode")  # your image
     .run_cmd(f'mkdir -p "$HOME/actions-runner" && curl -fsSL {RUNNER} | tar -xz -C "$HOME/actions-runner"')
-    .run_cmd('echo VMON_CI=1 > "$HOME/actions-runner/.env"')
+    .run_cmd(f'sudo install -d -o "$(id -un)" {TOOL_CACHE}')
+    # ImageOS names your image's macOS release: macos15, macos26, ...
+    .run_cmd('printf "%s\\n" VMON_CI=1 LANG=en_US.UTF-8 ImageOS=macos15 '
+             f'AGENT_TOOLSDIRECTORY={TOOL_CACHE} RUNNER_TOOL_CACHE={TOOL_CACHE} '
+             '> "$HOME/actions-runner/.env"')
 )
 Template.build(template, "ci-macos", cpu_count=4, memory_mb=8192)
 ```

@@ -205,6 +205,17 @@ pub async fn create(state: &AppState, team: &Team, spec: CreateSpec) -> ApiResul
 	let policy = egress_policy(&spec.network.egress(spec.allow_internet_access))?;
 	let ingress = spec.network.ingress()?;
 	let (volume_mounts, volume_node) = resolve_mounts(state, team, &spec.volume_mounts).await?;
+	if !artifact.guest_os.is_linux() {
+		let unsupported = [
+			(volume_mounts.iter().any(|m| !m.object_store), "node-local volumes"),
+			(volume_mounts.iter().any(|m| m.object_store), "object-store volumes"),
+			(!spec.s3_mounts.is_empty(), "vmonS3Mounts"),
+			(gpus > 0, "GPUs"),
+		];
+		if let Some((_, feature)) = unsupported.iter().find(|(used, _)| *used) {
+			return Err(ApiError::bad_request(format!("macOS sandboxes do not support {feature}")));
+		}
+	}
 	s3mounts::check_budget(spec.s3_mounts.len(), &volume_mounts)?;
 	let s3 = s3mounts::resolve(state, &team.id, &spec.s3_mounts).await?;
 	let timeout_s = spec.timeout_ms / 1000;
@@ -504,9 +515,7 @@ async fn launch_locked(state: &AppState, plan: &Plan) -> ApiResult<SandboxRef> {
 				return Err(error);
 			},
 		};
-		let guard = state
-			.scheduler
-			.begin(candidate.node_id, plan.gpus, plan.artifact.guest_os);
+		let guard = state.scheduler.begin(candidate.node_id, plan.gpus);
 		match client.create_sandbox(&request).await {
 			Ok(info) => {
 				guard.finish(CreateOutcome::Success);
@@ -833,6 +842,15 @@ fn paused_meta(
 		// Only for state in the object store, which macOS pauses never enter.
 		guest_os: GuestOs::Linux,
 	}
+}
+
+/// Guest OS of a sandbox's build; Linux when the build record is gone.
+async fn build_guest_os(state: &AppState, build_id: &str) -> ApiResult<GuestOs> {
+	Ok(state
+		.store
+		.build(build_id)
+		.await?
+		.map_or_else(GuestOs::default, |build| build.guest_os()))
 }
 
 fn parse_node(raw: &str) -> ApiResult<NodeId> {
@@ -1708,7 +1726,8 @@ async fn capture(
 /// The snapshot goes into a hidden build and the children start on the same
 /// node; each succeeds or fails independently. Afterwards the hidden template
 /// is retired: its build's artifacts stay while any running or paused sandbox
-/// uses them, then artifact GC reclaims them.
+/// uses them, then artifact GC reclaims them. A macOS sandbox cannot be
+/// forked: its snapshots hold no memory.
 pub async fn fork(
 	state: &AppState,
 	team: &Team,
@@ -1721,6 +1740,12 @@ pub async fn fork(
 		let (lock, route, row) = running_locked(&state, &team, &id).await?;
 		let captured = async {
 			let row = row.ok_or_else(|| ApiError::sandbox_not_found(&id))?;
+			if !build_guest_os(&state, &row.build_id).await?.is_linux() {
+				return Err(ApiError::bad_request(format!(
+					"Sandbox \"{id}\" runs macOS, so a fork cannot copy its memory; snapshot it as a \
+					 template (POST /sandboxes/{id}/snapshots) and create sandboxes from that"
+				)));
+			}
 			let (target, artifact) =
 				snapshot_locked(&state, &team, &route, &row, None, SnapshotKind::Fork, true).await?;
 			Ok::<_, ApiError>(ForkSource { row, target, artifact })
@@ -1895,8 +1920,21 @@ pub(crate) async fn expire(state: &AppState, id: &str) -> ApiResult<()> {
 			return kill_locked(state, id, current, KillReason::Timeout).await;
 		}
 		if route.auto_pause {
-			let memory = current.row.as_ref().is_none_or(|row| row.auto_pause_memory);
-			match pause_locked(state, id, current, memory).await {
+			let memory = current
+				.row
+				.as_ref()
+				.is_none_or(|row| limits::captures_memory(row.auto_pause_memory, row.gpus));
+			let mut paused = pause_locked(state, id, current, memory).await;
+			// Memory can be unsaveable while the disk is fine (a Mac with a locked
+			// screen): pausing without it keeps the files.
+			if memory && let Err(error) = &paused {
+				tracing::warn!(error = %error.message, sandbox = id, "auto-pause could not save memory; pausing without it");
+				let current = self::current(state, None, id).await?;
+				paused = pause_locked(state, id, current, false)
+					.await
+					.inspect(|()| tracing::warn!(sandbox = id, "auto-paused without memory"));
+			}
+			match paused {
 				Ok(()) => Ok(()),
 				Err(error) => {
 					tracing::warn!(error = %error.message, sandbox = id, "auto-pause failed; killing");

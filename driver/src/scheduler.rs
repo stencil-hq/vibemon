@@ -223,7 +223,6 @@ struct Hold {
 	node:      NodeId,
 	vcpus:     u32,
 	memory_mb: u64,
-	guest_os:  GuestOs,
 }
 
 /// Create counters for one node.
@@ -233,15 +232,11 @@ pub struct NodeCounters {
 	/// GPUs requested by the in-flight creates (not yet visible as held in
 	/// the node's gossip capacity).
 	pub inflight_gpus:     u32,
-	/// macOS guests among the in-flight creates.
-	pub inflight_macos:    u32,
 	/// vCPUs of the sandboxes placed here within [`SETTLE`], which the
 	/// node's gossiped capacity may not show yet.
 	pub claimed_vcpus:     u64,
 	/// Memory (MiB) of the same placements.
 	pub claimed_memory_mb: u64,
-	/// macOS guests among the same placements.
-	pub claimed_macos:     u32,
 	pub successes:         u64,
 	pub fails:             u64,
 }
@@ -252,7 +247,6 @@ pub struct InflightGuard<'a> {
 	scheduler: &'a Scheduler,
 	node:      NodeId,
 	gpus:      u32,
-	guest_os:  GuestOs,
 	done:      bool,
 }
 
@@ -278,7 +272,6 @@ impl Scheduler {
 			let entry = counters.entry(hold.node).or_default();
 			entry.claimed_vcpus += u64::from(hold.vcpus);
 			entry.claimed_memory_mb += hold.memory_mb;
-			entry.claimed_macos += macos_guests(hold.guest_os);
 		}
 		counters
 	}
@@ -291,7 +284,6 @@ impl Scheduler {
 			node,
 			vcpus: req.vcpus,
 			memory_mb: req.memory_mb,
-			guest_os: req.guest_os,
 		});
 	}
 
@@ -317,15 +309,14 @@ impl Scheduler {
 		self.counters().get(&node).copied().unwrap_or_default()
 	}
 
-	/// Registers a create of a `guest_os` sandbox with `gpus` GPUs in flight on
-	/// `node`; called by the lifecycle create path.
-	pub fn begin(&self, node: NodeId, gpus: u32, guest_os: GuestOs) -> InflightGuard<'_> {
+	/// Registers a create with `gpus` GPUs in flight on `node`; called by the
+	/// lifecycle create path.
+	pub fn begin(&self, node: NodeId, gpus: u32) -> InflightGuard<'_> {
 		let mut counters = self.counters.lock();
 		let entry = counters.entry(node).or_default();
 		entry.inflight += 1;
 		entry.inflight_gpus += gpus;
-		entry.inflight_macos += macos_guests(guest_os);
-		InflightGuard { scheduler: self, node, gpus, guest_os, done: false }
+		InflightGuard { scheduler: self, node, gpus, done: false }
 	}
 
 	/// Prefers the paused owner, then a snapshot-compatible node. Only falls
@@ -417,9 +408,6 @@ impl InflightGuard<'_> {
 		let entry = counters.entry(self.node).or_default();
 		entry.inflight = entry.inflight.saturating_sub(1);
 		entry.inflight_gpus = entry.inflight_gpus.saturating_sub(self.gpus);
-		entry.inflight_macos = entry
-			.inflight_macos
-			.saturating_sub(macos_guests(self.guest_os));
 		match outcome {
 			Some(CreateOutcome::Success) => entry.successes += 1,
 			Some(CreateOutcome::Failure) | None => entry.fails += 1,
@@ -440,7 +428,9 @@ impl Drop for InflightGuard<'_> {
 /// A GPU request needs a node with at least that many assignable GPUs
 /// (`NoCompatibleNode` otherwise) of which enough are free once this driver's
 /// in-flight GPU creates are subtracted (`NoCapacity` otherwise). A macOS
-/// guest needs a node with macOS slots, one of them free, in the same way.
+/// guest needs a node with macOS slots (`NoCompatibleNode` otherwise), one of
+/// them free in the node's capacity (`NoCapacity` otherwise). Nodes publish a
+/// slot as used as soon as it is taken and answer `busy` when none is left.
 ///
 /// When a holder of the build passes every filter, nodes that would copy
 /// more than [`LARGE_FETCH_BYTES`] of it ([`PlacementRequest::fetch`]) are
@@ -485,12 +475,10 @@ pub fn eligible<S: BuildHasher>(
 			continue;
 		}
 		compatible = true;
-		let counters = inflight(*id);
-		// A create in flight is usually also a recent placement: count it once.
-		let macos_taken = cap.macos_used + counters.inflight_macos.max(counters.claimed_macos);
-		if !req.guest_os.is_linux() && macos_taken >= cap.macos_slots {
+		if !req.guest_os.is_linux() && cap.macos_used >= cap.macos_slots {
 			continue;
 		}
+		let counters = inflight(*id);
 		if req.gpus > 0
 			&& count_gpus(cap, GpuInfo::available).saturating_sub(counters.inflight_gpus) < req.gpus
 		{
@@ -582,14 +570,6 @@ pub fn prefetch_targets<S: BuildHasher>(
 /// Whether a node can run guests of `guest_os` at all.
 pub const fn runs_guest(cap: &NodeCapacity, guest_os: GuestOs) -> bool {
 	guest_os.is_linux() || cap.macos_slots > 0
-}
-
-/// macOS slots one guest of `guest_os` takes.
-const fn macos_guests(guest_os: GuestOs) -> u32 {
-	match guest_os {
-		GuestOs::Linux => 0,
-		GuestOs::Macos => 1,
-	}
 }
 
 /// GPUs of a node matching `filter`.
@@ -735,42 +715,6 @@ mod tests {
 		assert_eq!(place(&all[..1], &mac), Err(Unplaceable::NoCompatibleNode));
 		assert_eq!(place(&all[..2], &mac), Err(Unplaceable::NoCapacity));
 		assert_eq!(place(&all[1..2], &req()).unwrap(), [2], "Linux guests need no macOS slot");
-	}
-
-	#[test]
-	fn a_macos_slot_is_taken_from_placement_until_the_create_ends() {
-		let members = [node(1, |c| c.macos_slots = 1)];
-		let mac = PlacementRequest { guest_os: GuestOs::Macos, ..req() };
-		let s = Scheduler::default();
-		s.place(&members, &HashMap::new(), &mac).unwrap();
-		assert_eq!(
-			s.place(&members, &HashMap::new(), &mac).unwrap_err(),
-			Unplaceable::NoCapacity,
-			"gossip does not show the first one yet"
-		);
-
-		// The create outlasts the hold: the guard keeps the slot taken.
-		let guard = s.begin(NodeId(1), 0, GuestOs::Macos);
-		let later = s.counters_at(Instant::now() + SETTLE);
-		assert_eq!((later[&NodeId(1)].claimed_macos, later[&NodeId(1)].inflight_macos), (0, 1));
-		let at = |id: NodeId| later[&id];
-		assert_eq!(
-			eligible(&members, &HashMap::new(), &mac, at).unwrap_err(),
-			Unplaceable::NoCapacity
-		);
-		guard.finish(CreateOutcome::Failure);
-		assert_eq!(s.node_counters(NodeId(1)).inflight_macos, 0);
-	}
-
-	#[test]
-	fn one_create_counted_twice_leaves_the_second_slot_free() {
-		let members = [node(1, |c| c.macos_slots = 2)];
-		let mac = PlacementRequest { guest_os: GuestOs::Macos, ..req() };
-		let s = Scheduler::default();
-		s.place(&members, &HashMap::new(), &mac).unwrap();
-		let _guard = s.begin(NodeId(1), 0, GuestOs::Macos);
-		s.place(&members, &HashMap::new(), &mac)
-			.expect("the second slot is free");
 	}
 
 	#[test]
@@ -1136,11 +1080,11 @@ mod tests {
 	#[test]
 	fn inflight_guard_counts_outcomes_and_drop_as_failure() {
 		let s = Scheduler::default();
-		let g = s.begin(NodeId(1), 2, GuestOs::Linux);
+		let g = s.begin(NodeId(1), 2);
 		assert_eq!(s.node_counters(NodeId(1)).inflight, 1);
 		assert_eq!(s.node_counters(NodeId(1)).inflight_gpus, 2);
 		g.finish(CreateOutcome::Success);
-		drop(s.begin(NodeId(1), 0, GuestOs::Linux));
+		drop(s.begin(NodeId(1), 0));
 		assert_eq!(s.node_counters(NodeId(1)), NodeCounters {
 			inflight: 0,
 			inflight_gpus: 0,

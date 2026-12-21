@@ -167,6 +167,9 @@ struct MemberNodeDto {
 	inflight:         u32,
 	/// Host GPUs: `{address, model, sandbox, problem}`.
 	gpus:             Vec<GpuInfo>,
+	/// macOS guests the node can run at once, and how many it runs.
+	macos_slots:      u32,
+	macos_used:       u32,
 }
 
 /// Public status: gossip liveness first, then the admin override / node drain
@@ -280,6 +283,8 @@ fn member_dto(
 			create_fails:     counters.fails,
 			inflight:         counters.inflight,
 			gpus:             cap.gpus.clone(),
+			macos_slots:      cap.macos_slots,
+			macos_used:       cap.macos_used,
 		});
 	let cluster_url = meta.cluster_url(member);
 	MemberDto {

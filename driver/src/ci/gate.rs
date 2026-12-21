@@ -42,21 +42,21 @@ fn quote(value: &str) -> String {
 /// action pre-scripts), but the worker waits for the hook, so nothing of the
 /// job runs while it is alive: it ends the VM (a guest reboot is a VM exit
 /// on vmon), else kills the runner processes, and never returns. `exit 1`
-/// after it is the last resort.
-const LINUX_STOP: &str = r#"sync
-sudo -n /usr/sbin/reboot -ff >/dev/null 2>&1 || sudo -n /sbin/reboot -f >/dev/null 2>&1
-echo b | sudo -n tee /proc/sysrq-trigger >/dev/null 2>&1
+/// after it is the last resort. The runner runs the hook with `-e`, so no
+/// command here may end the script by failing.
+const LINUX_STOP: &str = r#"sync || :
+sudo -n /usr/sbin/reboot -ff >/dev/null 2>&1 || sudo -n /sbin/reboot -f >/dev/null 2>&1 || :
+echo b | sudo -n tee /proc/sysrq-trigger >/dev/null 2>&1 || :
 for p in /proc/[0-9]*; do
 	case "$(cat "$p/comm" 2>/dev/null)" in
-	Runner.Worker|Runner.Listener|run.sh|run-helper.sh) kill -KILL "${p#/proc/}" 2>/dev/null ;;
+	Runner.Worker|Runner.Listener|run.sh|run-helper.sh) kill -KILL "${p#/proc/}" 2>/dev/null || : ;;
 	esac
 done
-while :; do sleep 3600; done"#;
+while :; do sleep 3600 || :; done"#;
 
 /// [`LINUX_STOP`] for a macOS guest. A guest reboot does not end a macOS VM,
-/// only a halt does. The runner runs the hook with `-e`, so no command here
-/// may end the script by failing. BSD `pkill` skips its own ancestors unless
-/// given `-a`, and the whole runner is an ancestor of the hook. The wrapper
+/// only a halt does. BSD `pkill` skips its own ancestors unless given `-a`,
+/// and the whole runner is an ancestor of the hook. The wrapper
 /// scripts die first so that nothing restarts the runner.
 const MACOS_STOP: &str = r"sudo -n /sbin/halt -q >/dev/null 2>&1 || :
 pkill -KILL -a -f '/run(-helper)?\.sh( |$)' || :
@@ -98,6 +98,8 @@ fn hook(repo: &str, private: bool, policy: &PublicPolicy, stop: &str) -> String 
 		r#"#!/bin/sh
 # vmon CI job gate (ACTIONS_RUNNER_HOOK_JOB_STARTED): fails the job before its
 # first step unless vmon allows it on this runner.
+# A workflow's `env: PATH` must not choose the commands below.
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 repo={repo}
 mode={mode}
 users={users}
@@ -217,6 +219,8 @@ mod tests {
 			]
 		};
 		assert_eq!(run(&hook, &env("alice", "BOB")), (true, String::new()));
+		// A `PATH` without `tr` from the workflow changes nothing.
+		assert!(run(&format!("PATH=/nonexistent\n{hook}"), &env("alice", "bob")).0);
 		let (ok, out) = run(&hook, &env("mallory", "alice"));
 		assert!(!ok && out.starts_with("::error::") && out.contains("@mallory"), "{out}");
 		assert!(out.ends_with("STOPPED\n"), "a denial stops the runner: {out}");
@@ -258,39 +262,46 @@ mod tests {
 		let linux = job_started_hook(GuestOs::Linux, "acme/site", false, &policy);
 		assert!(linux.contains("reboot -ff") && linux.contains("Runner.Worker|Runner.Listener"));
 		assert!(parses(&linux) && parses(LINUX_STOP), "the Linux hook is valid sh");
-		let macos = job_started_hook(GuestOs::Macos, "acme/site", false, &policy);
-		assert!(macos.contains("/sbin/halt -q"), "{macos}");
-		for linux_only in ["/proc", "reboot", "sysrq"] {
-			assert!(!macos.contains(linux_only), "{linux_only}: {macos}");
-		}
-		assert!(parses(&macos) && parses(MACOS_STOP), "the macOS hook is valid sh");
 	}
 
 	#[test]
-	fn a_macos_denial_halts_then_kills_the_runner_and_never_returns() {
-		// Shell functions stand in for the commands of the real stop. `halt` and
-		// `pkill` fail, and the runner runs the hook with `-e`.
+	fn a_denial_runs_every_stop_command_and_never_returns() {
+		// Shell functions stand in for the commands of the real stops. All of
+		// them fail, and the runner runs the hook with `-e`.
 		let stubs = r#"set -e
 exec 3>&1
+sync() { printf 'sync\n' >&3; return 1; }
 sudo() { printf 'sudo %s\n' "$*" >&3; return 1; }
 pkill() { printf 'pkill %s\n' "$*" >&3; return 1; }
+cat() { return 1; }
+kill() { return 1; }
 sleep() { printf 'blocked\n' >&3; exit 1; }
 "#;
 		let policy = policy(true, false, &["alice"]);
-		let hook = job_started_hook(GuestOs::Macos, "acme/site", false, &policy);
-		let script = format!("{stubs}{hook}");
 		let env = |actor| vec![("GITHUB_REPOSITORY", "acme/site"), ("GITHUB_ACTOR", actor)];
-		assert_eq!(run(&script, &env("alice")), (true, String::new()));
-		let (ok, out) = run(&script, &env("mallory"));
-		assert!(!ok && out.starts_with("::error::") && out.contains("@mallory"), "{out}");
-		let stopped: Vec<&str> = out.lines().skip(1).collect();
-		assert_eq!(stopped, [
+		let linux: &[&str] = &[
+			"sync",
+			"sudo -n /usr/sbin/reboot -ff",
+			"sudo -n /sbin/reboot -f",
+			"sudo -n tee /proc/sysrq-trigger",
+			"blocked",
+		];
+		let macos: &[&str] = &[
 			"sudo -n /sbin/halt -q",
 			r"pkill -KILL -a -f /run(-helper)?\.sh( |$)",
 			r"pkill -KILL -a -x Runner\.Listener",
 			r"pkill -KILL -a -x Runner\.Worker",
 			"blocked",
-		]);
+		];
+		for (guest_os, commands) in [(GuestOs::Linux, linux), (GuestOs::Macos, macos)] {
+			let hook = job_started_hook(guest_os, "acme/site", false, &policy);
+			let script = format!("{stubs}{hook}");
+			assert_eq!(run(&script, &env("alice")), (true, String::new()));
+			let (ok, out) = run(&script, &env("mallory"));
+			assert!(!ok && out.starts_with("::error::") && out.contains("@mallory"), "{out}");
+			let stopped: Vec<&str> = out.lines().skip(1).collect();
+			assert_eq!(stopped, commands);
+		}
 	}
 
 	#[test]

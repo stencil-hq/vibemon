@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use vmon_cluster::NodeId;
 use vmon_node::{
 	api::{
-		AdoptSandbox, GuestOs, NetworkPolicy, PauseSandbox, ResumeSandbox, RouteState, SandboxInfo,
+		AdoptSandbox, NetworkPolicy, PauseSandbox, ResumeSandbox, RouteState, SandboxInfo,
 		SandboxRoute, SandboxState as NodeSandboxState,
 	},
 	client::{NodeClient, NodeError},
@@ -138,11 +138,7 @@ async fn choose_target(
 			row.id
 		)));
 	}
-	let guest_os = state
-		.store
-		.build(&row.build_id)
-		.await?
-		.map_or_else(GuestOs::default, |build| build.guest_os());
+	let guest_os = super::build_guest_os(state, &row.build_id).await?;
 	if !guest_os.is_linux() {
 		// Apple's saved state opens only on the Mac that wrote it.
 		return Err(ApiError::bad_request(format!(
