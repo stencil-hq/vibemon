@@ -45,6 +45,22 @@ pub enum Boot {
 	/// an HTTP page source (`--restore` + `--remote-page-url`, Linux only):
 	/// only the snapshot's state file must be local.
 	RemotePages { snapshot: PathBuf, pages: RemotePages },
+	/// macOS guest (`--macos-guest`, macOS hosts only). It takes no
+	/// [`VmSpec::disk`], shares or GPU.
+	Macos(MacosBoot),
+}
+
+/// The files one macOS guest runs from, all of them its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacosBoot {
+	/// Raw disk image.
+	pub disk:     PathBuf,
+	/// The framework's auxiliary storage, belonging to `disk`.
+	pub aux:      PathBuf,
+	/// Platform identity (`hardwareModel`, `machineId`).
+	pub identity: PathBuf,
+	/// Saved state to resume instead of booting.
+	pub restore:  Option<PathBuf>,
 }
 
 /// HTTP page source of a [`Boot::RemotePages`] restore: `GET <url>/<page>`
@@ -345,6 +361,11 @@ impl VmRuntime {
 	/// error carries the console and VMM log tails.
 	pub async fn launch(&self, spec: VmSpec) -> anyhow::Result<Vm> {
 		validate_name(&spec.name)?;
+		if matches!(spec.boot, Boot::Macos(_))
+			&& (spec.disk.is_some() || !spec.shares.is_empty() || spec.gpu.is_some())
+		{
+			bail!("a macOS guest takes no extra disk, shared directories or GPUs");
+		}
 		let _permit = self
 			.inner
 			.boot

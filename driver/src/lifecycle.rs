@@ -420,6 +420,7 @@ async fn launch_locked(state: &AppState, plan: &Plan) -> ApiResult<SandboxRef> {
 		vcpus: plan.artifact.vcpus,
 		memory_mb: plan.artifact.memory_mb,
 		arch: plan.artifact.arch.clone(),
+		guest_os: plan.artifact.guest_os,
 		features: sandbox_features(&plan.policy, &plan.volume_mounts),
 		pinned: plan.pinned,
 		artifacts,
@@ -483,7 +484,9 @@ async fn launch_locked(state: &AppState, plan: &Plan) -> ApiResult<SandboxRef> {
 				return Err(error);
 			},
 		};
-		let guard = state.scheduler.begin(candidate.node_id, plan.gpus);
+		let guard = state
+			.scheduler
+			.begin(candidate.node_id, plan.gpus, plan.artifact.guest_os);
 		match client.create_sandbox(&request).await {
 			Ok(info) => {
 				guard.finish(CreateOutcome::Success);
@@ -807,6 +810,8 @@ fn paused_meta(
 		tap: None,
 		ended_at_ms: None,
 		gpus: Vec::new(),
+		// Only for state in the object store, which macOS pauses never enter.
+		guest_os: vmon_node::api::GuestOs::Linux,
 	}
 }
 

@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 use serde::Deserialize;
 use vmon_cluster::{MemberMeta, NodeId};
 use vmon_node::api::{
-	BuildBase, BuildReason, BuildStep, RegistryAuth, StartBuild, TemplateVersion,
+	BuildBase, BuildReason, BuildStep, GuestOs, RegistryAuth, StartBuild, TemplateVersion,
 };
 
 use super::{
@@ -21,6 +21,7 @@ use super::{
 };
 use crate::{
 	error::{ApiError, ApiResult},
+	scheduler,
 	state::AppState,
 	store::{
 		Team,
@@ -208,17 +209,18 @@ pub async fn start_build(
 	let steps = lower_steps(&req.steps).map_err(ApiError::bad_request)?;
 	let file_sources = file_sources(state, &template.id, &steps).await?;
 
-	let (base, required_arch, start_cmd, ready_cmd) = match (from_image, from_template) {
+	let (base, required_arch, guest_os, start_cmd, ready_cmd) = match (from_image, from_template) {
 		(Some(image), _) => {
 			let base = BuildBase::Image {
 				image:    image.to_owned(),
 				registry: req.from_image_registry.clone(),
 			};
-			(base, None, req.start_cmd.clone(), req.ready_cmd.clone())
+			(base, None, GuestOs::Linux, req.start_cmd.clone(), req.ready_cmd.clone())
 		},
 		(None, Some(parent_ref)) => {
 			let parent = parent_build(state, team, parent_ref).await?;
 			let arch = parent.arch.clone();
+			let guest_os = parent.guest_os();
 			let sources = artifact_sources(state, &parent.id).await?;
 			if sources.is_empty() {
 				return Err(ApiError::unavailable(format!(
@@ -235,7 +237,7 @@ pub async fn start_build(
 				build_id: parent.id.clone(),
 				sources:  sources.into_iter().map(|s| s.node_id).collect(),
 			};
-			(base, arch, start_cmd, ready_cmd)
+			(base, arch, guest_os, start_cmd, ready_cmd)
 		},
 		(None, None) => unreachable!("validated above"),
 	};
@@ -257,12 +259,18 @@ pub async fn start_build(
 		"steps": steps,
 	});
 	let statuses = node_statuses(state).await?;
-	let candidates = builder_candidates(&state.node_members(), required_arch.as_deref(), &statuses);
+	let candidates =
+		builder_candidates(&state.node_members(), required_arch.as_deref(), guest_os, &statuses);
 	if candidates.is_empty() {
 		return Err(
-			ApiError::unavailable(match required_arch {
-				Some(arch) => format!("no {arch} node is available to build this template"),
-				None => "no node is available to build templates".into(),
+			ApiError::unavailable(match (guest_os, required_arch) {
+				(GuestOs::Macos, _) => {
+					"no node that runs macOS guests is available to build this template".into()
+				},
+				(GuestOs::Linux, Some(arch)) => {
+					format!("no {arch} node is available to build this template")
+				},
+				(GuestOs::Linux, None) => "no node is available to build templates".into(),
 			})
 			.with_code("sandbox_no_compatible_node"),
 		);
@@ -455,17 +463,22 @@ async fn node_statuses(state: &AppState) -> ApiResult<HashMap<NodeId, String>> {
 }
 
 /// Builder candidates in preference order: alive nodes with capacity info,
-/// not draining (by gossip or admin status), of `required_arch` — else of
-/// the most common architecture (ties prefer `x86_64`) — by free capacity.
+/// not draining (by gossip or admin status), running `guest_os` guests, of
+/// `required_arch` — else of the most common architecture (ties prefer
+/// `x86_64`) — by free capacity.
 pub(super) fn builder_candidates(
 	members: &[(NodeId, MemberMeta)],
 	required_arch: Option<&str>,
+	guest_os: GuestOs,
 	statuses: &HashMap<NodeId, String>,
 ) -> Vec<(NodeId, MemberMeta)> {
 	let eligible: Vec<&(NodeId, MemberMeta)> = members
 		.iter()
 		.filter(|(id, meta)| {
-			meta.node.as_ref().is_some_and(|cap| !cap.draining)
+			meta
+				.node
+				.as_ref()
+				.is_some_and(|cap| !cap.draining && scheduler::runs_guest(cap, guest_os))
 				&& statuses.get(id).is_none_or(|status| status == "ready")
 		})
 		.collect();
@@ -552,6 +565,8 @@ mod tests {
 			features: vec![],
 			cached_builds: vec![],
 			gpus: vec![],
+			macos_slots: 0,
+			macos_used: 0,
 		};
 		let meta = MemberMeta {
 			roles:         Roles { node: true, driver: false },
@@ -578,16 +593,32 @@ mod tests {
 			node(3, "aarch64", 4000, 0, false),
 			node(4, "aarch64", 9000, 3, false),
 		];
-		assert_eq!(ids(&builder_candidates(&members, None, &HashMap::new())), [3, 4, 1]);
+		assert_eq!(ids(&builder_candidates(&members, None, GuestOs::Linux, &HashMap::new())), [
+			3, 4, 1
+		]);
 	}
 
 	#[test]
 	fn arch_tie_prefers_x86_64_and_required_arch_is_a_hard_filter() {
 		let members = vec![node(1, "aarch64", 9000, 0, false), node(2, "x86_64", 1000, 0, false)];
-		assert_eq!(ids(&builder_candidates(&members, None, &HashMap::new())), [2]);
-		assert_eq!(ids(&builder_candidates(&members, Some("aarch64"), &HashMap::new())), [1]);
-		let candidates = builder_candidates(&members, Some("riscv64"), &HashMap::new());
+		assert_eq!(ids(&builder_candidates(&members, None, GuestOs::Linux, &HashMap::new())), [2]);
+		let of_arch =
+			|arch| builder_candidates(&members, Some(arch), GuestOs::Linux, &HashMap::new());
+		assert_eq!(ids(&of_arch("aarch64")), [1]);
+		let candidates = of_arch("riscv64");
 		assert!(candidates.is_empty(), "unexpected candidates: {candidates:?}");
+	}
+
+	#[test]
+	fn macos_bases_build_only_where_macos_guests_run() {
+		let mut members =
+			vec![node(1, "aarch64", 9000, 0, false), node(2, "aarch64", 1000, 0, false)];
+		let of_macos = |members: &[(NodeId, MemberMeta)]| {
+			ids(&builder_candidates(members, Some("aarch64"), GuestOs::Macos, &HashMap::new()))
+		};
+		assert!(of_macos(&members).is_empty(), "ARM alone does not run macOS");
+		members[1].1.node.as_mut().unwrap().macos_slots = 1;
+		assert_eq!(of_macos(&members), [2]);
 	}
 
 	#[test]
@@ -599,6 +630,6 @@ mod tests {
 		];
 		let statuses =
 			HashMap::from([(NodeId(2), "unhealthy".to_owned()), (NodeId(3), "ready".to_owned())]);
-		assert_eq!(ids(&builder_candidates(&members, None, &statuses)), [3]);
+		assert_eq!(ids(&builder_candidates(&members, None, GuestOs::Linux, &statuses)), [3]);
 	}
 }

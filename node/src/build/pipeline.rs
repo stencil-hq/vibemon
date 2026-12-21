@@ -614,6 +614,7 @@ impl Job {
 				build_id: req.build_id.clone(),
 				node_id: cfg.node_id,
 				arch: cfg.arch.clone(),
+				guest_os: crate::api::GuestOs::Linux,
 				backend: cfg.backend.clone(),
 				cpu_baseline: cfg.cpu_baseline.clone(),
 				has_snapshot: true,

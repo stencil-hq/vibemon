@@ -50,6 +50,9 @@ pub struct NodeConfig {
 	/// Every node sees the same `volumes_dir` (shared storage).
 	pub shared_volumes:          bool,
 	pub capacity:                CapacityOverrides,
+	/// macOS guests this node may run at once (`--macos-slots`), at most
+	/// [`crate::macos::MAX_SLOTS`]; 0 = Linux guests only. Apple Silicon only.
+	pub macos_slots:             u32,
 	/// Shared cluster secret (node API bearer).
 	pub cluster_secret:          String,
 	/// Linux root only: uid/gid VMMs drop to. `None` as root = `--no-sandbox`.

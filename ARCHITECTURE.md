@@ -155,6 +155,8 @@ pub struct NodeCapacity {
     pub draining: bool,                     // admin "draining"/"unhealthy" status
     pub features: Vec<String>,              // e.g. "egress-domains", "egress-proxy", "net-tap", "net-user"
     pub cached_builds: Vec<String>,         // build IDs with local artifacts (bounded, most recent first)
+    pub macos_slots: u32,                   // macOS guests the node may run at once (0 = Linux guests only)
+    pub macos_used: u32,                    // macOS guests running or being started
 }
 pub struct RaftStatus { pub cluster_id: Option<String>, pub leader: Option<NodeId>, pub voter: bool, pub term: u64 }
 impl MemberMeta { pub fn cluster_url(&self, member: &Member) -> String }  // http://{member.addr.ip()}:{cluster_port}
@@ -1413,8 +1415,8 @@ flag nothing is mapped there.
 `vmon vmm --macos-guest` runs one macOS guest on Apple's
 Virtualization.framework (Apple Silicon hosts). HVF cannot boot macOS: it needs
 Apple's platform device model, which only the framework provides. Status: the
-engine exists; the node does not launch it yet, and the guest agent has no
-macOS build.
+node creates, pauses and resumes macOS sandboxes from macOS builds, but
+nothing makes such a build yet, and the guest agent has no macOS build.
 
 - **Process contract**: same as the Linux VMM: control socket, `agent.sock`
   with the `SYNC` readiness rule, `status.json`, exit reasons,
@@ -1437,8 +1439,21 @@ macOS build.
 - **Host requirements**: the binary needs the
   `com.apple.security.virtualization` entitlement (`hvf.entitlements`). The
   user must be logged in on the Mac; saving also needs that session's screen
-  unlocked, because macOS withholds the encryption key otherwise. Apple allows
-  two running macOS guests per Mac.
+  unlocked, because macOS withholds the encryption key otherwise.
+- **Slots** (`node::macos::MacosSlots`): `--macos-slots` (0–2, default 0)
+  bounds the guests a node runs, since Apple allows two per Mac and the
+  framework refuses a third. Every boot takes a slot first and frees it once
+  its VMM is reaped; a create or resume without a free one is `busy`. An
+  adopted guest takes its slot back after a node restart.
+- **Builds**: `ArtifactInfo.guest_os = macos` marks a build whose
+  `rootfs.ext4` is a raw macOS disk, with `aux.img` and `identity.json`
+  beside it. It has no memory snapshot, so creates always cold-boot.
+- **Sandboxes** (`GuestFiles`): a create clones the build's files (an APFS
+  clone, so instant) and drops the machine ID, which gives each guest its own.
+  A pause moves the files and the saved state to `paused/<id>/`; a resume
+  clones them back with the machine ID kept. Paused state never uploads, so
+  only the same node can resume it, and migration is refused. Volumes, bucket
+  mounts, GPUs and templates from sandboxes are refused.
 
 ### 8.7 Metrics and logs
 
@@ -1537,6 +1552,13 @@ build's artifacts (`art/<build>/*` in KV), scaled by its scarcer headroom so
 a full holder spills over to idle peers, −inflight creates.
 Power-of-two-choices among the top candidates; on `busy`/failure retry the
 next (max 3).
+
+macOS guests (`PlacementRequest.guest_os`, from the build) need a node with
+macOS slots (`sandbox_no_compatible_node` otherwise) and one of them free
+(`sandbox_capacity_unavailable` otherwise), counting the node's published use
+plus this driver's own creates in flight or just placed. The node decides in
+the end and answers `busy`. Builds on a macOS template and prefetches of
+macOS builds pick only such nodes.
 
 Large builds (`scheduler::LARGE_FETCH_BYTES`, 8 GiB): a create never waits
 on a large copy while a holder can take the sandbox. Holders are the alive

@@ -110,6 +110,7 @@ fn artifact(build_id: &str) -> ArtifactInfo {
 		build_id:        build_id.into(),
 		node_id:         NODE_ID,
 		arch:            "x86_64".into(),
+		guest_os:        vmon_node::api::GuestOs::Linux,
 		backend:         "kvm".into(),
 		cpu_baseline:    "x86-64-v3".into(),
 		has_snapshot:    true,
@@ -129,6 +130,8 @@ fn artifact(build_id: &str) -> ArtifactInfo {
 fn capacity() -> NodeCapacity {
 	NodeCapacity {
 		arch:           "x86_64".into(),
+		macos_slots:    0,
+		macos_used:     0,
 		backend:        "kvm".into(),
 		os:             "linux".into(),
 		cpu_model:      "Test CPU".into(),

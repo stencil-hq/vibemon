@@ -21,6 +21,7 @@ pub mod host;
 pub mod initramfs;
 pub mod lazy_resume;
 pub mod logs;
+pub mod macos;
 pub mod metrics;
 pub mod net;
 pub mod oci;
@@ -124,6 +125,16 @@ impl Node {
 		} else {
 			config.boot_concurrency
 		};
+		anyhow::ensure!(
+			config.macos_slots == 0 || cfg!(all(target_os = "macos", target_arch = "aarch64")),
+			"--macos-slots requires an Apple Silicon Mac"
+		);
+		anyhow::ensure!(
+			config.macos_slots <= macos::MAX_SLOTS,
+			"--macos-slots is at most {}: Apple allows no more macOS guests per Mac",
+			macos::MAX_SLOTS
+		);
+		let macos_slots = macos::MacosSlots::new(config.macos_slots);
 		let vms = VmRuntime::new(VmRuntimeConfig {
 			vmon_bin: config.vmon_bin.clone(),
 			run_dir: config.run_dir.clone(),
@@ -180,6 +191,7 @@ impl Node {
 				lazy_resume: config.lazy_resume,
 				s3_mounts_allow_private: config.s3_mounts_allow_private,
 				gpus,
+				macos_slots: macos_slots.clone(),
 			},
 			vms,
 			builder.clone(),
@@ -280,6 +292,8 @@ impl Node {
 						features:       features.clone(),
 						cached_builds:  builder.artifacts().cached_builds(),
 						gpus:           host_gpus,
+						macos_slots:    macos_slots.total(),
+						macos_used:     macos_slots.used(),
 					};
 					cluster.update_meta(|meta| {
 						let draining = meta.node.as_ref().is_some_and(|node| node.draining);

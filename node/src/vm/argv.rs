@@ -3,12 +3,39 @@
 
 use std::{ffi::OsString, path::Path};
 
-use super::{Boot, Disk, FsShare, VmGpu, VmNet, VmSpec, VmmIsolation};
+use super::{Boot, Disk, FsShare, MacosBoot, VmGpu, VmNet, VmSpec, VmmIsolation};
+use crate::macos;
 
 /// Socket paths of one VM instance.
 pub(super) struct VmSockets<'a> {
 	pub api:   &'a Path,
 	pub agent: &'a Path,
+}
+
+/// Arguments of a macOS guest. Its network is always the user-mode NAT.
+fn macos_argv(spec: &VmSpec, guest: &MacosBoot, sockets: &VmSockets<'_>) -> Vec<OsString> {
+	let mut args: Vec<OsString> = vec!["--macos-guest".into()];
+	let mut flag = |name: &str, value: OsString| args.extend([name.into(), value]);
+	flag("--cpus", spec.vcpus.to_string().into());
+	flag("--mem", spec.memory_mb.to_string().into());
+	flag("--disk", guest.disk.clone().into());
+	flag("--aux", guest.aux.clone().into());
+	flag("--identity", guest.identity.clone().into());
+	flag("--mac", macos::GUEST_MAC.into());
+	flag("--api-sock", sockets.api.into());
+	flag("--agent-sock", sockets.agent.into());
+	if let Some(root) = &spec.snapshot_root {
+		flag("--snapshot-root", root.into());
+	}
+	if let Some(state) = &guest.restore {
+		flag("--restore", state.into());
+	}
+	if let Some(timeout) = spec.timeout {
+		flag("--timeout-secs", timeout.as_secs().clamp(1, 86_400).to_string().into());
+	}
+	flag("--log-format", "json".into());
+	args.extend(spec.extra_args.iter().map(OsString::from));
+	args
 }
 
 /// Builds the arguments that follow `vmon vmm`.
@@ -17,6 +44,9 @@ pub(super) fn vmm_argv(
 	sockets: &VmSockets<'_>,
 	isolation: VmmIsolation,
 ) -> Vec<OsString> {
+	if let Boot::Macos(guest) = &spec.boot {
+		return macos_argv(spec, guest, sockets);
+	}
 	let mut args: Vec<OsString> = Vec::new();
 	let mut flag = |name: &str, value: Option<OsString>| {
 		args.push(name.into());
@@ -41,6 +71,7 @@ pub(super) fn vmm_argv(
 			flag("--restore", Some(snapshot.into()));
 			flag("--remote-page-url", Some(pages.url.clone().into()));
 		},
+		Boot::Macos(_) => unreachable!("handled above"),
 	}
 	match &spec.disk {
 		Some(Disk::Direct { path, read_only }) => {
@@ -272,6 +303,35 @@ mod tests {
 		assert_eq!(value_of(&args, "--vm-uuid"), ["12345678-9abc-8ef0-9122-334455667788"]);
 		assert_eq!(value_of(&args, "--boot-mode"), ["direct"]);
 		assert_eq!(value_of(&args, "--sandbox-uid"), ["1000"]);
+	}
+
+	#[test]
+	fn macos_guest_passes_its_own_files_and_no_linux_flags() {
+		let guest = MacosBoot {
+			disk:     "/s/disk.img".into(),
+			aux:      "/s/aux.img".into(),
+			identity: "/s/identity.json".into(),
+			restore:  None,
+		};
+		let spec = VmSpec {
+			disk: None,
+			shares: Vec::new(),
+			net: VmNet::User,
+			..spec(Boot::Macos(guest.clone()))
+		};
+		let args = render(&spec, VmmIsolation::Default);
+		assert_eq!(args[0], "--macos-guest");
+		assert_eq!(value_of(&args, "--disk"), ["/s/disk.img"]);
+		assert_eq!(value_of(&args, "--mem"), ["512"]);
+		assert_eq!(value_of(&args, "--user-net-policy"), ["/s/policy.json"]);
+		for linux in ["--kernel", "--rootfs", "--net", "--rng", "--no-sandbox", "--restore"] {
+			assert!(!args.iter().any(|arg| arg == linux), "{linux} in {args:?}");
+		}
+
+		let resumed = MacosBoot { restore: Some("/snap/s1".into()), ..guest };
+		let args = render(&VmSpec { boot: Boot::Macos(resumed), ..spec }, VmmIsolation::Default);
+		assert_eq!(value_of(&args, "--restore"), ["/snap/s1"]);
+		assert_eq!(value_of(&args, "--mac"), [macos::GUEST_MAC], "a saved guest keeps its MAC");
 	}
 
 	#[test]

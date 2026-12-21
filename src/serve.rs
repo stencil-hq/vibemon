@@ -213,6 +213,11 @@ pub struct ServeArgs {
 	/// Memory offered to sandboxes in MiB (default: host memory).
 	#[arg(long, env = "VMON_MAX_MEMORY_MB")]
 	max_memory_mb:           Option<u64>,
+	/// Node role on Apple Silicon: macOS sandboxes and builds to run at once
+	/// (0-2, Apple's limit per Mac). Counts only vmon's own guests: leave room
+	/// for macOS VMs of other tools.
+	#[arg(long, env = "VMON_MACOS_SLOTS", default_value_t = 0)]
+	macos_slots:             u32,
 	/// Node role on Linux: reserve this many MiB of 2 MiB hugetlb pages
 	/// (`vm.nr_hugepages`) at startup for sandbox RAM restored from snapshots
 	/// (create, resume, fork). 0 leaves the host setting alone.
@@ -341,6 +346,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
 				cpus:      args.max_vcpus,
 				memory_mb: args.max_memory_mb,
 			},
+			macos_slots:             args.macos_slots,
 			cluster_secret:          secret.clone(),
 			vmm_user:                args.vmm_user,
 			egress_internal_allow:   args.egress_internal_allow.clone(),

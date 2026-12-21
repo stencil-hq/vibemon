@@ -973,6 +973,7 @@ mod tests {
 			build_id:        id.into(),
 			node_id:         NodeId(1),
 			arch:            "aarch64".into(),
+			guest_os:        crate::api::GuestOs::Linux,
 			backend:         "hvf".into(),
 			cpu_baseline:    "m4".into(),
 			has_snapshot:    true,

@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use vmon_cluster::NodeId;
 use vmon_node::{
 	api::{
-		AdoptSandbox, NetworkPolicy, PauseSandbox, ResumeSandbox, RouteState, SandboxInfo,
+		AdoptSandbox, GuestOs, NetworkPolicy, PauseSandbox, ResumeSandbox, RouteState, SandboxInfo,
 		SandboxRoute, SandboxState as NodeSandboxState,
 	},
 	client::{NodeClient, NodeError},
@@ -138,6 +138,18 @@ async fn choose_target(
 			row.id
 		)));
 	}
+	let guest_os = state
+		.store
+		.build(&row.build_id)
+		.await?
+		.map_or_else(GuestOs::default, |build| build.guest_os());
+	if !guest_os.is_linux() {
+		// Apple's saved state opens only on the Mac that wrote it.
+		return Err(ApiError::bad_request(format!(
+			"Sandbox \"{}\" runs macOS and cannot move to another node",
+			row.id
+		)));
+	}
 	let members = state.node_members();
 	let Some(cap) = members
 		.iter()
@@ -152,17 +164,18 @@ async fn choose_target(
 	}
 	let holders = builds::artifact_sources(state, &row.build_id).await?;
 	let request = PlacementRequest {
-		vcpus:        row.vcpus,
-		memory_mb:    row.memory_mb,
-		arch:         cap.arch,
-		backend:      cap.backend,
+		vcpus: row.vcpus,
+		memory_mb: row.memory_mb,
+		arch: cap.arch,
+		guest_os,
+		backend: cap.backend,
 		cpu_baseline: cap.cpu_baseline,
-		features:     sandbox_features(policy, &row.volume_mounts),
-		pinned:       requested.or(pin),
-		artifacts:    artifact_locations(&holders),
-		fetch:        scheduler::FetchCost::default(),
-		excluded:     vec![source],
-		gpus:         row.gpus,
+		features: sandbox_features(policy, &row.volume_mounts),
+		pinned: requested.or(pin),
+		artifacts: artifact_locations(&holders),
+		fetch: scheduler::FetchCost::default(),
+		excluded: vec![source],
+		gpus: row.gpus,
 	};
 	let statuses = scheduler::load_statuses(&state.cluster.kv).await?;
 	let candidate = state

@@ -35,7 +35,7 @@
 use chrono::{DateTime, SubsecRound, Utc};
 use serde::{Deserialize, Serialize};
 use vmon_cluster::kv::{Range, Scan};
-use vmon_node::api::{ArtifactInfo, BuildReason};
+use vmon_node::api::{ArtifactInfo, BuildReason, GuestOs};
 
 use super::{
 	Cursor, Read, Result, Store, Tx, from_micros, key, now, prefix,
@@ -174,6 +174,14 @@ impl BuildRow {
 	/// Parsed [`BuildStatus`].
 	pub fn status(&self) -> BuildStatus {
 		BuildStatus::parse(&self.status)
+	}
+
+	/// Guest OS of the finished build.
+	pub fn guest_os(&self) -> GuestOs {
+		self
+			.artifact
+			.as_ref()
+			.map_or_else(GuestOs::default, |artifact| artifact.guest_os)
 	}
 }
 

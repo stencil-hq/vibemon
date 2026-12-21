@@ -141,7 +141,7 @@ pub fn request_prefetches<S: BuildHasher>(
 		return;
 	}
 	let targets: Vec<NodeId> =
-		scheduler::prefetch_targets(members, statuses, &info.arch, holders, fetch)
+		scheduler::prefetch_targets(members, statuses, &info.arch, info.guest_os, holders, fetch)
 			.into_iter()
 			.filter(|node| state.scheduler.claim_prefetch(&info.build_id, *node))
 			.collect();
@@ -387,6 +387,7 @@ mod tests {
 			build_id:        build.into(),
 			node_id:         NodeId(node),
 			arch:            "aarch64".into(),
+			guest_os:        vmon_node::api::GuestOs::Linux,
 			backend:         "hvf".into(),
 			cpu_baseline:    "b".into(),
 			has_snapshot:    true,

@@ -14,7 +14,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-	api::{NetworkPolicy, SandboxInfo, SandboxState, VolumeMount},
+	api::{GuestOs, NetworkPolicy, SandboxInfo, SandboxState, VolumeMount},
+	macos::GuestFiles,
 	net::TapLease,
 };
 
@@ -46,6 +47,8 @@ pub struct SandboxMeta {
 	/// re-reserved by restart recovery.
 	#[serde(default)]
 	pub gpus:              Vec<String>,
+	#[serde(default, skip_serializing_if = "GuestOs::is_linux")]
+	pub guest_os:          GuestOs,
 }
 
 impl SandboxMeta {
@@ -96,6 +99,16 @@ impl SandboxPaths {
 	/// Live copy-on-write rootfs overlay.
 	pub fn rootfs(&self) -> PathBuf {
 		self.dir.join("rootfs.img")
+	}
+
+	/// Files of a live macOS guest; its disk is [`Self::rootfs`].
+	pub fn macos_files(&self) -> GuestFiles {
+		GuestFiles::new(&self.dir, self.rootfs())
+	}
+
+	/// Files of a paused macOS guest; its disk is [`Self::paused_rootfs`].
+	pub fn paused_macos_files(&self) -> GuestFiles {
+		GuestFiles::new(&self.paused, self.paused_rootfs())
 	}
 
 	pub fn console(&self) -> PathBuf {

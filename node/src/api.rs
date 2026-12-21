@@ -417,6 +417,24 @@ pub struct LogQuery {
 	pub search:    Option<String>,
 }
 
+/// Operating system of a guest. Records written before macOS guests existed
+/// have no such field and mean Linux.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GuestOs {
+	#[default]
+	Linux,
+	/// Runs only on nodes with macOS slots, cold-boots a clone of the build's
+	/// disk, and stays on its node: memory snapshots cannot move or fork.
+	Macos,
+}
+
+impl GuestOs {
+	pub const fn is_linux(&self) -> bool {
+		matches!(self, Self::Linux)
+	}
+}
+
 /// `POST /builds`: build a template on this node.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -544,6 +562,8 @@ pub struct ArtifactInfo {
 	pub build_id:        String,
 	pub node_id:         NodeId,
 	pub arch:            String,
+	#[serde(default, skip_serializing_if = "GuestOs::is_linux")]
+	pub guest_os:        GuestOs,
 	pub backend:         String,
 	pub cpu_baseline:    String,
 	pub has_snapshot:    bool,

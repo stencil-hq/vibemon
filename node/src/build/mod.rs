@@ -372,7 +372,8 @@ impl Builder {
 	/// hit returns immediately; otherwise artifacts are fetched from
 	/// `sources`. When no compatible snapshot is available (different
 	/// arch/backend/cpu baseline, or filesystem-only build) the template
-	/// snapshot is regenerated locally from the rootfs. Single-flight per build.
+	/// snapshot is regenerated locally from the rootfs; macOS builds have none
+	/// and always cold-boot. Single-flight per build.
 	pub async fn ensure(&self, build_id: &str, sources: &[String]) -> Result<ArtifactInfo> {
 		let store = &self.inner.store;
 		let lock = store.lock(build_id);
@@ -388,7 +389,7 @@ impl Builder {
 			}
 			store.fetch(build_id, sources).await?
 		};
-		if store.host().snapshot_compatible(&meta.info) {
+		if !meta.info.guest_os.is_linux() || store.host().snapshot_compatible(&meta.info) {
 			return Ok(meta.info);
 		}
 		let log = BuildLog::create(&store.build_dir(build_id)?.join("regenerate.log"));
