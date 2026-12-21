@@ -13,7 +13,7 @@ use std::{
 	sync::Arc,
 };
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::{
 	artifacts::copy::{clone_disk, move_disk, remove_disk},
@@ -96,19 +96,45 @@ impl GuestFiles {
 }
 
 /// One running macOS guest's slot; free again when dropped.
-pub type MacosSlot = OwnedSemaphorePermit;
+#[derive(Debug)]
+pub struct MacosSlot {
+	/// `None` only while dropping.
+	permit:  Option<OwnedSemaphorePermit>,
+	changed: Arc<Notify>,
+}
+
+impl Drop for MacosSlot {
+	fn drop(&mut self) {
+		// Freed first: whoever is notified must see the slot free.
+		self.permit.take();
+		self.changed.notify_one();
+	}
+}
 
 /// The macOS guest slots of this node.
 #[derive(Clone, Debug)]
 pub struct MacosSlots {
-	total: u32,
-	free:  Arc<Semaphore>,
+	total:   u32,
+	free:    Arc<Semaphore>,
+	changed: Arc<Notify>,
 }
 
 impl MacosSlots {
 	/// `total` slots; 0 (the default) = this node runs no macOS guests.
 	pub fn new(total: u32) -> Self {
-		Self { total, free: Arc::new(Semaphore::new(total as usize)) }
+		Self { total, free: Arc::new(Semaphore::new(total as usize)), changed: Arc::default() }
+	}
+
+	/// Waits until a slot was taken or freed since the last call. With so few
+	/// slots, drivers must learn of a change at once, not with the next periodic
+	/// report. For one waiting task.
+	pub async fn changed(&self) {
+		self.changed.notified().await;
+	}
+
+	fn slot(&self, permit: OwnedSemaphorePermit) -> MacosSlot {
+		self.changed.notify_one();
+		MacosSlot { permit: Some(permit), changed: Arc::clone(&self.changed) }
 	}
 
 	pub const fn total(&self) -> u32 {
@@ -123,19 +149,20 @@ impl MacosSlots {
 	/// A slot for a sandbox: `busy` when none is free, so the driver tries
 	/// another node or queues the job.
 	pub fn try_take(&self) -> Result<MacosSlot, ApiError> {
-		Arc::clone(&self.free).try_acquire_owned().map_err(|_| {
+		let permit = Arc::clone(&self.free).try_acquire_owned().map_err(|_| {
 			ApiError::busy(if self.total == 0 {
 				"this node runs no macOS guests".to_owned()
 			} else {
 				format!("all {} macOS guest slots of this node are taken", self.total)
 			})
-		})
+		})?;
+		Ok(self.slot(permit))
 	}
 
 	/// A slot for a template build, which waits for one.
 	pub async fn take(&self) -> anyhow::Result<MacosSlot> {
 		anyhow::ensure!(self.total > 0, "this node runs no macOS guests");
-		Ok(Arc::clone(&self.free).acquire_owned().await?)
+		Ok(self.slot(Arc::clone(&self.free).acquire_owned().await?))
 	}
 }
 
@@ -201,6 +228,29 @@ mod tests {
 		created.remove().unwrap();
 		created.remove().expect("removing nothing is fine");
 		fs::remove_dir_all(&root).unwrap();
+	}
+
+	#[tokio::test]
+	async fn taking_and_freeing_a_slot_are_reported_at_once() {
+		let slots = MacosSlots::new(1);
+		let within = std::time::Duration::from_secs(5);
+		let slot = slots.try_take().unwrap();
+		tokio::time::timeout(within, slots.changed())
+			.await
+			.expect("taking a slot is a change");
+		let waiting = tokio::spawn({
+			let slots = slots.clone();
+			async move {
+				slots.changed().await;
+				slots.used()
+			}
+		});
+		drop(slot);
+		let used = tokio::time::timeout(within, waiting)
+			.await
+			.expect("freeing a slot is a change")
+			.unwrap();
+		assert_eq!(used, 0, "the report must already count the slot as free");
 	}
 
 	#[tokio::test]

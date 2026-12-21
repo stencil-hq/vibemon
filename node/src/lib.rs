@@ -278,7 +278,10 @@ impl Node {
 			tokio::spawn(async move {
 				let mut ticker = tokio::time::interval(CAPACITY_INTERVAL);
 				loop {
-					ticker.tick().await;
+					tokio::select! {
+						_ = ticker.tick() => {},
+						() = macos_slots.changed() => {},
+					}
 					let usage = sandboxes.usage();
 					// Sysfs reads (GPU discovery) stay off the async workers.
 					let host_gpus = {
