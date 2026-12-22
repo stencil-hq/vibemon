@@ -5,10 +5,16 @@
 //! guest's data volume. Nodes then only clone it and need no privileges.
 
 use std::{
-	fs, io,
-	os::unix::fs::{MetadataExt, PermissionsExt, chown, fchown},
+	ffi::CString,
+	fs::{self, DirBuilder, File, OpenOptions, Permissions},
+	io::{self, Read, Write},
+	os::{
+		fd::{AsRawFd, FromRawFd, OwnedFd},
+		unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown},
+	},
 	path::{Path, PathBuf},
 	process::{Command, Stdio},
+	sync::atomic::{AtomicBool, Ordering},
 };
 
 use anyhow::{Context, bail, ensure};
@@ -16,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::GuestFiles;
-use crate::{artifacts::copy::clone_disk, oci::sha256_digest};
+use crate::{artifacts::sparse::data_extents, oci::sha256_digest};
 
 /// Where prepared images are kept unless `--macos-images` says otherwise.
 pub const DEFAULT_DIR: &str = "/usr/local/share/vmon/macos-images";
@@ -26,6 +32,8 @@ const DISK: &str = "disk.img";
 /// Facts about a prepared image; written last, so its presence marks the
 /// image complete.
 const IMAGE: &str = "image.json";
+/// Largest `config.json` of a source that is read.
+const CONFIG_LIMIT: u64 = 1 << 20;
 
 /// Prefix of a template's `fromImage` that names a prepared image.
 pub const PREFIX: &str = "macos:";
@@ -113,6 +121,10 @@ pub struct Prepare {
 }
 
 /// Prepares an image; `to` appears only once it is complete.
+///
+/// This runs as root while the source's owner, who is not trusted, may change
+/// the source at any moment. So the source is read only through descriptors
+/// checked once, and the image is built where only root can reach it.
 pub fn prepare(request: &Prepare) -> anyhow::Result<Image> {
 	ensure!(cfg!(target_os = "macos"), "macOS images can only be prepared on a Mac");
 	// SAFETY: geteuid has no preconditions.
@@ -121,49 +133,75 @@ pub fn prepare(request: &Prepare) -> anyhow::Result<Image> {
 		root,
 		"preparing an image needs root: the guest agent must be root-owned on the guest's disk"
 	);
-	ensure!(!request.to.exists(), "{} already exists", request.to.display());
-	let parent = request.to.parent().context("--to has no parent")?;
-	fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-	ensure_only_root_writes(&fs::canonicalize(parent)?)?;
-	let config: Value = serde_json::from_slice(
-		&fs::read(request.from.join("config.json"))
-			.with_context(|| format!("{} has no config.json", request.from.display()))?,
-	)?;
+	let to = std::path::absolute(&request.to)?;
+	ensure!(!to.exists(), "{} already exists", to.display());
+	let name = to.file_name().context("--to names no directory")?;
+	let to = image_parent(&to)?.join(name);
+
+	// Links to the directory itself are followed: Tart names cached images by
+	// one.
+	let from = OpenOptions::new()
+		.read(true)
+		.custom_flags(libc::O_DIRECTORY)
+		.open(&request.from)
+		.with_context(|| format!("opening {}", request.from.display()))?;
+	let mut config = Vec::new();
+	source_file(&from, "config.json")?
+		.take(CONFIG_LIMIT + 1)
+		.read_to_end(&mut config)?;
+	ensure!(config.len() as u64 <= CONFIG_LIMIT, "config.json is too large");
+	let config: Value = serde_json::from_slice(&config).context("parsing config.json")?;
 	ensure!(config["os"] == "darwin", "{} is not a macOS image", request.from.display());
 	let model = config["hardwareModel"]
 		.as_str()
 		.context("config.json has no hardwareModel")?;
+	let disk = source_file(&from, "disk.img")?;
+	let nvram = source_file(&from, "nvram.bin")?;
 	let agent = fs::read(&request.agent)
 		.with_context(|| format!("reading the guest agent {}", request.agent.display()))?;
 
-	let mut name = request.to.as_os_str().to_owned();
-	name.push(PARTIAL);
-	let staging = Staging(PathBuf::from(name));
+	catch_interrupts();
+	let staging = Staging::create(&to).context("creating the staging directory")?;
 	let dir = staging.0.as_path();
-	if dir.exists() {
-		fs::remove_dir_all(dir)?;
-	}
-	fs::create_dir(dir)?;
 	let files = GuestFiles::new(dir, dir.join(DISK));
-	clone_disk(&request.from.join("disk.img"), &files.disk).context("cloning the disk")?;
-	fs::copy(request.from.join("nvram.bin"), &files.aux).context("copying the boot storage")?;
-	// Both copies keep the source's owner, who could write to the disk while
-	// root works on it, and to the finished image, where every template starts.
-	for file in [&files.disk, &files.aux] {
-		chown(file, Some(0), Some(0))?;
-		fs::set_permissions(file, fs::Permissions::from_mode(0o644))?;
-	}
+	clone_disk_from(&disk, &files.disk).context("cloning the disk")?;
+	// Always a new file: a copy of the source's metadata would keep its ACL.
+	copy_bytes(&nvram, &files.aux).context("copying the boot storage")?;
 	fs::write(&files.identity, serde_json::to_vec(&json!({ "hardwareModel": model }))?)?;
 	install_agent(&files.disk, &dir.join("data"), &agent, &request.user)?;
 	let info = ImageInfo { user: request.user.clone(), agent_digest: sha256_digest(&agent) };
 	fs::write(dir.join(IMAGE), serde_json::to_vec_pretty(&info)?)?;
 	// The node clones the image as another user.
-	for file in [&files.identity, &dir.join(IMAGE)] {
-		fs::set_permissions(file, fs::Permissions::from_mode(0o644))?;
+	for file in [&files.disk, &files.aux, &files.identity, &dir.join(IMAGE)] {
+		fs::set_permissions(file, Permissions::from_mode(0o644))?;
 	}
-	fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
-	fs::rename(dir, &request.to)?;
-	Image::open(&request.to)
+	check_interrupted()?;
+	staging
+		.publish(&to)
+		.with_context(|| format!("publishing {}", to.display()))?;
+	Image::open(&to)
+}
+
+/// The directory of the absolute path `to`, created if needed, with every link
+/// resolved, so that what was checked is what gets used.
+fn image_parent(to: &Path) -> anyhow::Result<PathBuf> {
+	let parent = to.parent().context("--to has no parent")?;
+	let existing = parent
+		.ancestors()
+		.find(|dir| dir.exists())
+		.context("--to has no existing parent")?;
+	// Checked before creating anything below it.
+	let real = fs::canonicalize(existing)?;
+	ensure_only_root_writes(&real)?;
+	let parent = real.join(parent.strip_prefix(existing)?);
+	DirBuilder::new()
+		.recursive(true)
+		.mode(0o755)
+		.create(&parent)
+		.with_context(|| format!("creating {}", parent.display()))?;
+	let parent = fs::canonicalize(parent)?;
+	ensure_only_root_writes(&parent)?;
+	Ok(parent)
 }
 
 /// Refuses the (canonical) directory `dir` unless only root can change it and
@@ -181,8 +219,142 @@ fn ensure_only_root_writes(dir: &Path) -> anyhow::Result<()> {
 	Ok(())
 }
 
-/// Removes an unfinished image.
+/// `openat` that never follows a link in `name`, one path component.
+fn open_at(dir: &File, name: &str, flags: libc::c_int) -> io::Result<File> {
+	let name = CString::new(name)?;
+	// SAFETY: `dir` is open and `name` is a NUL-terminated string that outlives
+	// the call; the mode is read only with `O_CREAT`.
+	let fd = unsafe {
+		libc::openat(
+			dir.as_raw_fd(),
+			name.as_ptr(),
+			flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+			0o600 as libc::c_uint,
+		)
+	};
+	if fd < 0 {
+		return Err(io::Error::last_os_error());
+	}
+	// SAFETY: `openat` just returned this descriptor and nothing else owns it.
+	Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+/// Opens the file `name` of the source directory. It must be a plain file of
+/// the directory's owner: root reads it and publishes what it holds, so neither
+/// a link nor a hard link may lead to a file that owner cannot read.
+fn source_file(dir: &File, name: &str) -> anyhow::Result<File> {
+	// Nonblocking: opening a FIFO must not wait for its writer.
+	let file = open_at(dir, name, libc::O_RDONLY | libc::O_NONBLOCK)
+		.with_context(|| format!("opening {name} of the source, which must not be a link"))?;
+	let meta = file.metadata()?;
+	ensure!(meta.is_file(), "{name} of the source is not a regular file");
+	ensure!(
+		meta.uid() == dir.metadata()?.uid(),
+		"{name} of the source does not belong to the owner of its directory"
+	);
+	Ok(file)
+}
+
+/// Creates `dst`, root's own, with the content of `src`: a clone on the same
+/// APFS volume, a copy otherwise.
+fn clone_disk_from(src: &File, dst: &Path) -> anyhow::Result<()> {
+	#[cfg(target_os = "macos")]
+	{
+		use std::os::unix::ffi::OsStrExt;
+
+		/// From `<sys/clonefile.h>`; without it root's clone keeps the source's
+		/// owner.
+		const CLONE_NOOWNERCOPY: u32 = 0x0002;
+		let path = CString::new(dst.as_os_str().as_bytes())?;
+		// SAFETY: `src` is open and `path` is a NUL-terminated string that
+		// outlives the call.
+		let rc = unsafe {
+			libc::fclonefileat(src.as_raw_fd(), libc::AT_FDCWD, path.as_ptr(), CLONE_NOOWNERCOPY)
+		};
+		if rc == 0 {
+			// A clone may carry the source's ACL, which mode bits do not revoke.
+			run(Command::new("/bin/chmod").arg("-N").arg(dst))?;
+			return Ok(());
+		}
+		let error = io::Error::last_os_error();
+		if !matches!(error.raw_os_error(), Some(libc::ENOTSUP | libc::EXDEV)) {
+			return Err(error.into());
+		}
+	}
+	copy_bytes(src, dst)
+}
+
+/// Copies the bytes of `src`, and nothing else about it, into the new file
+/// `dst`; holes stay holes.
+fn copy_bytes(src: &File, dst: &Path) -> anyhow::Result<()> {
+	let len = src.metadata()?.len();
+	let dst = OpenOptions::new()
+		.write(true)
+		.create_new(true)
+		.mode(0o600)
+		.open(dst)?;
+	let mut buf = vec![0u8; 1 << 20];
+	for [start, extent] in data_extents(src, len)? {
+		let (mut at, end) = (start, start + extent);
+		while at < end {
+			check_interrupted()?;
+			let want = usize::try_from(end - at).map_or(buf.len(), |left| left.min(buf.len()));
+			src.read_exact_at(&mut buf[..want], at)?;
+			if buf[..want].iter().any(|byte| *byte != 0) {
+				dst.write_all_at(&buf[..want], at)?;
+			}
+			at += want as u64;
+		}
+	}
+	dst.set_len(len)?;
+	dst.sync_all()?;
+	Ok(())
+}
+
+/// Set by a signal that would have ended the command.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn note_interrupt(_: libc::c_int) {
+	INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
+/// Turns Ctrl-C, hang-up and termination into a failure of [`prepare`], so the
+/// disk is still detached and the unfinished image removed.
+fn catch_interrupts() {
+	for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+		// SAFETY: the handler only stores to an atomic, which is
+		// async-signal-safe.
+		unsafe { libc::signal(signal, note_interrupt as *const () as libc::sighandler_t) };
+	}
+}
+
+fn check_interrupted() -> anyhow::Result<()> {
+	ensure!(!INTERRUPTED.load(Ordering::Relaxed), "interrupted");
+	Ok(())
+}
+
+/// The directory an image is built in, beside where it will be. Only root can
+/// enter it, so nobody else holds anything of the image open when it is
+/// published. Removed unless published.
 struct Staging(PathBuf);
+
+impl Staging {
+	/// Each run has its own, so neither an interrupted run nor one still going
+	/// is in the way.
+	fn create(to: &Path) -> io::Result<Self> {
+		let mut name = to.as_os_str().to_owned();
+		name.push(format!(".{:08x}{PARTIAL}", rand::random::<u32>()));
+		let dir = PathBuf::from(name);
+		DirBuilder::new().mode(0o700).create(&dir)?;
+		Ok(Self(dir))
+	}
+
+	/// Moves the finished image to `to`; fails if another run got there first.
+	fn publish(self, to: &Path) -> io::Result<()> {
+		fs::set_permissions(&self.0, Permissions::from_mode(0o755))?;
+		fs::rename(&self.0, to)
+	}
+}
 
 impl Drop for Staging {
 	fn drop(&mut self) {
@@ -230,6 +402,8 @@ fn install_agent(disk: &Path, mount: &Path, agent: &[u8], user: &str) -> anyhow:
 ///
 /// The volume's content is not trusted and this runs as the Mac's root, so no
 /// symbolic link is followed: an absolute one leads onto the Mac's own disk.
+/// Each directory is opened from the one before it, so none can be swapped for
+/// a link between its check and its use.
 fn install_file(
 	mount: &Path,
 	path: &str,
@@ -241,28 +415,42 @@ fn install_file(
 		.trim_start_matches('/')
 		.rsplit_once('/')
 		.context("the path has no directory")?;
-	let mut at = mount.to_owned();
+	let mut at = OpenOptions::new()
+		.read(true)
+		.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+		.open(mount)?;
 	for dir in dirs.split('/') {
-		at.push(dir);
-		match fs::symlink_metadata(&at) {
-			Ok(meta) => ensure!(meta.is_dir(), "{} is not a real directory", at.display()),
-			Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&at)?,
-			Err(e) => return Err(e.into()),
+		let c_dir = CString::new(dir)?;
+		// SAFETY: `at` is open and `c_dir` is a NUL-terminated string that
+		// outlives the call.
+		let made = unsafe { libc::mkdirat(at.as_raw_fd(), c_dir.as_ptr(), 0o755) } == 0;
+		if !made {
+			let error = io::Error::last_os_error();
+			if error.kind() != io::ErrorKind::AlreadyExists {
+				return Err(error.into());
+			}
+		}
+		at = open_at(&at, dir, libc::O_RDONLY | libc::O_DIRECTORY)
+			.with_context(|| format!("{dir} of {path} is not a real directory"))?;
+		if made {
+			// Whatever the umask.
+			at.set_permissions(Permissions::from_mode(0o755))?;
 		}
 	}
-	at.push(name);
+	let c_name = CString::new(name)?;
 	// Removes a link itself, never what it points to.
-	match fs::remove_file(&at) {
-		Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
-		_ => {},
+	// SAFETY: `at` is open and `c_name` is a NUL-terminated string that outlives
+	// the call.
+	if unsafe { libc::unlinkat(at.as_raw_fd(), c_name.as_ptr(), 0) } != 0 {
+		let error = io::Error::last_os_error();
+		if error.kind() != io::ErrorKind::NotFound {
+			return Err(error.into());
+		}
 	}
-	let mut file = fs::OpenOptions::new()
-		.write(true)
-		.create_new(true)
-		.open(&at)?;
-	io::Write::write_all(&mut file, bytes)?;
+	let mut file = open_at(&at, name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
+	file.write_all(bytes)?;
 	fchown(&file, Some(uid), Some(gid))?;
-	file.set_permissions(fs::Permissions::from_mode(mode))?;
+	file.set_permissions(Permissions::from_mode(mode))?;
 	Ok(())
 }
 
@@ -286,7 +474,11 @@ fn property_list(command: &mut Command) -> anyhow::Result<Value> {
 		.stdin(Stdio::piped())
 		.stdout(Stdio::piped())
 		.spawn()?;
-	io::Write::write_all(&mut convert.stdin.take().context("plutil has no stdin")?, &plist)?;
+	convert
+		.stdin
+		.take()
+		.context("plutil has no stdin")?
+		.write_all(&plist)?;
 	let output = convert.wait_with_output()?;
 	ensure!(output.status.success(), "plutil could not convert the output of {command:?}");
 	Ok(serde_json::from_slice(&output.stdout)?)
@@ -321,8 +513,10 @@ impl Attached {
 
 	/// Detaches, reporting a failure: a disk still in use must not be cloned.
 	fn detach(mut self) -> anyhow::Result<()> {
-		let disk = std::mem::take(&mut self.disk);
-		run(Command::new("/usr/bin/hdiutil").args(["detach", &disk])).map(drop)
+		run(Command::new("/usr/bin/hdiutil").args(["detach", &self.disk]))?;
+		// Only now: while it is attached, dropping still forces it off.
+		self.disk.clear();
+		Ok(())
 	}
 }
 
@@ -414,6 +608,57 @@ mod tests {
 		assert!(installed.is_file());
 		assert_eq!(installed.permissions().mode() & 0o7777, 0o755);
 		assert_eq!(fs::read(libexec.join("agent")).unwrap(), b"new");
+	}
+
+	#[test]
+	fn a_link_in_the_source_is_refused() {
+		let dir = tempfile::tempdir().unwrap();
+		let source = dir.path().join("source");
+		fs::create_dir(&source).unwrap();
+		let secret = dir.path().join("secret");
+		fs::write(&secret, b"root only").unwrap();
+		let nvram = source.join("nvram.bin");
+		let from = File::open(&source).unwrap();
+
+		std::os::unix::fs::symlink(&secret, &nvram).unwrap();
+		source_file(&from, "nvram.bin").unwrap_err();
+
+		// A FIFO is refused rather than waited for.
+		fs::remove_file(&nvram).unwrap();
+		let fifo = CString::new(nvram.to_str().unwrap()).unwrap();
+		// SAFETY: `fifo` is a NUL-terminated string that outlives the call.
+		assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+		source_file(&from, "nvram.bin").unwrap_err();
+
+		// What was checked is what gets copied, whatever the name says later.
+		fs::remove_file(&nvram).unwrap();
+		let mut content = vec![0u8; 3 << 20];
+		content[0] = 1;
+		content[(3 << 20) - 1] = 2;
+		fs::write(&nvram, &content).unwrap();
+		let checked = source_file(&from, "nvram.bin").unwrap();
+		fs::remove_file(&nvram).unwrap();
+		std::os::unix::fs::symlink(&secret, &nvram).unwrap();
+		let copy = dir.path().join("aux.img");
+		copy_bytes(&checked, &copy).unwrap();
+		assert_eq!(fs::read(copy).unwrap(), content);
+	}
+
+	#[test]
+	fn an_interrupted_run_is_not_in_the_way_and_a_finished_image_stays() {
+		let dir = tempfile::tempdir().unwrap();
+		let to = dir.path().join("tahoe");
+		// Killed: nothing cleaned up.
+		std::mem::forget(Staging::create(&to).unwrap());
+
+		let (first, second) = (Staging::create(&to).unwrap(), Staging::create(&to).unwrap());
+		assert_eq!(fs::metadata(&first.0).unwrap().mode() & 0o077, 0, "only its owner gets in");
+		fs::write(first.0.join(IMAGE), "first").unwrap();
+		fs::write(second.0.join(IMAGE), "second").unwrap();
+		first.publish(&to).unwrap();
+		second.publish(&to).unwrap_err();
+		assert_eq!(fs::read_to_string(to.join(IMAGE)).unwrap(), "first");
+		assert_eq!(list(dir.path()), ["tahoe"]);
 	}
 
 	#[test]

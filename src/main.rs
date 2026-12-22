@@ -64,7 +64,7 @@ enum Command {
 #[derive(clap::Args)]
 struct MacosImageArgs {
 	/// Stopped VM or cached image in Tart's layout (`disk.img`, `nvram.bin`,
-	/// `config.json`).
+	/// `config.json`): plain files, not links, of the directory's owner.
 	#[arg(long)]
 	from:  std::path::PathBuf,
 	/// New directory for the prepared image, by default looked for in
