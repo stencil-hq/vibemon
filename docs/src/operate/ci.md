@@ -30,7 +30,7 @@ A job uses exactly one vmon label, `<size>[/<option>…]`. Besides it, only the 
 | `vmon` | Linux | 4 | 8 GiB |
 | `vmon-large` | Linux | 8 | 16 GiB |
 | `vmon-xlarge` | Linux | 16 | 32 GiB |
-| `vmon-macos` | macOS | 4 | 8 GiB |
+| `vmon-macos` | macOS | All cores of the Mac, within the team's limit | 8 GiB |
 
 | Option | Effect |
 |---|---|
@@ -50,7 +50,7 @@ Unknown sizes or options, a duplicate option, two vmon labels, another label, or
 ```yaml
 jobs:
   build:
-    runs-on: vmon-macos          # 4 vCPUs, 8 GiB; also [self-hosted, macos, arm64, vmon-macos]
+    runs-on: vmon-macos          # also [self-hosted, macos, arm64, vmon-macos]
     steps:
       - uses: actions/checkout@v4
       - run: xcodebuild -scheme App -destination 'platform=macOS' test
@@ -131,8 +131,9 @@ Private repositories only check the repository. When GitHub reports a refused jo
 | Other provisioning failures | Retried up to 3 times, then the job is `failed`. |
 | Job completes | Sandbox killed, runner removed from GitHub (retried while GitHub is unavailable). |
 | Job fails with `debug` | Sandbox kept 30 minutes (`held`), then killed. |
-| Runner idle for 10 minutes (its job ran elsewhere or was cancelled) | Runner removed, sandbox killed. |
-| Runner running for 6 hours | Runner removed, sandbox killed, job marked `failed`. |
+| Runner idle for 10 minutes (its job ran elsewhere or was cancelled) | Runner removed, sandbox killed. A `vmon-macos` job is `failed` after its third idle runner, which means the template's runner does not work. |
+| Runner running for 6 hours, counted from its sandbox's start | Runner removed, sandbox killed, job marked `failed`. |
+| No capacity for the job within 24 hours | Job marked `failed`. |
 
 Every minute the leader also asks GitHub to redeliver `workflow_job`, `installation`, and `installation_repositories` deliveries that failed in the last 24 hours (for example while the relay could not reach vmon; at most 3 times each). It reads only GitHub's failed deliveries, up to 10 pages of 100, and skips deliveries vmon itself answered with 2xx (it remembers their delivery IDs for 25 hours), so a relay failing after forwarding does not cause redeliveries. A `workflow_job` delivery that never reached vmon is redelivered even when it was another runner pool's job; vmon then ignores it. The leader also polls jobs whose webhooks seem lost, kills sandboxes with CI metadata that no runner record owns, and removes offline `vmon-` runners left registered on GitHub. Webhook handling is idempotent: a redelivered or late webhook never starts a second sandbox for a job, and a leader change resumes work where it stopped.
 

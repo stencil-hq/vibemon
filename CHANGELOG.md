@@ -6,13 +6,17 @@ All notable changes to this project are recorded here.
 
 ### Added (macOS sandboxes)
 
-- Apple Silicon nodes run macOS sandboxes (`vmon serve --macos-slots`, at most two per Mac) with commands, files, terminals, watches, ports, metrics and network rules as on Linux; pause and resume stay on the same Mac
+- Apple Silicon nodes run macOS sandboxes (`vmon serve --macos-slots`, at most two per Mac) with commands, files, terminals, watches, ports and metrics as on Linux, and the network rules of Mac nodes; pause and resume stay on the same Mac
+- `vmon serve --macos-memory-pause` keeps the memory of paused macOS sandboxes. It needs the Mac's screen lock turned off; without it, pauses keep the files only
 - Templates start from `fromImage: "macos:<name>"`, an image made by `vmon macos-image` from an installed macOS disk, for example one with Xcode
 - `runs-on: vmon-macos` runs GitHub Actions jobs on a macOS sandbox from `--ci-macos-template` (default `ci-macos`)
-- Template builds on a Mac node, of Linux templates too, no longer reach private networks or services of the Mac itself, as sandboxes never could; `--egress-internal-allow` still opens ranges
+- Template builds on a Mac node, of Linux templates too, no longer reach private networks; `--egress-internal-allow` still opens ranges
 - Sandboxes on every node can no longer reach `0.0.0.0/8` and multicast addresses, which led to the host or its network
+- Dashboard: nodes show their macOS slots (used / total), and the drain dialog says that macOS sandboxes stay
 - Auto-pause keeps a sandbox's files when its memory cannot be saved, instead of killing the sandbox
-- A restarted node ends the build VMs its previous process left behind
+- A restarted node ends the build VMs its previous process left behind, and VMs whose create or resume it cut off. A restart in the middle of a pause or snapshot no longer ends the sandbox
+- Sandboxes with a start and ready command are ready sooner: the ready command is checked at once and then after growing pauses, not every 2 s
+- CI jobs get their full 6 hours from the start of their sandbox. Waiting for capacity no longer counts, and ends after 24 hours
 - Signing `vmon` by hand on macOS now also needs the `com.apple.security.virtualization` entitlement, included in `hvf.entitlements` (`just build` applies it)
 
 ### Added (vmon CI)

@@ -113,8 +113,9 @@ UDP and ICMP follow steps 2–5.
 By default, sandboxes cannot reach these destinations:
 
 ```text
-10.0.0.0/8      100.64.0.0/10   127.0.0.0/8     169.254.0.0/16
-172.16.0.0/12   192.168.0.0/16  ::1/128         fc00::/7        fe80::/10
+0.0.0.0/8       10.0.0.0/8      100.64.0.0/10   127.0.0.0/8
+169.254.0.0/16  172.16.0.0/12   192.168.0.0/16  224.0.0.0/4
+::1/128         fc00::/7        fe80::/10
 ```
 
 `vmon serve --egress-internal-allow` (`VMON_EGRESS_INTERNAL_ALLOW`, comma-separated CIDRs) exempts ranges on that node, for example an internal package mirror:

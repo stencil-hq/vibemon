@@ -243,7 +243,7 @@ Details and the fixes made are listed in [`e2e/README.md`](https://github.com/st
   capacity, features, node-local volume pins): pause, transfer of the
   written disk and dirtied memory, resume. The sandbox ID, guest processes,
   and memory survive; connections open during the move drop. Sandboxes
-  without a compatible node, and GPU sandboxes, stay. `POST
+  without a compatible node, and GPU and macOS sandboxes, stay. `POST
   /admin/sandboxes/{id}/migrate` moves one sandbox on demand (vmon
   extension).
 
@@ -297,7 +297,8 @@ Details and the fixes made are listed in [`e2e/README.md`](https://github.com/st
   is `vibemon` (upstream `e2b`), the `desktop` wallpaper and the noVNC page
   title/icons are vibemon's. Protocol identifiers (`E2B_*` env vars, `/.e2b`,
   `/run/e2b*`, `e2b/*` MIME types, `events.e2b.local`, `user`, aliases) are
-  unchanged.
+  unchanged on Linux. macOS guests have `/var/run/e2b` instead of `/run/e2b`,
+  no `/.e2b`, and the image's account instead of `user`.
 
 ## 6. `e2b` CLI (`@e2b/cli` 2.21.2)
 

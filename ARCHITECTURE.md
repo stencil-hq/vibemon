@@ -733,7 +733,8 @@ under the 104-byte macOS `sun_path` limit.
   (`vm.nr_overcommit_hugepages`) also work but can stall a create for
   seconds in direct compaction on a fragmented host.
 - Pause = `pause` → `snapshot {name: "pause", base: "base"}` (plain
-  `snapshot` without a RAM base, e.g. after a cold boot) → SIGKILL; the
+  `snapshot` without a RAM base, e.g. after a cold boot) → SIGKILL (a macOS VM
+  quits first, so its slot is free only once Apple's VM is gone); the
   snapshot moves to `paused/<id>/snapshot`, the RAM base to
   `paused/<id>/base`, and the rootfs overlay to `paused/<id>/rootfs.img`;
   `paused/<id>/boot-init.json` records the build's kernel `init=` (carried
@@ -757,7 +758,7 @@ under the 104-byte macOS `sun_path` limit.
   `--disk-overlay-of paused/<id>/rootfs.img`; the RAM base (`paused/<id>/base`
   for a delta, else the snapshot itself) is re-linked to `snap/base`. On
   success the paused dir is kept until the next pause or kill (fork maps it
-  privately).
+  privately); a macOS guest's is deleted, because nothing maps it.
 - Portable pauses (`--object-store`/`VMON_OBJECT_STORE` =
   `s3://bucket/prefix` or `http(s)://endpoint/bucket/prefix`; endpoint,
   region and credentials from `VMON_S3_ENDPOINT`/`VMON_S3_REGION`/
@@ -823,7 +824,7 @@ under the 104-byte macOS `sun_path` limit.
   drain): the source pauses with `PauseSandbox.handover` — a normal pause
   that never starts the object-store upload — and serves the committed state:
   `GET /sandboxes/{id}/handover` (waits for the commit under the operation
-  lock; 409 unless paused and committed) lists every regular file under
+  lock; 409 unless paused and committed, 400 for macOS) lists every regular file under
   `paused/<id>/` except `committed` and dot/`*.tmp` files, as `paused/…`, plus
   `console.log` and `metrics.jsonl`, each as an `ArtifactFile` (extents +
   extent digest). A file that is the same inode as a file of the sandbox's
@@ -889,8 +890,10 @@ under the 104-byte macOS `sun_path` limit.
   resumes) then starts the template's service the way its snapshot captured
   it (`build::start_service`, shared with §8.6 step 4): after envd `/init`,
   the build's `startCmd` runs in the background (template user, workdir and
-  env; `bash -l -c` when the guest has `/bin/bash`) and `readyCmd` is polled
-  every 2 s (≤ 10 min, `sleep 20` without one); a failing start or ready
+  env; `bash -l -c` when the guest has `/bin/bash`) and `readyCmd` is polled at
+  once, then after pauses that double from 50 ms to 2 s (≤ 10 min, `sleep 20`
+  without one; ≤ 4 min in macOS guests, because each of their creates waits for
+  it and the driver gives a create 5 min); a failing start or ready
   command fails the boot. Without local build metadata (a fetched pause
   whose build is not on this node) no start command runs.
 - GPUs (`node::gpu`, Linux): every capacity tick discovers the assignable
@@ -976,7 +979,9 @@ under the 104-byte macOS `sun_path` limit.
   guest RAM takes minutes on a contended disk) and ends with the VMM's reply
   or exit.
 - Restart recovery: on start the node scans `sandboxes/`, reconnects to live
-  VMM sockets, kills orphans whose VMM is gone, and reports its sandbox set to
+  VMM sockets (resuming a guest that a cut-off pause or snapshot left paused),
+  kills orphans whose VMM is gone, ends VMs that a cut-off create or resume left
+  running, and reports its sandbox set to
   the driver reconciler via `GET /node/v1/sandboxes`. VMMs run in their own
   process group and survive `Node::shutdown` / a node restart by design.
 - A VMM that exits on its own (guest poweroff, hard deadline, crash) is
@@ -1233,7 +1238,7 @@ to its gossip are skipped. Prefetch sources are cluster URLs.
    virtio-fs shares, the build's vCPUs/memory, `--snapshot-root
    builds/<id>`): upstream `configure.sh` (`/.e2b`, user `user` with sudo,
    `/code`), envd `/init`, start `startCmd` in the background, poll
-   `readyCmd` every 2 s (≤ 10 min; default `sleep 20` when only `startCmd`
+   `readyCmd` (§8.2; default `sleep 20` when only `startCmd`
    is set), `fs_sync`, VMM `pause` + `snapshot` (`builds/<id>/snapshot`),
    `quit`.
 6. Record `meta.json`; report `ArtifactInfo`; logs stream into `build.log`
@@ -1416,19 +1421,16 @@ flag nothing is mapped there.
 `vmon vmm --macos-guest` runs one macOS guest on Apple's
 Virtualization.framework (Apple Silicon hosts). HVF cannot boot macOS: it needs
 Apple's platform device model, which only the framework provides.
-`node/tests/macos_vm.rs` drives it on a real guest. Not verified yet: saving
-and restoring a guest's memory, because the test Mac's screen was locked (see
-the host requirements below).
+`node/tests/macos_vm.rs` drives it on a real guest.
 
 - **Process contract**: same as the Linux VMM: control socket, `agent.sock`
   with the `SYNC` readiness rule, `status.json`, exit reasons,
   `--user-net-policy` and `set_net_policy`. `snapshot` with a `base`,
   `disk_snapshot` and `rearm_owner_lease` are refused with `bad_request`.
 - **Inputs**: `--disk` (raw image), `--aux` (the framework's auxiliary
-  storage), `--identity` (JSON `{hardwareModel, machineId}`, base64) and
-  `--mac`. The hardware model belongs to the installed disk. A missing
-  `machineId` is created and saved before the first boot, so every guest gets
-  its own.
+  storage) and `--identity` (JSON `{hardwareModel, machineId}`, base64). The
+  hardware model belongs to the installed disk. A missing `machineId` is
+  created and saved before the first boot, so every guest gets its own.
 - **Agent channel**: the guest agent listens on vsock port 4904
   (`proto::AGENT_VSOCK_PORT`) and the VMM connects, again whenever the stream
   ends. Host clients see the same single-client channel as on Linux.
@@ -1440,18 +1442,26 @@ the host requirements below).
   identity, MAC and sizes: no forks, no migration, no remote paging.
 - **Host requirements**: the binary needs the
   `com.apple.security.virtualization` entitlement (`hvf.entitlements`). The
-  user must be logged in on the Mac; saving also needs that session's screen
-  unlocked, because macOS withholds the encryption key otherwise.
+  user must be logged in on the Mac. Restoring saved memory also needs that
+  session's screen unlocked: macOS answers "permission denied" otherwise. Saving
+  may still succeed while it is locked, and the lock state cannot be read
+  reliably (a sleeping display counts as locked even with the lock off), so the
+  operator decides: only a node with `--macos-memory-pause` saves memory. Others
+  answer `macos_memory_pause` (400), and automatic pauses keep the files only.
 - **Slots** (`node::macos::MacosSlots`): `--macos-slots` (0–2, default 0)
   bounds the guests a node runs, since Apple allows two per Mac and the
   framework refuses a third. Every boot takes a slot first, and the task that
   waits for the VMM process holds it, so it is free exactly when the guest is
   gone. A create or resume without a free one is `busy`. A build waits for
-  one before it counts as building. An adopted guest takes its slot back after
-  a node restart.
-- **Trust**: a source disk of `vmon macos-image` is untrusted, so root follows
-  no link on it and mounts it `nosuid,nodev`. The directories above an image
-  must be writable by root alone, because the command works by path. Prepared
+  one before it counts as building, and takes it only when its VM is about to
+  start. Builds and sandboxes take turns: a slot a sandbox frees goes to the
+  oldest waiting build, and one a build frees is left to sandboxes for 20 s,
+  longer than a queued CI job's retry. An adopted guest takes its slot back
+  after a node restart, or runs on uncounted if the node now has fewer slots.
+- **Trust**: the source of `vmon macos-image` and its owner are untrusted. Root
+  opens each source file once, without following links, builds the image in a
+  staging directory only root can enter, and mounts the disk `nosuid,nodev`.
+  The directories above an image must be writable by root alone. Prepared
   images are open to every team. No guest starts without an egress filter:
   build VMs get the default policy, since user-mode NAT opens connections as
   the node's own user and would otherwise reach the Mac's loopback services.
@@ -1464,13 +1474,16 @@ the host requirements below).
 - **Builds**: `ArtifactInfo.guest_os = macos` marks a build whose
   `rootfs.ext4` is a raw macOS disk, with `aux.img` and `identity.json`
   beside it, and peers copy all three. It has no memory snapshot, so creates
-  always cold-boot. Its tens of GiB are hashed only when a peer asks for the
-  manifest, and never go to the object store.
+  always cold-boot. Its tens of GiB are hashed once, when somebody first asks
+  the building node for the manifest; a node that fetched the build keeps the
+  hashes it verified. They never go to the object store.
 - **Template builds** (`node::build::macos`): `fromImage: macos:<name>` names
   a prepared image in the node's `--macos-images` directory, which the node
   advertises as feature `macos-image:<name>`; `fromTemplate` works from any
-  macOS build. One VM on a clone of the base runs every step, checks the start
-  and ready commands, and shuts down. `COPY` files come through a read-only
+  macOS build. One VM on a clone of the base runs every step and shuts down. A
+  second one, on a clone that is thrown away, checks the start and ready
+  commands, so nothing they write is in the template. macOS builds are limited
+  by the slots, not by `--max-builds`. `COPY` files come through a read-only
   virtio-fs share. There is no step cache, and no memory snapshot, so every
   sandbox boots and runs the start command itself. The default user is the
   image's account; upstream's `USER user` phase does not run. Accounts, homes
@@ -1835,7 +1848,8 @@ secret" is whichever signs what vmon receives.
   label plus at most `self-hosted`/`linux`/`x64` (`vmon-macos`:
   `self-hosted`/`macos`/`arm64`); sizes `vmon-small` 2/4096,
   `vmon` 4/8192, `vmon-large` 8/16384, `vmon-xlarge` 16/32768, and the macOS
-  guest `vmon-macos` 4/8192 (vCPU/MiB); options `from=<template ref>` (default
+  guest `vmon-macos` 8192 MiB with all cores of its Mac (even, 4 to 32, within
+  the team's limit) (vCPU/MiB); options `from=<template ref>` (default
   `--ci-template`, `ci`; `vmon-macos`: `--ci-macos-template`, `ci-macos`),
   `debug`.
   Other vmon labels refuse the job at intake. `Store::record_ci_job` applies
@@ -1873,9 +1887,9 @@ secret" is whichever signs what vmon receives.
   reboot -ff`, then sysrq `b`; a guest reboot is a VM exit), else SIGKILLs
   `Runner.Worker`/`Runner.Listener`/`run.sh`/`run-helper.sh` and sleeps
   forever (a hook that merely fails lets `always()` steps and action
-  pre-scripts run). On `vmon-macos` the same command runs with no `user` or
-  `cwd` (envd's default user, `$HOME` set), changes to `$HOME/actions-runner`,
-  writes the gate there, and always exports GitHub's `ACTIONS_RESULTS_URL` (the
+  pre-scripts run). On `vmon-macos` the same command runs with no `user`
+  (envd's default user, `$HOME` set) in `~/actions-runner`, writes the gate
+  there, and always exports GitHub's `ACTIONS_RESULTS_URL` (the
   node's cache is unreachable from macOS guests). Its gate halts the guest
   (`sudo -n /sbin/halt -q`; a reboot does not end a macOS VM), then `pkill`s
   the wrapper scripts, listener and worker (with `-a`: they are the hook's
@@ -1897,8 +1911,10 @@ secret" is whichever signs what vmon receives.
   provisioned one (the gate already checked it).
   `completed` stops the runner; `debug` + `failure` holds it 30 min (job
   `held`, sandbox timeout extended), a job cancelled before it started
-  releases its runner. Idle runners stop after 10 min, every runner at 6 h
-  (a busy job is marked `failed`). Teardown: terminal stops (completed,
+  releases its runner. Idle runners stop after 10 min, every runner 6 h after
+  its sandbox started (a busy job is marked `failed`). A job still without a
+  sandbox after 24 h, GitHub's own queue limit, fails, and so does a macOS job
+  whose third runner stayed idle. Teardown: terminal stops (completed,
   hold over, 6 h, sandbox gone, stolen, provisioning failed) kill the
   sandbox first, then remove the GitHub registration (by id, or by name when
   the registration reply was lost; retried while GitHub fails, the app
@@ -2050,7 +2066,11 @@ secret" is whichever signs what vmon receives.
   `tag` (virtio-fs) instead of upstream's `nfs_target`. There is no MMDS:
   once a token is set, `/init` must present it in `X-Access-Token` **or**
   arrive from a loopback peer whose socket is owned by uid 0 (the agent's
-  GC4 tunnel), which is how the node rotates the token after a resume.
+  GC4 tunnel), which is how the node rotates the token after a resume. A macOS
+  guest can restart its agent, or itself, while the VM runs on, and the token
+  lives only in the agent's memory. So a macOS agent starts closed: it answers
+  only `/health` and `/init` until the node's `/init`, which must come through
+  the tunnel, and the node sends it again after every agent reconnect.
 - Workload cgroups (`user`, `ptys`, `system`) are created under envd's own
   cgroup v2 node (envd moves itself into `<own>/envd`); without a writable
   cgroup v2 the freeze endpoints are no-ops. envd remounts cgroup v2 with
@@ -2071,6 +2091,7 @@ secret" is whichever signs what vmon receives.
 |---|---|---|---|
 | node role | yes (x86_64, aarch64) | yes (aarch64 guests) | no (vmm only) |
 | driver role | yes | yes | no |
+| macOS guests (`vmon vmm --macos-guest`, §8.10) | — | up to two per Mac, on Virtualization.framework | — |
 | networking | TAP + NAT + egress proxy | user-net + packet filter | — |
 | CoW rootfs | block overlay + hard-linked base (any fs; overlay clones reflink on XFS/btrfs) | block overlay (clones via `fclonefileat`) | full copy (`--disk-overlay-of`) |
 | GPU passthrough (`vmon vmm --vfio-gpu`) | x86_64: whole NVIDIA GPU on `vfio-pci` or SR-IOV vGPU VF, direct boot, cold boot only (no pause/snapshot/fork) | — | — |
