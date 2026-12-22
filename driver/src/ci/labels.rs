@@ -60,6 +60,8 @@ impl Size {
 		}
 	}
 
+	/// vCPUs of the size; a `vmon-macos` runner gets at least this, up to
+	/// every core of its Mac.
 	pub const fn vcpus(self) -> u32 {
 		match self {
 			Self::Small => 2,

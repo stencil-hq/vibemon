@@ -70,6 +70,11 @@ pub struct FakeNode {
 	busy_creates:      u32,
 	/// Pauses that save memory fail, as on a Mac with a locked screen.
 	fail_memory_pause: bool,
+	/// Pauses that save memory are refused, as on a Mac without
+	/// `--macos-memory-pause`.
+	no_memory_pause:   bool,
+	/// Resumes are refused as `busy` (every macOS slot taken).
+	busy_resumes:      bool,
 	/// The next this many snapshots fail like a node out of disk.
 	fail_snapshots:    u32,
 	/// How long a create takes (a booting VM).
@@ -166,30 +171,52 @@ async fn fake_kill(State(node): State<Shared>, UrlPath(id): UrlPath<String>) -> 
 	}
 }
 
+/// A node refusal with its stable code.
+fn refusal(status: StatusCode, code: &str) -> Response {
+	let body = ErrorBody { code: code.into(), message: format!("refused: {code}") };
+	(status, Json(body)).into_response()
+}
+
 async fn fake_pause(
 	State(node): State<Shared>,
 	UrlPath(id): UrlPath<String>,
 	Json(req): Json<PauseSandbox>,
-) -> Result<Json<SandboxInfo>, StatusCode> {
+) -> Response {
 	let mut node = node.lock();
 	node.pauses.push((id.clone(), req.memory));
 	if req.memory && node.fail_memory_pause {
-		return Err(StatusCode::INTERNAL_SERVER_ERROR);
+		return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+	}
+	if req.memory && node.no_memory_pause {
+		return refusal(StatusCode::BAD_REQUEST, "macos_memory_pause");
 	}
 	if req.handover {
 		node.migration.handovers.push(id.clone());
 	}
-	let info = node.sandboxes.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
+	let Some(info) = node.sandboxes.get_mut(&id) else {
+		return StatusCode::NOT_FOUND.into_response();
+	};
 	info.state = NodeState::Paused;
-	Ok(Json(info.clone()))
+	Json(info.clone()).into_response()
 }
 
 async fn fake_resume(
 	State(node): State<Shared>,
 	UrlPath(id): UrlPath<String>,
 	Json(req): Json<ResumeSandbox>,
-) -> Result<Json<SandboxInfo>, StatusCode> {
+) -> Response {
 	let mut node = node.lock();
+	if node.busy_resumes {
+		return refusal(StatusCode::SERVICE_UNAVAILABLE, "busy");
+	}
+	resume_in(&mut node, id, req).into_response()
+}
+
+fn resume_in(
+	node: &mut FakeNode,
+	id: String,
+	req: ResumeSandbox,
+) -> Result<Json<SandboxInfo>, StatusCode> {
 	// A node adopting a pause from the object store learns it from the request.
 	if !node.sandboxes.contains_key(&id) && req.remote.is_some() {
 		let meta = req.meta.as_ref().ok_or(StatusCode::BAD_REQUEST)?;
@@ -730,6 +757,137 @@ async fn auto_pause_that_cannot_save_memory_pauses_without_it() {
 	h.finish().await;
 }
 
+/// A Mac's refusals: an explicit memory pause passes the node's 400 on and
+/// leaves the sandbox running, the automatic one keeps the files, and traffic
+/// to a paused sandbox that finds no free slot answers 503.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn macos_refusals_reach_the_client_and_automatic_pauses_keep_the_files() {
+	let h = harness().await;
+	h.fake.lock().no_memory_pause = true;
+	let body = json!({"templateID": "my-tpl", "autoPause": true, "autoResume": {"enabled": true}});
+	let (status, created, _) = h.api.call("POST", "/v2/sandboxes", Some(body)).await;
+	assert_eq!(status, StatusCode::CREATED, "{created}");
+	let id = created["sandboxID"].as_str().unwrap().to_owned();
+
+	let (status, refused, _) = h
+		.api
+		.call("POST", &format!("/sandboxes/{id}/pause"), Some(json!({})))
+		.await;
+	assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+	assert_eq!(refused["error_code"], "macos_memory_pause");
+	assert_eq!(get_route(&h.cluster.kv, &id).await.unwrap().unwrap().state, RouteState::Running);
+
+	let timeout_uri = format!("/sandboxes/{id}/timeout");
+	let (status, ..) = h
+		.api
+		.call("POST", &timeout_uri, Some(json!({"timeout": 1})))
+		.await;
+	assert_eq!(status, StatusCode::NO_CONTENT);
+	eventually("route removed", || async { get_route(&h.cluster.kv, &id).await.unwrap().is_none() })
+		.await;
+	assert_eq!(h.fake.lock().pauses[1..], [(id.clone(), true), (id.clone(), false)]);
+
+	h.fake.lock().busy_resumes = true;
+	let request = Request::builder()
+		.uri("/")
+		.header("host", format!("8000-{id}.e2b.test"))
+		.body(Body::empty())
+		.unwrap();
+	let ingress = crate::ingress::wrap(h.state.clone(), api::router(h.state.clone()));
+	let response = ingress.oneshot(request).await.unwrap();
+	assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+	let (_, detail, _) = h.api.call("GET", &format!("/sandboxes/{id}"), None).await;
+	assert_eq!(detail["state"], "paused");
+	assert_eq!(h.fake.lock().kills, [] as [String; 0]);
+	h.finish().await;
+}
+
+/// A resume the driver gave up on that the node completed is paused again; a
+/// locked Mac cannot save its memory, so the files are kept rather than lost
+/// with the VM at its deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_given_up_resume_is_paused_without_memory_when_memory_cannot_be_saved() {
+	let h = harness().await;
+	let (status, created) = h.create().await;
+	assert_eq!(status, StatusCode::CREATED, "{created}");
+	let id = created["sandboxID"].as_str().unwrap().to_owned();
+	let (status, ..) = h
+		.api
+		.call("POST", &format!("/sandboxes/{id}/pause"), Some(json!({})))
+		.await;
+	assert_eq!(status, StatusCode::NO_CONTENT);
+	{
+		let mut fake = h.fake.lock();
+		fake.fail_memory_pause = true;
+		fake.sandboxes.get_mut(&id).unwrap().state = NodeState::Running;
+	}
+	super::background::reconcile(&h.state, &mut super::background::Departures::default())
+		.await
+		.unwrap();
+	{
+		let fake = h.fake.lock();
+		assert_eq!(fake.pauses[1..], [(id.clone(), true), (id.clone(), false)]);
+		assert!(fake.kills.is_empty(), "{:?}", fake.kills);
+		assert_eq!(fake.sandboxes[&id].state, NodeState::Paused);
+	}
+	h.finish().await;
+}
+
+/// A copy a node only gossips (prefetched, never recorded) serves creates
+/// after the builder is gone, and is deleted with its template.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prefetched_copy_counts_as_a_holder() {
+	let h = harness().await;
+	let build_id = uuid::Uuid::new_v4().to_string();
+	let registered = h
+		.store
+		.register_build(&RegisterBuild {
+			team_id:               &h.team.id,
+			namespace:             &h.team.slug,
+			alias:                 "moved-tpl",
+			new_template_id:       "tpl0000000000000000p",
+			build_id:              &build_id,
+			tags:                  &["default".to_owned()],
+			vcpus:                 2,
+			memory_mb:             512,
+			disk_mb:               2048,
+			min_free_disk_mb:      None,
+			max_concurrent_builds: 10,
+		})
+		.await
+		.unwrap();
+	let RegisterOutcome::Registered { template_id, .. } = registered else {
+		panic!("{registered:?}")
+	};
+	// Built on a node that has left the cluster since.
+	let built = ArtifactInfo { node_id: NodeId(0xbad), ..artifact(&build_id) };
+	assert!(h.store.finish_build_ready(&build_id, &built).await.unwrap());
+	let cached = build_id.clone();
+	h.cluster
+		.update_meta(move |meta| meta.node.as_mut().unwrap().cached_builds = vec![cached]);
+	eventually("the copy in gossip", || async {
+		!builds::cached_holders(&h.state.node_members(), &build_id).is_empty()
+	})
+	.await;
+
+	let (status, created, _) = h
+		.api
+		.call("POST", "/v2/sandboxes", Some(json!({"templateID": "moved-tpl"})))
+		.await;
+	assert_eq!(status, StatusCode::CREATED, "{created}");
+	assert_eq!(h.fake.lock().creates[0].artifact_sources, [NODE]);
+	h.kill(created["sandboxID"].as_str().unwrap()).await;
+
+	let (status, ..) = h
+		.api
+		.call("DELETE", &format!("/templates/{template_id}"), None)
+		.await;
+	assert_eq!(status, StatusCode::NO_CONTENT);
+	builds::housekeeping(&h.state, Duration::from_hours(1)).await;
+	assert_eq!(h.fake.lock().deleted_artifacts, [build_id]);
+	h.finish().await;
+}
+
 /// Regression: a resume whose reply was lost (timeout) while the node did
 /// resume must keep the sandbox — dropping its route made the reconciler kill
 /// the VM and delete the paused state.
@@ -1027,7 +1185,7 @@ fn sized(vcpus: u32, memory_mb: u64) -> super::CreateSpec {
 		env_vars:              BTreeMap::new(),
 		volume_mounts:         Vec::new(),
 		s3_mounts:             Vec::new(),
-		resources:             Some(super::Resources { vcpus, memory_mb }),
+		resources:             Some(super::Resources { vcpus, memory_mb, all_cores: false }),
 		guest_os:              None,
 	}
 }

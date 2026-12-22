@@ -431,6 +431,8 @@ impl Drop for InflightGuard<'_> {
 /// guest needs a node with macOS slots (`NoCompatibleNode` otherwise), one of
 /// them free in the node's capacity (`NoCapacity` otherwise). Nodes publish a
 /// slot as used as soon as it is taken and answer `busy` when none is left.
+/// A Mac without a copy of the build also needs free disk for the copy: a
+/// macOS build is tens of GiB.
 ///
 /// When a holder of the build passes every filter, nodes that would copy
 /// more than [`LARGE_FETCH_BYTES`] of it ([`PlacementRequest::fetch`]) are
@@ -488,7 +490,15 @@ pub fn eligible<S: BuildHasher>(
 		let mem_cap = cap.memory_mb * MEMORY_OVERCOMMIT;
 		let vcpu_after = u64::from(cap.vcpus_used) + counters.claimed_vcpus + u64::from(req.vcpus);
 		let mem_after = cap.memory_used_mb + counters.claimed_memory_mb + req.memory_mb;
-		if vcpu_after > vcpu_cap || mem_after > mem_cap || cap.disk_free_mb < MIN_FREE_DISK_MB {
+		let copy_mb = if req.guest_os.is_linux() || artifact_nodes.contains(id) {
+			0
+		} else {
+			req.fetch.for_node(*id).div_ceil(1 << 20)
+		};
+		if vcpu_after > vcpu_cap
+			|| mem_after > mem_cap
+			|| cap.disk_free_mb < MIN_FREE_DISK_MB + copy_mb
+		{
 			continue;
 		}
 		// Headroom against what the node advertises, not the overcommitted
@@ -715,6 +725,30 @@ mod tests {
 		assert_eq!(place(&all[..1], &mac), Err(Unplaceable::NoCompatibleNode));
 		assert_eq!(place(&all[..2], &mac), Err(Unplaceable::NoCapacity));
 		assert_eq!(place(&all[1..2], &req()).unwrap(), [2], "Linux guests need no macOS slot");
+	}
+
+	#[test]
+	fn a_mac_without_room_for_the_copy_gets_no_create() {
+		let mac =
+			|id, disk_free_mb| node(id, |c| (c.macos_slots, c.disk_free_mb) = (2, disk_free_mb));
+		let holder = node(1, |c| (c.macos_slots, c.macos_used) = (2, 2));
+		let request = PlacementRequest {
+			guest_os: GuestOs::Macos,
+			artifacts: vec![ArtifactLocation {
+				node_id:      NodeId(1),
+				backend:      "hvf".into(),
+				cpu_baseline: "m4".into(),
+				has_snapshot: false,
+			}],
+			fetch: FetchCost { bytes: 60 << 30, ..FetchCost::default() },
+			..req()
+		};
+		let place = |members: &[(NodeId, MemberMeta)]| {
+			eligible(members, &HashMap::new(), &request, none).map(|c| ids(&c))
+		};
+		// Waits for the holder's slot instead of filling a disk.
+		assert_eq!(place(&[holder.clone(), mac(2, 20_000)]), Err(Unplaceable::NoCapacity));
+		assert_eq!(place(&[holder, mac(2, 20_000), mac(3, 70_000)]).unwrap(), [3]);
 	}
 
 	#[test]

@@ -158,14 +158,12 @@ fn results_url(route_file: &str) -> String {
 /// Writes the hook from `$<gate_env>`, points the runner at the results
 /// service (Linux: [`results_url`]; macOS: GitHub's), then execs `run.sh` with
 /// the JIT config from `$<jit_env>` (both unset first, so neither reaches the
-/// jobs' environment). The Linux command expects to run in the runner
-/// directory; the macOS one changes to it. Any failure stops before the runner
-/// starts.
+/// jobs' environment). The command expects to run in the runner directory.
+/// Any failure stops before the runner starts.
 pub fn start_command(guest_os: GuestOs, jit_env: &str, gate_env: &str) -> String {
-	let (enter, hook, results) = match guest_os {
-		GuestOs::Linux => (String::new(), HOOK_PATH.to_owned(), results_url(ROUTE_FILE)),
+	let (hook, results) = match guest_os {
+		GuestOs::Linux => (HOOK_PATH.to_owned(), results_url(ROUTE_FILE)),
 		GuestOs::Macos => (
-			format!("cd \"{MACOS_RUNNER_DIR}\"; "),
 			format!("\"{MACOS_RUNNER_DIR}/.vmon/job-started.sh\""),
 			format!(
 				"unset VMON_CACHE_URL; export ACTIONS_RESULTS_URL={}",
@@ -174,8 +172,8 @@ pub fn start_command(guest_os: GuestOs, jit_env: &str, gate_env: &str) -> String
 		),
 	};
 	format!(
-		"set -e; {enter}h={hook}; c=\"${jit_env}\"; unset {jit_env}; mkdir -p \"${{h%/*}}\"; rm -f \
-		 \"$h\"; printf '%s' \"${gate_env}\" > \"$h\"; chmod 555 \"$h\"; unset {gate_env}; export \
+		"set -e; h={hook}; c=\"${jit_env}\"; unset {jit_env}; mkdir -p \"${{h%/*}}\"; rm -f \"$h\"; \
+		 printf '%s' \"${gate_env}\" > \"$h\"; chmod 555 \"$h\"; unset {gate_env}; export \
 		 ACTIONS_RUNNER_HOOK_JOB_STARTED=\"$h\"; {results}; exec ./run.sh --jitconfig \"$c\""
 	)
 }
@@ -333,6 +331,7 @@ sleep() { printf 'blocked\n' >&3; exit 1; }
 		let output = Command::new("sh")
 			.arg("-c")
 			.arg(start_command(GuestOs::Macos, "VMON_CI_JITCONFIG", "VMON_CI_GATE"))
+			.current_dir(&runner)
 			.env_clear()
 			.env("PATH", "/usr/bin:/bin")
 			.env("HOME", home.path())

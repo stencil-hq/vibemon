@@ -2,7 +2,10 @@
 //! (`POST /v2/templates/{id}/builds/{buildID}`), cancellation, and template
 //! deletion (ARCHITECTURE.md §8.6, §9.1).
 
-use std::collections::{BTreeSet, HashMap};
+use std::{
+	cmp::Reverse,
+	collections::{BTreeSet, HashMap},
+};
 
 use serde::Deserialize;
 use vmon_cluster::{MemberMeta, NodeId};
@@ -12,7 +15,7 @@ use vmon_node::{
 };
 
 use super::{
-	artifact_sources,
+	artifacts::holder_nodes,
 	files::file_location,
 	names::{
 		StepInput, build_tags, lower_steps, new_template_id, parse_name,
@@ -229,7 +232,7 @@ pub async fn start_build(
 		(None, Some(parent_ref)) => {
 			let parent = parent_build(state, team, parent_ref).await?;
 			let arch = parent.arch.clone();
-			let sources = artifact_sources(state, &parent.id).await?;
+			let sources = holder_nodes(state, &parent.id, &state.node_members()).await?;
 			if sources.is_empty() {
 				return Err(ApiError::unavailable(format!(
 					"no node holding template '{parent_ref}' is available right now"
@@ -241,11 +244,8 @@ pub async fn start_build(
 			} else {
 				(req.start_cmd.clone(), req.ready_cmd.clone())
 			};
-			let base = BuildBase::Build {
-				build_id: parent.id.clone(),
-				sources:  sources.into_iter().map(|s| s.node_id).collect(),
-				guest_os: parent.guest_os(),
-			};
+			let base =
+				BuildBase::Build { build_id: parent.id.clone(), sources, guest_os: parent.guest_os() };
 			(base, arch, start_cmd, ready_cmd)
 		},
 		(None, None) => unreachable!("validated above"),
@@ -267,10 +267,21 @@ pub async fn start_build(
 		"fromImageRegistry": req.from_image_registry.as_ref().map(registry_kind),
 		"force": req.force,
 		"steps": steps,
+		// Kept verbatim by older drivers, unlike `artifact.guestOs`.
+		"guestOs": guest_os,
 	});
 	let statuses = node_statuses(state).await?;
-	let mut candidates =
-		builder_candidates(&state.node_members(), required_arch.as_deref(), guest_os, &statuses);
+	let parent_holders = match &base {
+		BuildBase::Build { sources, .. } => sources.as_slice(),
+		_ => &[],
+	};
+	let mut candidates = builder_candidates(
+		&state.node_members(),
+		required_arch.as_deref(),
+		guest_os,
+		parent_holders,
+		&statuses,
+	);
 	if let Some(name) = macos_image {
 		candidates.retain(|(_, meta)| has_macos_image(meta, name));
 		if candidates.is_empty() {
@@ -484,11 +495,14 @@ async fn node_statuses(state: &AppState) -> ApiResult<HashMap<NodeId, String>> {
 /// Builder candidates in preference order: alive nodes with capacity info,
 /// not draining (by gossip or admin status), running `guest_os` guests, of
 /// `required_arch` — else of the most common architecture (ties prefer
-/// `x86_64`) — by free capacity.
+/// `x86_64`) — by free capacity. A macOS build waits on its node for a slot
+/// and copies a parent it lacks as a whole image, so nodes with a free slot
+/// come first, then those among `parent_holders`.
 pub(super) fn builder_candidates(
 	members: &[(NodeId, MemberMeta)],
 	required_arch: Option<&str>,
 	guest_os: GuestOs,
+	parent_holders: &[NodeId],
 	statuses: &HashMap<NodeId, String>,
 ) -> Vec<(NodeId, MemberMeta)> {
 	let eligible: Vec<&(NodeId, MemberMeta)> = members
@@ -523,7 +537,20 @@ pub(super) fn builder_candidates(
 		.filter(|(_, meta)| meta.node.as_ref().is_some_and(|cap| cap.arch == arch))
 		.cloned()
 		.collect();
-	out.sort_by_key(|(id, meta)| (std::cmp::Reverse(free_score(meta)), *id));
+	out.sort_by_key(|(id, meta)| {
+		let macos = !guest_os.is_linux();
+		let free_slot = macos
+			&& meta
+				.node
+				.as_ref()
+				.is_some_and(|cap| cap.macos_used < cap.macos_slots);
+		(
+			Reverse(free_slot),
+			Reverse(macos && parent_holders.contains(id)),
+			Reverse(free_score(meta)),
+			*id,
+		)
+	});
 	out
 }
 
@@ -621,7 +648,7 @@ mod tests {
 			node(3, "aarch64", 4000, 0, false),
 			node(4, "aarch64", 9000, 3, false),
 		];
-		assert_eq!(ids(&builder_candidates(&members, None, GuestOs::Linux, &HashMap::new())), [
+		assert_eq!(ids(&builder_candidates(&members, None, GuestOs::Linux, &[], &HashMap::new())), [
 			3, 4, 1
 		]);
 	}
@@ -629,9 +656,11 @@ mod tests {
 	#[test]
 	fn arch_tie_prefers_x86_64_and_required_arch_is_a_hard_filter() {
 		let members = vec![node(1, "aarch64", 9000, 0, false), node(2, "x86_64", 1000, 0, false)];
-		assert_eq!(ids(&builder_candidates(&members, None, GuestOs::Linux, &HashMap::new())), [2]);
+		assert_eq!(ids(&builder_candidates(&members, None, GuestOs::Linux, &[], &HashMap::new())), [
+			2
+		]);
 		let of_arch =
-			|arch| builder_candidates(&members, Some(arch), GuestOs::Linux, &HashMap::new());
+			|arch| builder_candidates(&members, Some(arch), GuestOs::Linux, &[], &HashMap::new());
 		assert_eq!(ids(&of_arch("aarch64")), [1]);
 		let candidates = of_arch("riscv64");
 		assert!(candidates.is_empty(), "unexpected candidates: {candidates:?}");
@@ -642,7 +671,7 @@ mod tests {
 		let mut members =
 			vec![node(1, "aarch64", 9000, 0, false), node(2, "aarch64", 1000, 0, false)];
 		let of_macos = |members: &[(NodeId, MemberMeta)]| {
-			ids(&builder_candidates(members, Some("aarch64"), GuestOs::Macos, &HashMap::new()))
+			ids(&builder_candidates(members, Some("aarch64"), GuestOs::Macos, &[], &HashMap::new()))
 		};
 		assert!(of_macos(&members).is_empty(), "ARM alone does not run macOS");
 		let cap = members[1].1.node.as_mut().unwrap();
@@ -656,6 +685,24 @@ mod tests {
 	}
 
 	#[test]
+	fn macos_builds_prefer_a_free_slot_then_the_parents_holders() {
+		let mac = |id, free_mem, used| {
+			let mut member = node(id, "aarch64", free_mem, 0, false);
+			let cap = member.1.node.as_mut().unwrap();
+			(cap.macos_slots, cap.macos_used) = (2, used);
+			member
+		};
+		let members = vec![mac(1, 9000, 2), mac(2, 1000, 1), mac(3, 500, 0)];
+		let order = |guest_os, holders: &[NodeId]| {
+			ids(&builder_candidates(&members, None, guest_os, holders, &HashMap::new()))
+		};
+		assert_eq!(order(GuestOs::Macos, &[]), [2, 3, 1], "a full Mac comes last");
+		assert_eq!(order(GuestOs::Macos, &[NodeId(1)]), [2, 3, 1], "a full holder waits too");
+		assert_eq!(order(GuestOs::Macos, &[NodeId(3)]), [3, 2, 1]);
+		assert_eq!(order(GuestOs::Linux, &[NodeId(3)]), [1, 2, 3], "Linux ranks by capacity");
+	}
+
+	#[test]
 	fn draining_and_admin_status_exclude_nodes() {
 		let members = vec![
 			node(1, "x86_64", 9000, 0, true),
@@ -664,6 +711,6 @@ mod tests {
 		];
 		let statuses =
 			HashMap::from([(NodeId(2), "unhealthy".to_owned()), (NodeId(3), "ready".to_owned())]);
-		assert_eq!(ids(&builder_candidates(&members, None, GuestOs::Linux, &statuses)), [3]);
+		assert_eq!(ids(&builder_candidates(&members, None, GuestOs::Linux, &[], &statuses)), [3]);
 	}
 }

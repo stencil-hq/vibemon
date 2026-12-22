@@ -55,8 +55,11 @@ const RECONCILE: Duration = Duration::from_mins(1);
 pub(super) const RETRY: Duration = Duration::from_secs(15);
 /// An idle runner (no job) is removed after this long.
 pub(super) const IDLE_LIMIT: Duration = Duration::from_mins(10);
-/// Runtime cap of a runner.
+/// Runtime cap of a runner, counted from when its sandbox exists.
 pub(super) const RUNTIME_LIMIT: Duration = Duration::from_hours(6);
+/// A runner still without a sandbox after this long fails its job: GitHub
+/// drops a job queued that long itself.
+const QUEUE_LIMIT: Duration = Duration::from_hours(24);
 /// Sandbox timeout: the runtime cap plus teardown slack.
 pub(super) const SANDBOX_TIMEOUT: Duration = Duration::from_mins(6 * 60 + 10);
 /// A provisioning claim older than this is taken over (a sandbox create
@@ -82,6 +85,7 @@ const REDELIVER_PAGES: u32 = 10;
 /// Directory of the runner in the Linux `ci` image, and its user. A macOS
 /// template keeps the runner in its default user's home instead.
 const RUNNER_DIR: &str = "/home/user/actions-runner";
+const MACOS_RUNNER_DIR: &str = "~/actions-runner";
 const RUNNER_USER: &str = "user";
 /// Sandbox metadata keys.
 pub const META_JOB: &str = "vmon.ci.job";
@@ -186,18 +190,23 @@ pub(super) async fn pass(state: &AppState) -> Result<(), ApiError> {
 	cache::sync_grants(state, cache_github, &runners, &jobs).await;
 	for runner in &runners {
 		let name = runner.name.clone();
-		let expired = runner.created_at + chrono(RUNTIME_LIMIT) <= now;
-		let stop = match runner.state {
+		let limit = if runner.sandbox_id.is_some() {
+			RUNTIME_LIMIT
+		} else {
+			QUEUE_LIMIT
+		};
+		let expired = runner.created_at + chrono(limit) <= now;
+		let next = match runner.state {
 			// A surplus or idle runner GitHub keeps refusing to delete must
 			// still go at the runtime cap.
 			RunnerState::Stopping
 				if expired && runner.stop.is_some_and(StopReason::yields_to_busy) =>
 			{
-				Some(StopReason::Expired)
+				Some(RunnerStep::Stop(StopReason::Expired))
 			},
 			RunnerState::Stopping => None,
 			RunnerState::Held if runner.held_until.is_some_and(|until| until <= now) => {
-				Some(StopReason::Released)
+				Some(RunnerStep::Stop(StopReason::Released))
 			},
 			RunnerState::Held => {
 				let (task_state, held) = (state.clone(), runner.clone());
@@ -206,13 +215,18 @@ pub(super) async fn pass(state: &AppState) -> Result<(), ApiError> {
 				});
 				continue;
 			},
-			_ if expired => Some(StopReason::Expired),
+			// It never got a sandbox: a fresh runner would only wait again.
+			RunnerState::Pending | RunnerState::Creating if expired => Some(RunnerStep::Abandon {
+				refuse: false,
+				reason: "no capacity for the job within 24 hours".into(),
+			}),
+			_ if expired => Some(RunnerStep::Stop(StopReason::Expired)),
 			RunnerState::Idle
 				if runner
 					.idle_since
 					.is_some_and(|since| since + chrono(IDLE_LIMIT) <= now) =>
 			{
-				Some(StopReason::Idle)
+				Some(RunnerStep::Stop(StopReason::Idle))
 			},
 			RunnerState::Pending | RunnerState::Creating | RunnerState::Registering => {
 				let due = runner.next_try_at.is_none_or(|at| at <= now);
@@ -229,11 +243,11 @@ pub(super) async fn pass(state: &AppState) -> Result<(), ApiError> {
 			},
 			_ => continue,
 		};
-		if let Some(stop) = stop {
-			state
-				.store
-				.step_ci_runner(&name, None, &RunnerStep::Stop(stop))
-				.await?;
+		if let Some(next) = next
+			&& let Err(error) = state.store.step_ci_runner(&name, None, &next).await
+		{
+			tracing::warn!(%error, runner = %name, "stopping a CI runner failed");
+			continue;
 		}
 		let (task_state, github) = (state.clone(), github.clone());
 		spawn_once(state, runner_key(&name), async move {
@@ -475,6 +489,7 @@ async fn create_sandbox(
 		resources:             Some(Resources {
 			vcpus:     runner.spec.size.vcpus(),
 			memory_mb: runner.spec.size.memory_mb(),
+			all_cores: guest_os == GuestOs::Macos,
 		}),
 	};
 	let created = lifecycle::create(state, &team, spec)
@@ -617,8 +632,21 @@ async fn ensure_sandbox(state: &AppState, runner: &CiRunnerRow) -> Option<String
 	let created = RunnerStep::Created { sandbox_id: id.clone(), node_id: node };
 	if !step(state, name, attempt, &created).await {
 		// The claim was lost or the runner is gone. A newer claim may adopt
-		// this sandbox, so it is not killed here: the orphan reaper kills it
-		// once no runner record owns it.
+		// this sandbox, so it is left to it (the orphan reaper kills it once no
+		// runner record owns it). A runner released meanwhile (the job was
+		// cancelled during the boot) needs it no more: free its slot now.
+		let released = match state.store.ci_runner(name).await {
+			Ok(runner) => {
+				runner.is_none_or(|r| r.state == RunnerState::Stopping && r.sandbox_id.is_none())
+			},
+			Err(error) => {
+				tracing::warn!(%error, runner = name, "reading a CI runner failed");
+				false
+			},
+		};
+		if released {
+			kill(state, &id).await;
+		}
 		return None;
 	}
 	tracing::info!(runner = name, sandbox = %id, adopted = !fresh, "CI runner sandbox ready");
@@ -649,9 +677,10 @@ async fn gate_for(state: &AppState, runner: &CiRunnerRow) -> Result<String, Stri
 	Ok(gate::job_started_hook(runner.spec.size.guest_os(), &runner.repo, private, &policy))
 }
 
-/// Starts the runner as the runner user (detached): writes the job gate
-/// hook, then `run.sh --jitconfig <config>` ([`gate::start_command`]). The
-/// runner user of a macOS guest is its template's default user.
+/// Starts the runner as the runner user (detached) in the runner directory:
+/// writes the job gate hook, then `run.sh --jitconfig <config>`
+/// ([`gate::start_command`]). The runner user of a macOS guest is its
+/// template's default user.
 async fn start_runner(
 	state: &AppState,
 	sandbox_id: &str,
@@ -664,9 +693,11 @@ async fn start_runner(
 		.map_err(|error| error.message)?
 		.ok_or_else(|| format!("sandbox {sandbox_id} is not running"))?;
 	let client = state.node(route.node_id).map_err(|error| error.message)?;
+	// The agent refuses a missing directory, so a template without the runner
+	// fails here instead of starting a shell that exits at once.
 	let (cwd, user) = match guest_os {
 		GuestOs::Linux => (Some(RUNNER_DIR.into()), Some(RUNNER_USER.into())),
-		GuestOs::Macos => (None, None),
+		GuestOs::Macos => (Some(MACOS_RUNNER_DIR.into()), None),
 	};
 	let request = StartProcess {
 		cmd: "/bin/sh".into(),
@@ -875,7 +906,12 @@ async fn reap_sandboxes(
 				|| (runner.sandbox_id.is_none()
 					&& matches!(runner.state, RunnerState::Creating | RunnerState::Pending))
 		});
-		if !owned && row.started_at < grace {
+		// A record missing from `runners` may only be unreadable (or newer
+		// than the listing): then it still owns its sandbox.
+		if !owned
+			&& row.started_at < grace
+			&& (runners.contains_key(name) || matches!(state.store.ci_runner(name).await, Ok(None)))
+		{
 			tracing::info!(sandbox = %row.id, runner = %name, "killing an orphaned CI sandbox");
 			kill(state, &row.id).await;
 		}
@@ -903,11 +939,13 @@ async fn stop_lost_runners(
 			.is_some_and(|row| row.state() != SandboxState::Killed);
 		if !alive {
 			tracing::warn!(runner = %runner.name, sandbox, "CI runner sandbox ended");
-			state
-				.store
-				.step_ci_runner(&runner.name, None, &RunnerStep::Stop(StopReason::Gone))
-				.await?;
-			state.ci.wake();
+			let stop = RunnerStep::Stop(StopReason::Gone);
+			match state.store.step_ci_runner(&runner.name, None, &stop).await {
+				Ok(_) => state.ci.wake(),
+				Err(error) => {
+					tracing::warn!(%error, runner = %runner.name, "stopping a CI runner failed");
+				},
+			}
 		}
 	}
 	Ok(())
@@ -1010,7 +1048,9 @@ async fn poll_jobs(state: &AppState, github: &Github) -> Result<(), ApiError> {
 			continue;
 		};
 		let update = super::webhook::job_update(status, job, &reported);
-		state.store.record_ci_job(&update).await?;
+		if let Err(error) = state.store.record_ci_job(&update).await {
+			tracing::warn!(%error, job = id, "recording a polled CI job failed");
+		}
 	}
 	Ok(())
 }
@@ -1043,8 +1083,9 @@ async fn reap_github_runners(
 				&& !runners.contains_key(&runner.name)
 				&& runner.status == "offline"
 				&& !runner.busy;
-			// A runner recorded since the reconcile started is not an orphan.
-			if candidate && state.store.ci_runner(&runner.name).await?.is_none() {
+			// A runner recorded since the reconcile started (or one whose record
+			// cannot be read) is not an orphan.
+			if candidate && matches!(state.store.ci_runner(&runner.name).await, Ok(None)) {
 				tracing::info!(runner = %runner.name, %repo, "removing an orphaned GitHub runner");
 				let _ = github.delete_runner(installation, &repo, runner.id).await;
 			}

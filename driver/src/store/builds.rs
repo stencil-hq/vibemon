@@ -176,12 +176,17 @@ impl BuildRow {
 		BuildStatus::parse(&self.status)
 	}
 
-	/// Guest OS of the finished build.
+	/// Guest OS of the build: the one its `spec` names, else its artifact's.
+	/// A driver that predates macOS builds may record the result and drops
+	/// `artifact.guestOs` doing so, but keeps the spec as it is. Snapshots
+	/// have no spec.
 	pub fn guest_os(&self) -> GuestOs {
 		self
-			.artifact
+			.spec
 			.as_ref()
-			.map_or_else(GuestOs::default, |artifact| artifact.guest_os)
+			.and_then(|spec| GuestOs::deserialize(spec.get("guestOs")?).ok())
+			.or_else(|| self.artifact.as_ref().map(|artifact| artifact.guest_os))
+			.unwrap_or_default()
 	}
 }
 

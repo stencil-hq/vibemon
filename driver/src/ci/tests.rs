@@ -752,11 +752,16 @@ async fn macos_jobs_run_only_on_macos_templates() {
 		let fake = h.fake.lock();
 		assert_eq!(fake.creates.len(), 1);
 		let create = &fake.creates[0];
-		assert_eq!((create.vcpus, create.memory_mb), (4, 8192));
+		// Every core of the fake node's Mac, within the team's limit.
+		assert_eq!((create.vcpus, create.memory_mb), (8, 8192));
 		let (_, process) = &fake.processes[0];
-		assert_eq!((process.user.as_deref(), process.cwd.as_deref()), (None, None));
+		// The agent refuses a missing directory: a template without the runner
+		// fails the job instead of looping.
+		assert_eq!(
+			(process.user.as_deref(), process.cwd.as_deref()),
+			(None, Some("~/actions-runner"))
+		);
 		let command = process.args.concat();
-		assert!(command.contains("cd \"$HOME/actions-runner\""), "{command}");
 		assert!(command.ends_with("exec ./run.sh --jitconfig \"$c\""), "{command}");
 		assert!(!command.contains("JIT-"), "the JIT config stays out of argv");
 		assert_eq!(process.envs["VMON_CI_JITCONFIG"], "JIT-vmon-32-1");
@@ -766,6 +771,137 @@ async fn macos_jobs_run_only_on_macos_templates() {
 			assert!(!command.contains(linux_only) && !gate.contains(linux_only), "{command}");
 		}
 	}
+	h.finish().await;
+}
+
+/// Rewrites the stored record at `key`, as time or another driver would.
+async fn edit_record(h: &Harness, key: &str, edit: impl FnOnce(&mut Value)) {
+	let entry = h.cluster.kv.get(key).await.unwrap().unwrap();
+	let mut record: Value = serde_json::from_slice(&entry.value).unwrap();
+	edit(&mut record);
+	h.cluster
+		.kv
+		.put(key, serde_json::to_vec(&record).unwrap(), None)
+		.await
+		.unwrap();
+}
+
+/// Publishes `used` of the node's macOS slots as taken.
+async fn use_macos_slots(h: &Harness, used: u32) {
+	h.cluster
+		.update_meta(move |meta| meta.node.as_mut().unwrap().macos_used = used);
+	eventually("the macOS slots in gossip", || async {
+		h.state.node_members().iter().any(|(_, meta)| {
+			meta
+				.node
+				.as_ref()
+				.is_some_and(|node| node.macos_used == used)
+		})
+	})
+	.await;
+}
+
+fn hours_ago(hours: i64) -> Value {
+	json!(store::now() - chrono::Duration::hours(hours))
+}
+
+/// The 6 hours of a job start with its sandbox, not while it waits for a
+/// Mac's slot; a runner that never gets one fails its job after 24 hours.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_for_a_slot_is_not_runtime() {
+	let (github_url, _github) = fake_github().await;
+	let h = harness_with(|config| {
+		config.ci_github_api = github_url;
+		config.ci_macos_template = "mac-tpl".into();
+	})
+	.await;
+	super::spawn_controller(h.state.clone());
+	configure(&h).await;
+	macos_template(&h, "mac-tpl").await;
+	use_macos_slots(&h, 2).await;
+
+	deliver(&h, "workflow_job", &payload("queued", 40, &["vmon-macos"], None, true)).await;
+	eventually("the job waiting", || async { job_state(&h, 40).await == JobState::Waiting }).await;
+	use_macos_slots(&h, 0).await;
+	edit_record(&h, "db/ci_runner/vmon-40-1", |runner| {
+		runner["created_at"] = hours_ago(7);
+		runner["next_try_at"] = Value::Null;
+	})
+	.await;
+	eventually("the runner started", || async { !h.fake.lock().processes.is_empty() }).await;
+	let runner = h.store.ci_runner("vmon-40-1").await.unwrap().unwrap();
+	assert!(runner.created_at > store::now() - chrono::Duration::hours(1), "the limit starts now");
+	assert_eq!(h.fake.lock().kills, [] as [String; 0]);
+
+	use_macos_slots(&h, 2).await;
+	deliver(&h, "workflow_job", &payload("queued", 41, &["vmon-macos"], None, true)).await;
+	eventually("the job waiting", || async { job_state(&h, 41).await == JobState::Waiting }).await;
+	edit_record(&h, "db/ci_runner/vmon-41-1", |runner| runner["created_at"] = hours_ago(25)).await;
+	eventually("the job failed", || async { job_state(&h, 41).await == JobState::Failed }).await;
+	let job = h.store.ci_job(41).await.unwrap().unwrap();
+	assert_eq!(job.reason.as_deref(), Some("no capacity for the job within 24 hours"));
+	assert_eq!(job.provisions, 1, "no fresh runner waits again");
+	h.finish().await;
+}
+
+/// A macOS template whose runner starts but never takes the job fails it
+/// after three runners instead of holding a slot forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_macos_runner_that_never_takes_its_job_fails_it() {
+	let (github_url, _github) = fake_github().await;
+	let h = harness_with(|config| {
+		config.ci_github_api = github_url;
+		config.ci_macos_template = "mac-tpl".into();
+	})
+	.await;
+	super::spawn_controller(h.state.clone());
+	configure(&h).await;
+	macos_template(&h, "mac-tpl").await;
+
+	deliver(&h, "workflow_job", &payload("queued", 45, &["vmon-macos"], None, true)).await;
+	for n in 1..=3 {
+		let name = format!("vmon-45-{n}");
+		eventually("the runner idle", || async {
+			h.store
+				.ci_runner(&name)
+				.await
+				.unwrap()
+				.is_some_and(|runner| runner.state == RunnerState::Idle)
+		})
+		.await;
+		edit_record(&h, &format!("db/ci_runner/{name}"), |runner| {
+			runner["idle_since"] = hours_ago(1);
+		})
+		.await;
+	}
+	eventually("the job failed", || async { job_state(&h, 45).await == JobState::Failed }).await;
+	assert_eq!(h.fake.lock().creates.len(), 3);
+	h.finish().await;
+}
+
+/// A job or runner record a newer driver wrote does not stop the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreadable_ci_records_do_not_stop_the_others() {
+	let (github_url, _github) = fake_github().await;
+	let h = harness_with(|config| config.ci_github_api = github_url).await;
+	configure(&h).await;
+	for job_id in [50, 51] {
+		let queued = payload("queued", job_id, &[TEMPLATE_LABEL], None, true);
+		deliver(&h, "workflow_job", &queued).await;
+	}
+	edit_record(&h, &format!("db/ci_job/{:020}", 50), |job| {
+		job["spec"]["size"] = json!("vmon-future");
+	})
+	.await;
+	h.cluster
+		.kv
+		.put("db/ci_runner/vmon-99-1", b"{}".to_vec(), None)
+		.await
+		.unwrap();
+	super::spawn_controller(h.state.clone());
+	eventually("the other job's runner started", || async { !h.fake.lock().processes.is_empty() })
+		.await;
+	assert_eq!(h.fake.lock().processes[0].1.envs["VMON_CI_JITCONFIG"], "JIT-vmon-51-1");
 	h.finish().await;
 }
 
