@@ -31,6 +31,7 @@ export function gpuAvailable(gpu: GpuInfo): boolean {
 /** Operator status changes (`POST /nodes/{id}`), confirming the disruptive ones. */
 export function nodeActions(member: ClusterMember, onChanged: () => void): MenuItem[] {
   const status = member.node?.status;
+  const macos = (member.node?.macosSlots ?? 0) > 0;
   const set = async (next: "ready" | "draining" | "unhealthy", label: string) => {
     if (next !== "ready") {
       const ok = await confirmAction({
@@ -39,7 +40,7 @@ export function nodeActions(member: ClusterMember, onChanged: () => void): MenuI
           <p>
             <strong>{memberName(member)}</strong>{" "}
             {next === "draining"
-              ? "stops receiving new sandboxes and builds. Its sandboxes move to other compatible nodes, keeping their processes and files."
+              ? `stops receiving new sandboxes and builds. Its sandboxes move to other compatible nodes, keeping their processes and files.${macos ? " macOS sandboxes cannot move and stay on this node." : ""}`
               : "is excluded from placement until marked ready again."}
           </p>
         ),
@@ -97,6 +98,7 @@ export function NodesPage() {
     .filter((m) => m.node)
     .sort((a, b) => memberName(a).localeCompare(memberName(b)) || a.id.localeCompare(b.id));
   const showGpus = nodes.some((m) => (m.node?.gpus.length ?? 0) > 0);
+  const showMacos = nodes.some((m) => (m.node?.macosSlots ?? 0) > 0);
 
   return (
     <div className="page">
@@ -125,6 +127,7 @@ export function NodesPage() {
                   <th style={{ width: 170 }}>Memory</th>
                   <th className="right">Disk free</th>
                   {showGpus && <th className="right">GPUs free</th>}
+                  {showMacos && <th className="right">macOS slots used</th>}
                   <th className="right">Creates</th>
                   <th className="shrink">
                     <span className="visually-hidden">Actions</span>
@@ -167,6 +170,14 @@ export function NodesPage() {
                       </td>
                       <td className="right num muted">{fmt.mib(n.diskFreeMB)}</td>
                       {showGpus && <GpuCell gpus={n.gpus} />}
+                      {showMacos &&
+                        (n.macosSlots > 0 ? (
+                          <td className="right num">
+                            {n.macosUsed} / {n.macosSlots}
+                          </td>
+                        ) : (
+                          <td className="right num muted">—</td>
+                        ))}
                       <td className="right num muted">
                         {fmt.int(n.createSuccesses)}
                         {n.createFails > 0 && (

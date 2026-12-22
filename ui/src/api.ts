@@ -111,6 +111,9 @@ export interface NodeInfo {
   createFails: number;
   inflight: number;
   gpus: GpuInfo[];
+  /** macOS guests the node may run at once; 0 when it runs none. */
+  macosSlots: number;
+  macosUsed: number;
 }
 
 /** One host GPU (or vGPU VF) a node publishes. */
@@ -361,7 +364,7 @@ export type CiJobState =
   | "refused"
   | "failed";
 
-export type CiSize = "vmon-small" | "vmon" | "vmon-large" | "vmon-xlarge";
+export type CiSize = "vmon-small" | "vmon" | "vmon-large" | "vmon-xlarge" | "vmon-macos";
 
 export interface CiJob {
   jobId: number;
