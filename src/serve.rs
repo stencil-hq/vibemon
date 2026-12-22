@@ -142,7 +142,8 @@ pub struct ServeArgs {
 	/// Concurrent VM boots (0 = 4 × host CPUs).
 	#[arg(long, env = "VMON_BOOT_CONCURRENCY", default_value_t = 0)]
 	boot_concurrency:        usize,
-	/// Concurrent template builds on this node (0 = 2).
+	/// Concurrent template builds on this node (0 = 2). macOS builds are
+	/// limited by `--macos-slots` instead.
 	#[arg(long, env = "VMON_MAX_BUILDS", default_value_t = 0)]
 	max_builds:              usize,
 	/// Disk the build step cache may occupy in MiB; least recently used
@@ -223,6 +224,10 @@ pub struct ServeArgs {
 	/// volume.
 	#[arg(long, env = "VMON_MACOS_IMAGES", default_value = vmon_node::macos::image::DEFAULT_DIR)]
 	macos_images:            PathBuf,
+	/// Node role on Apple Silicon: let macOS sandboxes pause with memory, which
+	/// needs the Mac's screen lock off.
+	#[arg(long, env = "VMON_MACOS_MEMORY_PAUSE")]
+	macos_memory_pause:      bool,
 	/// macOS guest agent (default: `vmon-agent-macos` next to vmon, if any).
 	#[arg(long, env = "VMON_MACOS_AGENT")]
 	macos_agent:             Option<PathBuf>,
@@ -360,6 +365,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
 			},
 			macos_slots:             args.macos_slots,
 			macos_images:            args.macos_images.clone(),
+			macos_memory_pause:      args.macos_memory_pause,
 			macos_agent:             args.macos_agent.clone(),
 			cluster_secret:          secret.clone(),
 			vmm_user:                args.vmm_user,

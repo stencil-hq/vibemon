@@ -66,7 +66,8 @@ pub struct BuildConfig {
 	pub kernel:          PathBuf,
 	/// Static Linux `vmon-agent` for the guest arch.
 	pub agent_binary:    PathBuf,
-	/// Concurrent builds on this node.
+	/// Concurrent Linux builds on this node; macOS builds are limited by the
+	/// VM slots instead.
 	pub max_parallel:    usize,
 	/// Disk the step cache may occupy, in MiB.
 	pub step_cache_mb:   u64,
@@ -107,6 +108,15 @@ struct Inner {
 	running:      AtomicU32,
 	agent_digest: OnceCell<String>,
 	initramfs:    OnceCell<PathBuf>,
+}
+
+/// A build in the `building` state ([`Builder::building`]).
+struct Building<'a>(&'a AtomicU32);
+
+impl Drop for Building<'_> {
+	fn drop(&mut self) {
+		self.0.fetch_sub(1, Ordering::Relaxed);
+	}
 }
 
 /// Peers a build fetches from, as cluster URLs: the API handler resolves the
@@ -215,12 +225,30 @@ impl Builder {
 				let name = pipeline::vm_name(&id, phase);
 				let socket = self.inner.vms.instance_dir(&name).join("api.sock");
 				if socket.exists()
-					&& ControlClient::new(socket)
+					&& ControlClient::new(socket.clone())
 						.call("quit", serde_json::Value::Null, Duration::from_secs(10))
 						.await
 						.is_ok()
 				{
-					tracing::info!(vm = name, "ended a build VM of the previous node process");
+					// The VMM answers first, and removes its socket once the guest
+					// has stopped. Until then a macOS guest still counts against
+					// Apple's limit, so its slot must not be given away.
+					let gone = async {
+						while socket.exists() {
+							tokio::time::sleep(Duration::from_millis(50)).await;
+						}
+					};
+					if tokio::time::timeout(Duration::from_secs(10), gone)
+						.await
+						.is_ok()
+					{
+						tracing::info!(vm = name, "ended a build VM of the previous node process");
+					} else {
+						tracing::warn!(
+							vm = name,
+							"a build VM of the previous node process is still ending"
+						);
+					}
 				}
 			}
 		}
@@ -234,6 +262,14 @@ impl Builder {
 	/// Builds currently in the `building` state (for `NodeCapacity.builds`).
 	pub fn running(&self) -> u32 {
 		self.inner.running.load(Ordering::Relaxed)
+	}
+
+	/// Moves a build into the `building` state, counted by [`Self::running`]
+	/// until the returned guard is dropped.
+	fn building(&self, handle: &BuildHandle) -> Building<'_> {
+		handle.state.lock().status = BuildState::Building;
+		self.inner.running.fetch_add(1, Ordering::Relaxed);
+		Building(&self.inner.running)
 	}
 
 	/// Accepts a build and runs it in the background (`POST /builds`),
@@ -273,39 +309,31 @@ impl Builder {
 		let _finished = handle.finished.clone().drop_guard();
 		let inner = &self.inner;
 		let started = Instant::now();
-		// The slot first: a build waiting for one, perhaps for hours, is not
-		// building yet and must not hold up others.
-		let admission = async {
-			let slot = match req.from.guest_os() {
-				GuestOs::Linux => None,
-				GuestOs::Macos => Some(inner.config.macos.slots.take().await?),
+		let (builder, log) = (self.clone(), handle.log.clone());
+		// Type-erased: the build futures are deep enough to overflow `Send`
+		// inference.
+		let build: Pin<Box<dyn Future<Output = Result<ArtifactInfo, BuildFailure>> + Send + '_>> =
+			match req.from.guest_os() {
+				GuestOs::Linux => Box::pin(async {
+					let _permit = inner
+						.permits
+						.acquire()
+						.await
+						.map_err(|e| BuildFailure::new(None, &e.into()))?;
+					let _building = self.building(&handle);
+					pipeline::Job::new(builder, req.clone(), sources, log)
+						.run()
+						.await
+				}),
+				// Only the node's VM slots limit macOS builds: each takes one just
+				// before its VM boots, and is `building` from then on.
+				GuestOs::Macos => {
+					Box::pin(macos::run(builder, req.clone(), sources, log, Arc::clone(&handle)))
+				},
 			};
-			anyhow::Ok((slot, inner.permits.acquire().await?))
-		};
-		let admitted = tokio::select! {
-			admitted = admission => admitted.map_err(|e| Some(BuildFailure::new(None, &e))),
+		let outcome = tokio::select! {
+			result = build => result.map_err(Some),
 			() = handle.cancel.cancelled() => Err(None),
-		};
-		let outcome = match admitted {
-			Err(failure) => Err(failure),
-			Ok((slot, _permit)) => {
-				handle.state.lock().status = BuildState::Building;
-				inner.running.fetch_add(1, Ordering::Relaxed);
-				let (builder, log) = (self.clone(), handle.log.clone());
-				// Type-erased: the build futures are deep enough to overflow
-				// `Send` inference.
-				let build: Pin<Box<dyn Future<Output = Result<ArtifactInfo, BuildFailure>> + Send>> =
-					match slot {
-						None => Box::pin(pipeline::Job::new(builder, req.clone(), sources, log).run()),
-						Some(slot) => Box::pin(macos::run(builder, req.clone(), sources, log, slot)),
-					};
-				let result = tokio::select! {
-					result = build => result.map_err(Some),
-					() = handle.cancel.cancelled() => Err(None),
-				};
-				inner.running.fetch_sub(1, Ordering::Relaxed);
-				result
-			},
 		};
 		let elapsed = started.elapsed();
 		let mut state = handle.state.lock();
@@ -574,11 +602,12 @@ mod tests {
 	}
 
 	/// A live VMM named `name` in the run directory of [`builder`]; resolves to
-	/// the first method it is asked.
+	/// the first method it is asked. Like the real one it answers first, and
+	/// removes its socket only a while later, once its guest has stopped.
 	fn fake_vmm(dir: &Path, name: &str) -> tokio::task::JoinHandle<String> {
-		let instance = dir.join("run").join(name);
-		std::fs::create_dir_all(&instance).unwrap();
-		let listener = tokio::net::UnixListener::bind(instance.join("api.sock")).unwrap();
+		let socket = dir.join("run").join(name).join("api.sock");
+		std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+		let listener = tokio::net::UnixListener::bind(&socket).unwrap();
 		tokio::spawn(async move {
 			let (mut stream, _) = listener.accept().await.unwrap();
 			stream
@@ -593,6 +622,8 @@ mod tests {
 				.write_all(b"{\"ok\":true,\"result\":{}}\n")
 				.await
 				.unwrap();
+			tokio::time::sleep(Duration::from_millis(200)).await;
+			std::fs::remove_file(socket).unwrap();
 			request["method"].as_str().unwrap().to_owned()
 		})
 	}
@@ -609,6 +640,12 @@ mod tests {
 		let live = fake_vmm(dir.path(), &pipeline::vm_name(theirs, "steps"));
 
 		builder.end_orphaned_vms().await;
+		let socket = dir
+			.path()
+			.join("run")
+			.join(pipeline::vm_name(ours, "steps"))
+			.join("api.sock");
+		assert!(!socket.exists(), "returned while the VM was still stopping");
 		let asked = tokio::time::timeout(Duration::from_secs(10), orphan).await;
 		assert_eq!(asked.unwrap().unwrap(), "quit");
 		assert!(!live.is_finished(), "a build of another node was touched");

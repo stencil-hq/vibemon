@@ -29,6 +29,15 @@ pub struct ErrorBody {
 /// their filesystem.
 pub const GPU_MEMORY_SNAPSHOT: &str = "gpu_memory_snapshot";
 
+/// [`ErrorBody::code`] of a memory pause of a macOS sandbox on a node without
+/// `--macos-memory-pause` (400). The sandbox keeps running; it can pause its
+/// filesystem.
+pub const MACOS_MEMORY_PAUSE: &str = "macos_memory_pause";
+
+/// [`ErrorBody::code`] of a resume of a macOS sandbox's saved memory that macOS
+/// refused because the Mac's screen is locked (503). The paused state stays.
+pub const MACOS_SCREEN_LOCKED: &str = "macos_screen_locked";
+
 /// [`ErrorBody::code`] of a memory pause or snapshot of a sandbox whose guest
 /// runs VMs (409).
 ///

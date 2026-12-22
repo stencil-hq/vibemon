@@ -297,6 +297,7 @@ async fn harness(boot_concurrency: usize, template_load: Option<&str>) -> Harnes
 			s3_mounts_allow_private: false,
 			gpus: Arc::new(vmon_node::gpu::GpuPool::empty()),
 			macos_slots: vmon_node::macos::MacosSlots::new(0),
+			macos_memory_pause: false,
 		},
 		vms,
 		builder,

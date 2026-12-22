@@ -1,19 +1,22 @@
 //! Template builds for macOS guests (ARCHITECTURE.md §8.10).
 //!
-//! One VM on a clone of the base's disk runs every step, checks the start and
-//! ready commands, and shuts down. What the Linux pipeline does around that has
-//! no counterpart here: the base image was prepared by the operator, a disk
-//! clone is instant so no layers are cached, and there is no memory snapshot.
+//! One VM on a clone of the base's disk runs every step and shuts down. A
+//! second one, on a throwaway clone of the result, checks the start and ready
+//! commands, so that nothing they write ends up in the template. What the Linux
+//! pipeline does around that has no counterpart here: the base image was
+//! prepared by the operator, a disk clone is instant so no layers are cached,
+//! and there is no memory snapshot.
 
 use std::{
 	path::Path,
+	sync::Arc,
 	time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
 
 use super::{
-	BuildFailure, Builder, Sources,
+	BuildFailure, BuildHandle, Builder, Sources,
 	log::BuildLog,
 	pipeline::{
 		Action, BASE, FINALIZE, ServiceLog, boot_steps, execute, fail, fetch_contexts,
@@ -23,9 +26,9 @@ use super::{
 };
 use crate::{
 	api::{ArtifactInfo, BuildBase, GuestOs, StartBuild},
-	artifacts::{ArtifactMeta, now_ms},
+	artifacts::{ArtifactMeta, CHECK, ROOTFS, now_ms},
 	macos::{
-		GuestFiles, MacosSlot,
+		GuestFiles,
 		image::{self, Image},
 	},
 	oci::sha256_digest,
@@ -52,13 +55,14 @@ fn is_set(cmd: Option<&String>) -> bool {
 	cmd.is_some_and(|cmd| !cmd.trim().is_empty())
 }
 
-/// Runs one macOS template build in `slot`.
+/// Runs one macOS template build. Its VMs run in one slot of the node, taken
+/// once everything they need is local.
 pub(super) async fn run(
 	builder: Builder,
 	req: StartBuild,
 	sources: Sources,
 	log: BuildLog,
-	slot: MacosSlot,
+	handle: Arc<BuildHandle>,
 ) -> Result<ArtifactInfo, BuildFailure> {
 	let store = &builder.inner.store;
 	let cfg = &builder.inner.config;
@@ -96,6 +100,7 @@ pub(super) async fn run(
 	let build_dir = store.build_dir(&req.build_id).map_err(fail(BASE))?;
 	let rootfs = store.rootfs_path(&req.build_id).map_err(fail(BASE))?;
 	let files = GuestFiles::new(&build_dir, rootfs);
+	// Before waiting for a slot: a parent build may be deleted meanwhile.
 	clone_base(&builder, &req, &base.files, &files)
 		.await
 		.context("cloning the base's disk")
@@ -113,15 +118,25 @@ pub(super) async fn run(
 	};
 
 	let has_service = is_set(start_cmd.as_ref()) || is_set(ready_cmd.as_ref());
-	if !plan.is_empty() || newer_agent.is_some() || has_service {
-		let steps: Vec<_> = plan
-			.iter()
-			.map(|(label, _, action)| (label.as_str(), action))
-			.collect();
-		let contexts = fetch_contexts(&builder, &req, &sources.files, &steps).await?;
+	let writes_disk = !plan.is_empty() || newer_agent.is_some();
+	let steps: Vec<_> = plan
+		.iter()
+		.map(|(label, _, action)| (label.as_str(), action))
+		.collect();
+	let contexts = fetch_contexts(&builder, &req, &sources.files, &steps).await?;
+	// Only now: everything is local, so the slot is not held for longer than
+	// VMs need it.
+	let slot = if writes_disk || has_service {
+		Some(cfg.macos.slots.take().await.map_err(fail(BASE))?)
+	} else {
+		None
+	};
+	let _building = builder.building(&handle);
+	let size = (req.vcpus, req.memory_mb);
+	if let Some(slot) = slot.as_ref().filter(|_| writes_disk) {
 		let boot_started = Instant::now();
-		let boot = Boot::Macos(MacosBoot { files, restore: None, slot });
-		let size = (req.vcpus, req.memory_mb);
+		let boot =
+			Boot::Macos(MacosBoot { files: files.clone(), restore: None, slot: slot.clone() });
 		let guard = boot_steps(&builder, &req.build_id, size, (boot, None), READY, contexts)
 			.await
 			.map_err(fail(BASE))?;
@@ -145,10 +160,28 @@ pub(super) async fn run(
 				format!("Step took {}", format_duration(step_started.elapsed())),
 			);
 		}
-		log.info(Some(FINALIZE), "[finalize] Finalizing template build");
+		agent.fs_sync().await.map_err(fail(FINALIZE))?;
+		poweroff(&agent).await;
+		guard
+			.wait_poweroff(POWEROFF_GRACE)
+			.await
+			.map_err(fail(FINALIZE))?;
+	}
+	log.info(Some(FINALIZE), "[finalize] Finalizing template build");
+	if let Some(slot) = slot.filter(|_| has_service) {
 		// Every sandbox starts the service itself; this only proves it works.
+		let dir = build_dir.join(CHECK);
+		let copy = GuestFiles::new(&dir, dir.join(ROOTFS));
+		clone_for_check(&files, &copy)
+			.await
+			.context("cloning the disk to check the start command on")
+			.map_err(fail(FINALIZE))?;
+		let boot = Boot::Macos(MacosBoot { files: copy, restore: None, slot });
+		let guard = boot_steps(&builder, &req.build_id, size, (boot, None), READY, None)
+			.await
+			.map_err(fail(FINALIZE))?;
 		let service = start_service(
-			&agent,
+			&guard.vm().agent(),
 			&ctx,
 			start_cmd.as_deref(),
 			ready_cmd.as_deref(),
@@ -159,12 +192,11 @@ pub(super) async fn run(
 		if let Some(task) = service {
 			task.abort();
 		}
-		agent.fs_sync().await.map_err(fail(FINALIZE))?;
-		poweroff(&agent).await;
-		guard
-			.wait_poweroff(POWEROFF_GRACE)
+		guard.kill().await;
+		// Not part of the artifact. A failed build discards it with the rest.
+		tokio::fs::remove_dir_all(&dir)
 			.await
-			.map_err(fail(FINALIZE))?;
+			.map_err(|e| fail(FINALIZE)(e.into()))?;
 	}
 
 	let info = store
@@ -261,6 +293,20 @@ async fn clone_base(
 	};
 	let (base, files) = (base.clone(), files.clone());
 	tokio::task::spawn_blocking(move || base.clone_to(&files, true)).await??;
+	Ok(())
+}
+
+/// Clones the finished disk of a build to where its service is checked, as
+/// [`GuestFiles::clone_to`] does for a sandbox.
+async fn clone_for_check(files: &GuestFiles, copy: &GuestFiles) -> Result<()> {
+	let (files, copy) = (files.clone(), copy.clone());
+	tokio::task::spawn_blocking(move || {
+		if let Some(dir) = copy.disk.parent() {
+			std::fs::create_dir_all(dir)?;
+		}
+		files.clone_to(&copy, true)
+	})
+	.await??;
 	Ok(())
 }
 

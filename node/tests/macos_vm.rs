@@ -6,8 +6,9 @@
 //!
 //! Environment: `VMON_BIN` (signed `vmon`) and `VMON_MACOS_IMAGE` (directory
 //! made by `vmon macos-image`). Run it in the login session of the user, with
-//! one of the Mac's two macOS guest slots free. A locked screen skips the
-//! memory pause: macOS then refuses to save guests.
+//! one of the Mac's two macOS guest slots free. With a locked screen macOS
+//! refuses to restore a guest's memory, and sometimes to save it: the test then
+//! checks that the sandbox keeps its files.
 #![cfg(target_os = "macos")]
 
 use std::{
@@ -21,8 +22,8 @@ use vmon_cluster::NodeId;
 use vmon_node::{
 	api::{
 		ArtifactInfo, BuildBase, BuildState, BuildStep, CreateSandbox, GuestInit, GuestOs,
-		NetworkPolicy, PauseSandbox, ResumeSandbox, SandboxState, SnapshotSandbox, StartBuild,
-		StartProcess, TemplateVersion,
+		MACOS_SCREEN_LOCKED, NetworkPolicy, PauseSandbox, ResumeSandbox, SandboxState,
+		SnapshotSandbox, StartBuild, StartProcess, TemplateVersion,
 	},
 	build::{BuildConfig, Builder, Sources},
 	client::NodeClient,
@@ -294,6 +295,7 @@ async fn macos_template_and_sandbox_lifecycle() {
 			s3_mounts_allow_private: false,
 			gpus:                    Arc::new(vmon_node::gpu::GpuPool::empty()),
 			macos_slots:             slots.clone(),
+			macos_memory_pause:      true,
 		},
 		vms,
 		builder,
@@ -454,7 +456,8 @@ async fn macos_template_and_sandbox_lifecycle() {
 		artifact_sources: Vec::new(),
 		gpus: 0,
 	};
-	let (_, sleeper) = sh(&vm, "nohup sleep 86400 >/dev/null 2>&1 & echo $!").await;
+	let (_, sleeper) = sh(&vm, "sleep 86400 </dev/null >/dev/null 2>&1 & echo $!").await;
+	assert_eq!(sh(&vm, &format!("kill -0 {sleeper}")).await.0, 0, "no process to keep");
 	let paused = Instant::now();
 	match client
 		.pause_sandbox(&id, &PauseSandbox { memory: true, handover: false })
@@ -464,14 +467,24 @@ async fn macos_template_and_sandbox_lifecycle() {
 			eprintln!("pause (save + VMM exit): {:?}", paused.elapsed());
 			assert_eq!(info.state, SandboxState::Paused);
 			let resumed = Instant::now();
-			client
-				.resume_sandbox(&id, &resume(false))
-				.await
-				.expect("resume");
-			eprintln!("resume (clone + restore + envd /init): {:?}", resumed.elapsed());
-			let vm = manager.live_vm(&id).unwrap();
-			assert_eq!(sh(&vm, &format!("kill -0 {sleeper}")).await.0, 0, "memory was not restored");
-			assert!(reaches(&vm, "https://api.github.com").await, "no network after resume");
+			match client.resume_sandbox(&id, &resume(false)).await {
+				Ok(_) => {
+					eprintln!("resume (clone + restore + envd /init): {:?}", resumed.elapsed());
+					let vm = manager.live_vm(&id).unwrap();
+					let kept = sh(&vm, &format!("kill -0 {sleeper}")).await.0;
+					assert_eq!(kept, 0, "memory was not restored");
+					assert!(reaches(&vm, "https://api.github.com").await, "no network after resume");
+				},
+				// A locked screen may still let macOS save a guest.
+				Err(error) => {
+					assert_eq!(error.code(), MACOS_SCREEN_LOCKED, "resume failed: {error}");
+					eprintln!("SKIPPED the memory resume: this Mac's screen is locked");
+					client
+						.resume_sandbox(&id, &resume(true))
+						.await
+						.expect("the refused resume must keep the paused files");
+				},
+			}
 		},
 		Err(error) => {
 			assert!(error.to_string().contains("screen unlocked"), "pause failed: {error}");

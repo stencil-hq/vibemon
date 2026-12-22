@@ -53,8 +53,8 @@ use crate::{
 	s3fs::{self, S3Fs, S3FsConfig},
 	server::ApiError,
 	vm::{
-		Boot, Disk, FsShare, MacosBoot, RemoteDisk, Vm, VmGpu, VmRuntime, VmSpec, VmmError,
-		private_dir,
+		Boot, Disk, FsShare, MacosBoot, RemoteDisk, RestoreRefused, Vm, VmGpu, VmRuntime, VmSpec,
+		VmmError, private_dir,
 	},
 	volumes::VolumeStore,
 };
@@ -127,6 +127,8 @@ pub struct ManagerConfig {
 	pub gpus:                    Arc<GpuPool>,
 	/// Slots macOS sandboxes run in, shared with template builds.
 	pub macos_slots:             MacosSlots,
+	/// Let macOS sandboxes pause with memory (`--macos-memory-pause`).
+	pub macos_memory_pause:      bool,
 }
 
 /// A running VM and what hangs off it.
@@ -145,6 +147,8 @@ struct Live {
 	/// The guest unloaded its GPU driver (`gpu_release`): the GPUs are
 	/// reusable. Otherwise they are quarantined when the VMM stops.
 	gpus_clean: bool,
+	/// A macOS guest, ended with [`Vm::stop_macos`] instead of SIGKILL.
+	macos:      bool,
 }
 
 impl Live {
@@ -254,6 +258,17 @@ impl<'a> GpuLease<'a> {
 impl Drop for GpuLease<'_> {
 	fn drop(&mut self) {
 		self.pool.release(self.id, &self.gpus);
+	}
+}
+
+/// Ends a sandbox's VMM without waiting for it: SIGKILL, or for a macOS guest
+/// [`Vm::stop_macos`] on a task of its own.
+fn end_vm(vm: &Vm, macos: bool) {
+	if macos {
+		let vm = vm.clone();
+		tokio::spawn(async move { vm.stop_macos().await });
+	} else {
+		vm.terminate();
 	}
 }
 
@@ -419,6 +434,31 @@ fn remove_path(path: &Path) {
 	};
 	if let Err(error) = result {
 		tracing::warn!(path = %path.display(), %error, "cleanup failed");
+	}
+}
+
+/// Removes what a pause or snapshot that a node restart cut off left beside a
+/// running sandbox (saved memory, disk copies), and the paused state a macOS
+/// resume did not get to delete.
+fn drop_leftovers(paths: &SandboxPaths, macos: bool) {
+	// Everything in the snapshot root but the RAM base is a capture.
+	for entry in fs::read_dir(paths.snapshot_root())
+		.into_iter()
+		.flatten()
+		.flatten()
+	{
+		if entry.file_name() != meta::RAM_BASE {
+			remove_path(&entry.path());
+		}
+	}
+	for entry in fs::read_dir(&paths.dir).into_iter().flatten().flatten() {
+		// `build-<id>.*`: a snapshot's disk copy.
+		if entry.file_name().as_encoded_bytes().starts_with(b"build-") {
+			remove_path(&entry.path());
+		}
+	}
+	if macos {
+		remove_path(&paths.paused);
 	}
 }
 
@@ -837,7 +877,11 @@ impl SandboxManager {
 				self.config.gpus.quarantine(id, plan.gpus);
 				net.release().await;
 				self.s3fs.detach_now(id);
-				return Err(ApiError::internal(format!("{error:#}")));
+				return Err(if error.is::<RestoreRefused>() {
+					ApiError::macos_screen_locked(id)
+				} else {
+					ApiError::internal(format!("{error:#}"))
+				});
 			},
 		};
 		match self.prepare_guest(id, &vm, &net, &plan, s3.as_ref()).await {
@@ -849,7 +893,11 @@ impl SandboxManager {
 				if !plan.gpus.is_empty() && !release_guest_gpus(id, &vm).await {
 					self.config.gpus.quarantine(id, plan.gpus);
 				}
-				vm.kill().await;
+				if matches!(plan.boot, Boot::Macos(_)) {
+					vm.stop_macos().await;
+				} else {
+					vm.kill().await;
+				}
 				net.release().await;
 				self.s3fs.detach_now(id);
 				Err(ApiError::internal(format!("{error:#}")))
@@ -927,6 +975,9 @@ impl SandboxManager {
 		let envd_version = EnvdClient::with_token(vm.clone(), &init.envd_access_token)
 			.init(&init)
 			.await?;
+		if matches!(plan.boot, Boot::Macos(_)) {
+			vm.init_on_reconnect(init);
+		}
 		if plan.cold {
 			self
 				.start_template_service(id, &agent, plan.build_id)
@@ -1055,14 +1106,15 @@ impl SandboxManager {
 	}
 
 	/// Takes a VM out of service without waiting for host teardown: aborts its
-	/// tasks, SIGKILLs the VMM, and forgets its egress attachment (a resume can
-	/// attach again right away). The returned, already running task releases
-	/// the egress rules, reaps the VMM, and then frees the TAP lease and the
-	/// GPUs (quarantined unless the guest released them, see
+	/// tasks, ends the VMM ([`end_vm`]), and forgets its egress attachment (a
+	/// resume can attach again right away). The returned, already running task
+	/// releases the egress rules, reaps the VMM, and then frees the TAP lease
+	/// and the GPUs (quarantined unless the guest released them, see
 	/// [`release_guest_gpus`]); it never touches the sandbox's paths or entry.
 	async fn retire(&self, id: &str, mut live: Live) -> JoinHandle<()> {
 		live.stop_tasks();
-		live.vm.terminate();
+		// Before any await, so a dropped caller cannot leave the VM running.
+		end_vm(&live.vm, live.macos);
 		let attachment = self.egress.take(id).await;
 		let egress = self.egress.clone();
 		let gpus = Arc::clone(&self.config.gpus);
@@ -1129,6 +1181,7 @@ impl SandboxManager {
 		let generation = self.generation.fetch_add(1, Ordering::Relaxed);
 		let tasks = self.start_tasks(id, entry, &booted.vm, generation);
 		let mut state = entry.state.lock();
+		let macos = !state.meta.guest_os.is_linux();
 		state.meta.pid = Some(booted.vm.pid());
 		state.meta.tap = booted.net.tap().cloned();
 		state.meta.gpus.clone_from(&booted.gpus);
@@ -1140,6 +1193,7 @@ impl SandboxManager {
 			_pages: booted.pages,
 			gpus: booted.gpus,
 			gpus_clean: false,
+			macos,
 		});
 	}
 
@@ -1332,6 +1386,9 @@ impl SandboxManager {
 		if macos && handover {
 			return Err(ApiError::invalid("a macOS sandbox cannot move to another node"));
 		}
+		if macos && memory && !self.config.macos_memory_pause {
+			return Err(ApiError::macos_memory_pause(id));
+		}
 		// Held until the paused state is durable (see `commit_paused`), so a
 		// resume or kill waits for it instead of racing it.
 		let ops = Arc::clone(&entry.ops).lock_owned().await;
@@ -1428,6 +1485,8 @@ impl SandboxManager {
 			if vm.exited().is_none() {
 				let _ = vm.resume().await;
 			}
+			// What was saved is as large as the guest's memory.
+			remove_path(&paths.snapshot_root().join(PAUSE_SNAPSHOT));
 			return Err(capture_error(id, "pausing", &error));
 		}
 		let live = entry.state.lock().live.take();
@@ -1825,6 +1884,11 @@ impl SandboxManager {
 			meta::save(&paths, &state.meta).map_err(ApiError::internal)?;
 			state.meta.info()
 		};
+		// A macOS guest runs from clones: nothing reads the paused files again,
+		// and they hold its memory.
+		if !guest_os.is_linux() {
+			remove_path(&paths.paused);
+		}
 		// A lazy disk still reads the generation: only its record goes now; the
 		// objects go once the disk is local again (`lazy_resume::release`).
 		self.retire_remote(id, entry, !lazily);
@@ -1847,6 +1911,7 @@ impl SandboxManager {
 		gpus: &[String],
 		slot: Option<MacosSlot>,
 	) -> Result<Booted, ApiError> {
+		let macos = slot.is_some();
 		let saved = paths.paused_snapshot();
 		let fork = !req.cold_boot
 			&& (saved.join(CURRENT_GENERATION).is_file() || macos::is_saved_state(&saved));
@@ -1898,14 +1963,19 @@ impl SandboxManager {
 			build_id,
 			gpus,
 		};
-		self.boot(id, paths, plan).await
+		let booted = self.boot(id, paths, plan).await;
+		if macos && booted.is_err() {
+			// The clones; the paused files stay.
+			drop_guest_files(&paths.macos_files());
+		}
+		booted
 	}
 
-	/// `DELETE /sandboxes/{id}`: SIGKILLs the VMM and forgets the sandbox
-	/// (capacity, listing) at once. Host teardown (egress rules, TAP, disks,
-	/// paused state) finishes in the background while still holding the
-	/// sandbox's operation lock; after a node restart [`Self::recover`]
-	/// cleans up whatever it did not reach.
+	/// `DELETE /sandboxes/{id}`: ends the VMM (SIGKILL; a macOS one stops its
+	/// guest first) and forgets the sandbox (capacity, listing) at once. Host
+	/// teardown (egress rules, TAP, disks, paused state) finishes in the
+	/// background while still holding the sandbox's operation lock; after a
+	/// node restart [`Self::recover`] cleans up whatever it did not reach.
 	pub async fn kill(self: &Arc<Self>, id: &str) -> Result<(), ApiError> {
 		let entry = self.entry(id)?;
 		let ops = if let Ok(ops) = Arc::clone(&entry.ops).try_lock_owned() {
@@ -1914,9 +1984,14 @@ impl SandboxManager {
 			// An operation on the running VM holds the lock; a snapshot it
 			// waits for has no deadline and can stall on host I/O. Killing the
 			// VMM first makes that operation fail and release the lock.
-			let vm = entry.state.lock().live.as_ref().map(|live| live.vm.clone());
-			if let Some(vm) = vm {
-				vm.terminate();
+			let vm = entry
+				.state
+				.lock()
+				.live
+				.as_ref()
+				.map(|live| (live.vm.clone(), live.macos));
+			if let Some((vm, macos)) = vm {
+				end_vm(&vm, macos);
 			}
 			Arc::clone(&entry.ops).lock_owned().await
 		};
@@ -2184,7 +2259,8 @@ impl SandboxManager {
 	}
 
 	/// Restart recovery: re-adopt live VMMs from `sandboxes/*/meta.json`,
-	/// keep paused sandboxes, and clean up sandboxes whose VMM is gone.
+	/// keep paused sandboxes, and clean up sandboxes whose VMM is gone. VMs
+	/// that belong to no running sandbox end.
 	pub async fn recover(self: &Arc<Self>) {
 		let Ok(dirs) = fs::read_dir(self.config.data_dir.join("sandboxes")) else {
 			return;
@@ -2197,12 +2273,24 @@ impl SandboxManager {
 				continue;
 			}
 			let paths = self.paths(&id);
-			let Some(meta) = meta::load(&paths.meta()) else {
-				continue;
-			};
-			if meta.ended_at_ms.is_some() {
+			let meta = meta::load(&paths.meta());
+			if meta.as_ref().is_some_and(|meta| meta.ended_at_ms.is_some()) {
 				continue;
 			}
+			// Neither a paused sandbox nor one without metadata has a VM: one that
+			// is there belongs to a create or resume this node died in. It
+			// outlives the node, so it ends before its slot counts as free.
+			if meta
+				.as_ref()
+				.is_none_or(|meta| meta.state == SandboxState::Paused)
+			{
+				self.vms.end_orphan(&id).await;
+				drop_guest_files(&paths.macos_files());
+				remove_path(&paths.snapshot_root());
+			}
+			let Some(meta) = meta else {
+				continue;
+			};
 			let entry = Arc::new(Entry {
 				paths:    paths.clone(),
 				ops:      Arc::default(),
@@ -2236,6 +2324,11 @@ impl SandboxManager {
 						if let Err(error) = self.s3fs.reattach(&id, &paths.dir).await {
 							tracing::warn!(sandbox = %id, error = format!("{error:#}"), "re-serving S3 mounts failed");
 						}
+						let macos = !meta.guest_os.is_linux();
+						if macos {
+							vm.init_on_reconnect(self.adopted_init(&meta));
+						}
+						drop_leftovers(&paths, macos);
 						// A lazily restored RAM's page source died with the old node
 						// process (see `lazy_resume`): such a VM fails its next
 						// remote page fault.
@@ -2251,13 +2344,7 @@ impl SandboxManager {
 					},
 					Err(error) => {
 						tracing::warn!(sandbox = %id, error = format!("{error:#}"), "dropping sandbox whose VMM is gone");
-						if let Some(pid) = meta.pid
-							&& let Ok(pid) = libc::pid_t::try_from(pid)
-						{
-							// SAFETY: kill(2) on the recorded VMM pid; failure is
-							// harmless.
-							unsafe { libc::kill(pid, libc::SIGKILL) };
-						}
+						self.vms.end_orphan(&id).await;
 						// Its guest never released them.
 						self.config.gpus.quarantine(&id, &meta.gpus);
 						if let Ok(net) = self.vms.net().adopt(meta.tap.clone()) {
@@ -2338,6 +2425,29 @@ impl SandboxManager {
 		}
 	}
 
+	/// The `/init` an adopted macOS sandbox gets over a replaced agent
+	/// connection. The create request's env vars are never written here, so
+	/// only the template's survive a node restart.
+	fn adopted_init(&self, meta: &SandboxMeta) -> GuestInit {
+		let build = self
+			.builder
+			.artifacts()
+			.local_meta(&meta.build_id)
+			.map(|build| build.info);
+		GuestInit {
+			env_vars:          build.as_ref().map(|b| b.env.clone()).unwrap_or_default(),
+			envd_access_token: meta.envd_access_token.clone(),
+			default_user:      build
+				.as_ref()
+				.map(|b| b.default_user.clone())
+				.filter(|user| !user.is_empty()),
+			default_workdir:   build.and_then(|b| b.default_workdir),
+			sandbox_id:        meta.sandbox_id.clone(),
+			template_id:       meta.template_id.clone(),
+			ca_bundle:         self.egress.ca_bundle(),
+		}
+	}
+
 	async fn reattach_egress(
 		&self,
 		id: &str,
@@ -2400,7 +2510,205 @@ fn retired(path: &Path, now_ms: u64, retention_ms: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+	use tokio::{
+		io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+		net::UnixListener,
+	};
+
 	use super::*;
+	use crate::{
+		build::BuildConfig,
+		egress::EgressConfig,
+		macos::MacosBuilds,
+		net::{NetManager, NetMode},
+		vm::{VmRuntimeConfig, VmmIsolation},
+	};
+
+	/// A manager over `dir` that has no sandboxes and cannot boot any.
+	async fn manager(dir: &Path, macos_memory_pause: bool) -> Arc<SandboxManager> {
+		let data_dir = dir.join("data");
+		let vms = VmRuntime::new(VmRuntimeConfig {
+			vmon_bin:         dir.join("vmon"),
+			run_dir:          dir.join("run"),
+			boot_concurrency: 1,
+			isolation:        VmmIsolation::Default,
+			net:              NetManager::new(NetMode::Auto, "172.20.0.0/16", None, &[]).unwrap(),
+		})
+		.unwrap();
+		let builder = Builder::new(
+			BuildConfig {
+				data_dir:        data_dir.clone(),
+				node_id:         NodeId(1),
+				arch:            "aarch64".into(),
+				backend:         "hvf".into(),
+				cpu_baseline:    "b".into(),
+				envd_version:    "0.6.4".into(),
+				kernel:          dir.join("kernel"),
+				agent_binary:    dir.join("agent"),
+				max_parallel:    1,
+				step_cache_mb:   1024,
+				secret:          "s".into(),
+				http:            reqwest::Client::new(),
+				registry_mirror: None,
+				object_store:    None,
+				macos:           MacosBuilds::default(),
+			},
+			vms.clone(),
+		)
+		.unwrap();
+		let egress = Egress::start(EgressConfig {
+			data_dir:       data_dir.clone(),
+			internal_allow: Vec::new(),
+			nameservers:    Vec::new(),
+			proxy_port:     0,
+		})
+		.await
+		.unwrap();
+		let volumes = VolumeStore::new(data_dir.join("volumes")).unwrap();
+		let config = ManagerConfig {
+			data_dir,
+			arch: "aarch64".into(),
+			kernel: dir.join("kernel"),
+			envd_version: "0.6.4".into(),
+			run_dir: dir.join("run"),
+			object_store: None,
+			lazy_resume: false,
+			s3_mounts_allow_private: false,
+			gpus: Arc::new(GpuPool::empty()),
+			macos_slots: MacosSlots::new(0),
+			macos_memory_pause,
+		};
+		SandboxManager::new(config, vms, builder, egress, volumes, None).unwrap()
+	}
+
+	fn sandbox_meta(id: &str, state: SandboxState, guest_os: GuestOs) -> SandboxMeta {
+		SandboxMeta {
+			sandbox_id: id.into(),
+			team_id: "team".into(),
+			template_id: "tpl".into(),
+			build_id: "build".into(),
+			state,
+			vcpus: 1,
+			memory_mb: 256,
+			disk_mb: 512,
+			started_at_ms: now_ms(),
+			end_at_ms: now_ms() + 60_000,
+			envd_version: String::new(),
+			envd_access_token: String::new(),
+			network: NetworkPolicy::default(),
+			volume_mounts: Vec::new(),
+			pid: None,
+			tap: None,
+			ended_at_ms: None,
+			gpus: Vec::new(),
+			guest_os,
+		}
+	}
+
+	fn insert(manager: &SandboxManager, meta: SandboxMeta) -> Arc<Entry> {
+		let id = meta.sandbox_id.clone();
+		let entry = Arc::new(Entry {
+			paths:    manager.paths(&id),
+			ops:      Arc::default(),
+			state:    Mutex::new(EntryState { meta, live: None }),
+			upload:   Mutex::default(),
+			handover: Mutex::default(),
+		});
+		manager.sandboxes.lock().insert(id, Arc::clone(&entry));
+		entry
+	}
+
+	#[tokio::test]
+	async fn a_macos_memory_pause_needs_the_nodes_switch() {
+		let dir = tempfile::tempdir().unwrap();
+		let pause = PauseSandbox { memory: true, handover: false };
+		let meta = sandbox_meta("imac", SandboxState::Running, GuestOs::Macos);
+
+		let off = manager(&dir.path().join("off"), false).await;
+		let entry = insert(&off, meta.clone());
+		// Refused without waiting for whatever else runs on the sandbox.
+		let _ops = entry.ops.lock().await;
+		let refused = tokio::time::timeout(Duration::from_secs(10), off.pause("imac", &pause))
+			.await
+			.expect("refused before the sandbox is touched")
+			.unwrap_err();
+		assert_eq!(refused.code, crate::api::MACOS_MEMORY_PAUSE);
+		assert_eq!(off.get("imac").unwrap().state, SandboxState::Running);
+
+		let on = manager(&dir.path().join("on"), true).await;
+		insert(&on, meta);
+		// It goes on to the VM, which this sandbox does not have.
+		assert_eq!(on.pause("imac", &pause).await.unwrap_err().code, "conflict");
+	}
+
+	#[tokio::test]
+	async fn a_paused_macos_sandbox_is_not_handed_over() {
+		let dir = tempfile::tempdir().unwrap();
+		let manager = manager(dir.path(), true).await;
+		let entry = insert(&manager, sandbox_meta("imac", SandboxState::Paused, GuestOs::Macos));
+		fs::create_dir_all(&entry.paths.paused).unwrap();
+		fs::write(entry.paths.paused_rootfs(), b"disk").unwrap();
+		commit_paused(&entry.paths).unwrap();
+		assert_eq!(manager.handover_manifest("imac").await.unwrap_err().code, "invalid");
+	}
+
+	/// A VMM serving instance `name` that a previous node process left; ends
+	/// once asked to quit.
+	fn leftover_vmm(run_dir: &Path, name: &str) -> JoinHandle<()> {
+		let instance = run_dir.join(name);
+		fs::create_dir_all(&instance).unwrap();
+		let listener = UnixListener::bind(instance.join("api.sock")).unwrap();
+		tokio::spawn(async move {
+			loop {
+				let (stream, _) = listener.accept().await.unwrap();
+				let mut stream = BufReader::new(stream);
+				// A connection that only asked who listens sends nothing.
+				let _ = stream.write_all(b"{\"vmm\":\"t\",\"api\":1}\n").await;
+				let mut line = String::new();
+				if stream.read_line(&mut line).await.is_ok_and(|read| read > 0) {
+					assert!(line.contains("\"quit\""), "{line}");
+					stream
+						.write_all(b"{\"ok\":true,\"result\":{}}\n")
+						.await
+						.unwrap();
+					return;
+				}
+			}
+		})
+	}
+
+	#[tokio::test]
+	async fn recovery_ends_the_vms_of_cut_off_boots_and_keeps_the_paused_state() {
+		let dir = tempfile::tempdir().unwrap();
+		let manager = manager(dir.path(), false).await;
+		// A resume the node died in: paused on record, its VM running on clones.
+		let resuming = manager.paths("iresuming");
+		fs::create_dir_all(&resuming.dir).unwrap();
+		fs::create_dir_all(&resuming.paused).unwrap();
+		fs::write(resuming.paused_rootfs(), b"paused disk").unwrap();
+		commit_paused(&resuming).unwrap();
+		let meta = sandbox_meta("iresuming", SandboxState::Paused, GuestOs::Macos);
+		meta::save(&resuming, &meta).unwrap();
+		fs::write(resuming.rootfs(), b"clone").unwrap();
+		// A create it died in: no record yet.
+		let creating = manager.paths("icreating");
+		fs::create_dir_all(&creating.dir).unwrap();
+		fs::write(creating.rootfs(), b"clone").unwrap();
+		let vmms = ["iresuming", "icreating"].map(|id| leftover_vmm(&dir.path().join("run"), id));
+
+		manager.recover().await;
+
+		for vmm in vmms {
+			tokio::time::timeout(Duration::from_secs(10), vmm)
+				.await
+				.expect("the VM was ended")
+				.unwrap();
+		}
+		assert_eq!(manager.get("iresuming").unwrap().state, SandboxState::Paused);
+		assert_eq!(fs::read(resuming.paused_rootfs()).unwrap(), b"paused disk");
+		assert!(resuming.paused_resumable());
+		assert!(!resuming.rootfs().exists() && !creating.rootfs().exists());
+	}
 
 	/// Recovery resumes a paused sandbox only once its commit marker exists,
 	/// which `commit_paused` writes after the disk and directory entries are
@@ -2439,27 +2747,7 @@ mod tests {
 			.unwrap();
 		assert!(retired(&paths.dir, now, DAY_MS));
 
-		let mut meta = SandboxMeta {
-			sandbox_id:        "igctest".into(),
-			team_id:           "team".into(),
-			template_id:       "tpl".into(),
-			build_id:          "build".into(),
-			state:             SandboxState::Running,
-			vcpus:             1,
-			memory_mb:         256,
-			disk_mb:           512,
-			started_at_ms:     now - 3 * DAY_MS,
-			end_at_ms:         now + DAY_MS,
-			envd_version:      String::new(),
-			envd_access_token: String::new(),
-			network:           NetworkPolicy::default(),
-			volume_mounts:     Vec::new(),
-			pid:               None,
-			tap:               None,
-			ended_at_ms:       None,
-			gpus:              Vec::new(),
-			guest_os:          GuestOs::Linux,
-		};
+		let mut meta = sandbox_meta("igctest", SandboxState::Running, GuestOs::Linux);
 		meta::save_unsynced(&paths, &meta).unwrap();
 		fs::File::open(&paths.dir)
 			.unwrap()

@@ -50,6 +50,11 @@ zstd = "0.14"
 vmon-cloud.workspace = true
 vmm = { path = "../vmm" }
 
+# Artifacts are whole disks, and sha2 0.10 uses the CPU's SHA instructions on
+# aarch64 only with `asm` (on x86_64 it needs no feature).
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

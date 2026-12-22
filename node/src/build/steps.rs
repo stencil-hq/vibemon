@@ -28,6 +28,12 @@ const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/s
 /// The same for macOS guests, where Homebrew comes first.
 const MACOS_DEFAULT_PATH: &str =
 	"/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+/// Where Homebrew installs, which a macOS login shell would search last.
+const MACOS_BREW_PATH: &str = "/opt/homebrew/bin:/opt/homebrew/sbin";
+/// Copies the entries of a source directory into the existing directory
+/// `$dest` on macOS. Copying the directory itself would give `$dest` its owner
+/// and mode, such as those of `/tmp`.
+const MACOS_COPY_ENTRIES: &str = r#"(cd "$src" && D=$dest find . -mindepth 1 -maxdepth 1 -exec sh -c 'cp -R -P -p "$@" "$D/"' sh {} +)"#;
 
 /// Mutable build state carried across layers (and stored with cached layers).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +100,19 @@ impl BuildContext {
 	/// argv running `script` through the template shell, starting in the
 	/// workdir (or `$HOME` when none is set).
 	pub fn shell_argv(&self, script: &str) -> Vec<String> {
+		let script = match self.guest_os {
+			GuestOs::Linux => script.to_owned(),
+			// macOS's `/etc/profile` runs `path_helper`, which moves the system
+			// directories ahead of what the shell inherited: put `ENV PATH` and
+			// Homebrew back in front of them.
+			GuestOs::Macos => {
+				let first = match self.env.get("PATH") {
+					Some(path) if !path.is_empty() => format!("{path}:{MACOS_BREW_PATH}"),
+					_ => MACOS_BREW_PATH.to_owned(),
+				};
+				format!("PATH={}:$PATH\n{script}", sh_quote(&first))
+			},
+		};
 		let shell = if self.has_bash {
 			"/bin/bash -l -c"
 		} else {
@@ -103,12 +122,7 @@ impl BuildContext {
 			Some(dir) => format!("cd {} || exit 1", sh_quote(dir)),
 			None => "cd \"$HOME\" 2>/dev/null || cd /".to_owned(),
 		};
-		vec![
-			"/bin/sh".to_owned(),
-			"-c".to_owned(),
-			format!("{cd}; exec {shell} \"$0\""),
-			script.to_owned(),
-		]
+		vec!["/bin/sh".to_owned(), "-c".to_owned(), format!("{cd}; exec {shell} \"$0\""), script]
 	}
 }
 
@@ -276,6 +290,17 @@ impl CopySpec {
 			},
 		};
 		let mode = self.mode.map(|m| format!("{m:o}")).unwrap_or_default();
+		let copy_tree = r#"cp -R -P -p "$src/." "$dest/""#;
+		// Whether a file is copied into `dest` rather than to it. On Linux a
+		// link to a directory is replaced, as upstream does; macOS has `/tmp`,
+		// `/etc` and `/var` as such links, on a read-only volume.
+		let (copy_tree, into_dir) = match ctx.guest_os {
+			GuestOs::Linux => (copy_tree.to_owned(), r#"[ -d "$dest" ] && [ ! -L "$dest" ]"#),
+			GuestOs::Macos => (
+				format!("if [ \"$created\" = 1 ]; then {copy_tree}; else {MACOS_COPY_ENTRIES}; fi"),
+				r#"[ -d "$dest" ]"#,
+			),
+		};
 		format!(
 			r#"set -eu
 user_home() {{ {home} }}
@@ -292,7 +317,7 @@ if [ -d "$src" ] && [ ! -L "$src" ]; then
 	created=0
 	[ -e "$dest" ] || created=1
 	mkdir -p "$dest"
-	cp -R -P -p "$src/." "$dest/"
+	{copy_tree}
 	D=$dest
 	export D
 	cd "$src"
@@ -301,7 +326,7 @@ if [ -d "$src" ] && [ ! -L "$src" ]; then
 else
 	case "$dest" in
 	*/) target="$dest$(basename "$src")" ;;
-	*) if [ -d "$dest" ] && [ ! -L "$dest" ]; then target="$dest/$(basename "$src")"; else target="$dest"; fi ;;
+	*) if {into_dir}; then target="$dest/$(basename "$src")"; else target="$dest"; fi ;;
 	esac
 	mkdir -p "$(dirname "$target")"
 	rm -f "$target"
@@ -655,6 +680,74 @@ mod tests {
 		assert_eq!(argv[3], "echo $0");
 		let ctx = BuildContext::default();
 		assert!(ctx.shell_argv("x")[2].ends_with("exec /bin/sh -c \"$0\""));
+	}
+
+	/// Runs the macOS script of `COPY [source, dest, user, 700]` on this host,
+	/// whose `cp`, `find` and `chown` take the same arguments.
+	fn run_macos_copy(context: &std::path::Path, source: &str, dest: &std::path::Path) {
+		let user = std::process::Command::new("id")
+			.arg("-un")
+			.output()
+			.unwrap();
+		let user = String::from_utf8(user.stdout).unwrap().trim().to_owned();
+		let ctx = BuildContext { user, guest_os: GuestOs::Macos, ..BuildContext::default() };
+		let script = CopySpec::parse(&sv(&[source, dest.to_str().unwrap(), "", "700"]))
+			.unwrap()
+			.script("h", &ctx)
+			.replace(context_mount(GuestOs::Macos), context.to_str().unwrap());
+		let status = std::process::Command::new("sh")
+			.arg("-c")
+			.arg(&script)
+			.status()
+			.unwrap();
+		assert!(status.success(), "{script}");
+	}
+
+	#[test]
+	fn macos_copy_into_a_linked_directory_keeps_the_link_and_the_directory() {
+		use std::os::unix::fs::PermissionsExt;
+		let dir = tempfile::tempdir().unwrap();
+		let context = dir.path().join("context");
+		std::fs::create_dir_all(context.join("h/app/sub")).unwrap();
+		std::fs::write(context.join("h/run.sh"), "run").unwrap();
+		std::fs::write(context.join("h/app/sub/data"), "data").unwrap();
+		// Like macOS's `/tmp`, a link to a sticky directory.
+		let (real, link) = (dir.path().join("private"), dir.path().join("tmp"));
+		std::fs::create_dir(&real).unwrap();
+		std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o1777)).unwrap();
+		std::os::unix::fs::symlink(&real, &link).unwrap();
+
+		run_macos_copy(&context, "run.sh", &link);
+		run_macos_copy(&context, "app", &link);
+		assert!(link.is_symlink(), "the link was replaced");
+		assert_eq!(std::fs::read(real.join("run.sh")).unwrap(), b"run");
+		assert_eq!(std::fs::read(real.join("sub/data")).unwrap(), b"data");
+		let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode();
+		assert_eq!(mode(&real) & 0o7777, 0o1777, "the directory copied into is not a copy");
+		assert_eq!(mode(&real.join("sub")) & 0o7777, 0o700);
+
+		let new = dir.path().join("new");
+		run_macos_copy(&context, "app", &new);
+		assert_eq!(std::fs::read(new.join("sub/data")).unwrap(), b"data");
+	}
+
+	#[test]
+	fn macos_commands_keep_env_path_and_homebrew_first_in_a_login_shell() {
+		let mut ctx =
+			BuildContext { guest_os: GuestOs::Macos, has_bash: true, ..BuildContext::default() };
+		ctx.env.insert("PATH".into(), "/my/bin".into());
+		let script = ctx.shell_argv("echo \"$PATH\"").pop().unwrap();
+		// The order a login shell leaves: `path_helper` put the system first.
+		let output = std::process::Command::new("sh")
+			.arg("-c")
+			.arg(script)
+			.env("PATH", "/usr/bin:/bin:/opt/homebrew/bin")
+			.output()
+			.unwrap();
+		assert_eq!(
+			String::from_utf8(output.stdout).unwrap().trim(),
+			"/my/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/opt/homebrew/bin"
+		);
 	}
 
 	#[test]

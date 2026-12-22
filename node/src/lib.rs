@@ -136,6 +136,7 @@ impl Node {
 		);
 		let macos_slots = macos::MacosSlots::new(config.macos_slots);
 		let macos_images = config.macos_images.clone();
+		let macos_memory_pause = config.macos_memory_pause;
 		let vms = VmRuntime::new(VmRuntimeConfig {
 			vmon_bin: config.vmon_bin.clone(),
 			run_dir: config.run_dir.clone(),
@@ -202,6 +203,7 @@ impl Node {
 				s3_mounts_allow_private: config.s3_mounts_allow_private,
 				gpus,
 				macos_slots: macos_slots.clone(),
+				macos_memory_pause,
 			},
 			vms,
 			builder.clone(),

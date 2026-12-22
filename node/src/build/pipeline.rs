@@ -59,7 +59,16 @@ const CONFIGURE_TIMEOUT: Duration = Duration::from_mins(5);
 const COMMAND_TIMEOUT: Duration = Duration::from_hours(1);
 const SCRIPT_TIMEOUT: Duration = Duration::from_mins(5);
 const READY_TIMEOUT: Duration = Duration::from_mins(10);
+/// Every sandbox of a macOS template runs its ready command, and the driver
+/// waits 5 minutes for a create: less than that, so a template that builds can
+/// also start.
+const MACOS_READY_CMD_TIMEOUT: Duration = Duration::from_mins(4);
+/// First pause between two runs of a ready command; it doubles up to
+/// [`READY_INTERVAL`].
+const READY_FIRST_PAUSE: Duration = Duration::from_millis(50);
 const READY_INTERVAL: Duration = Duration::from_secs(2);
+/// How long a macOS guest's VMM gets to stop it before being killed.
+const MACOS_QUIT_GRACE: Duration = Duration::from_secs(30);
 const POWEROFF_GRACE: Duration = Duration::from_mins(1);
 /// Waits (bounded) until the guest init finished starting its boot services,
 /// so the template snapshot captures a settled system rather than one in the
@@ -147,8 +156,19 @@ const fn outgrows_base(overlay_bytes: u64, base_bytes: u64) -> bool {
 /// Kills a build VM (and releases its network) if the build is dropped or
 /// fails.
 pub(super) struct VmGuard {
-	vm:  Option<Vm>,
-	net: Option<BuildNet>,
+	vm:       Option<Vm>,
+	net:      Option<BuildNet>,
+	guest_os: GuestOs,
+}
+
+/// Ends a build VM at once. A macOS guest is ended through its VMM, which stops
+/// Apple's VM before it exits: after a SIGKILL that VM may still count against
+/// the Mac's limit when its slot is taken again.
+async fn end_vm(vm: &Vm, guest_os: GuestOs) {
+	match guest_os {
+		GuestOs::Linux => vm.kill().await,
+		GuestOs::Macos => vm.shutdown(MACOS_QUIT_GRACE).await,
+	};
 }
 
 impl VmGuard {
@@ -156,11 +176,11 @@ impl VmGuard {
 		self.vm.as_ref().expect("guard holds a vm until finished")
 	}
 
-	/// Kills the VM and waits for it (used once a paused VM has been
-	/// snapshotted: its disk is quiescent and nothing remains to flush).
-	async fn kill(mut self) {
+	/// Ends the VM and waits for it, when nothing on its disk remains to be
+	/// flushed: a paused VM once snapshotted, or a throwaway disk.
+	pub(super) async fn kill(mut self) {
 		if let Some(vm) = self.vm.take() {
-			vm.kill().await;
+			end_vm(&vm, self.guest_os).await;
 		}
 		self.net.take();
 	}
@@ -172,7 +192,7 @@ impl VmGuard {
 		};
 		let result = tokio::time::timeout(grace, vm.wait()).await;
 		if result.is_err() {
-			vm.kill().await;
+			end_vm(&vm, self.guest_os).await;
 			bail!("vm {} did not power off within {grace:?}", vm.name());
 		}
 		self.net.take();
@@ -188,8 +208,9 @@ impl Drop for VmGuard {
 			return;
 		}
 		if let Ok(handle) = tokio::runtime::Handle::try_current() {
+			let guest_os = self.guest_os;
 			handle.spawn(async move {
-				vm.kill().await;
+				end_vm(&vm, guest_os).await;
 				drop(net);
 			});
 		}
@@ -710,7 +731,7 @@ async fn unpack(
 		gpu:           None,
 	};
 	let vm = inner.vms.launch(spec).await?;
-	let guard = VmGuard { vm: Some(vm), net: None };
+	let guard = VmGuard { vm: Some(vm), net: None, guest_os: GuestOs::Linux };
 	let agent = guard.vm().agent();
 	agent
 		.mount(&MountRequest {
@@ -809,10 +830,10 @@ pub(super) async fn boot_steps(
 ) -> Result<VmGuard> {
 	let inner = &builder.inner;
 	let build_dir = inner.store.build_dir(build_id)?;
-	let context_mount = steps::context_mount(match boot {
+	let guest_os = match boot {
 		Boot::Macos(_) => GuestOs::Macos,
 		_ => GuestOs::Linux,
-	});
+	};
 	let mounted = contexts.is_some();
 	let name = vm_name(build_id, "steps");
 	let net = inner.vms.build_network(&name, &build_dir).await?;
@@ -835,7 +856,7 @@ pub(super) async fn boot_steps(
 		gpu: None,
 	};
 	let vm = inner.vms.launch(spec).await?;
-	let guard = VmGuard { vm: Some(vm), net: Some(net) };
+	let guard = VmGuard { vm: Some(vm), net: Some(net), guest_os };
 	if let Some(net) = &guard.net {
 		net.configure(guard.vm())
 			.await
@@ -847,7 +868,7 @@ pub(super) async fn boot_steps(
 		agent
 			.mount(&MountRequest {
 				source:    CONTEXT_TAG.to_owned(),
-				path:      context_mount.to_owned(),
+				path:      steps::context_mount(guest_os).to_owned(),
 				fstype:    "virtiofs".to_owned(),
 				read_only: true,
 			})
@@ -1209,7 +1230,8 @@ pub(super) async fn snapshot_phase(
 		.launch(spec)
 		.await
 		.context("booting the template VM")?;
-	let guard = VmGuard { vm: Some(vm.clone()), net: Some(net) };
+	let guard =
+		VmGuard { vm: Some(vm.clone()), net: Some(net), guest_os: GuestOs::Linux };
 	if let Some(net) = &guard.net {
 		net.configure(&vm)
 			.await
@@ -1310,11 +1332,12 @@ impl ServiceLog {
 /// Starts a template's service the way its snapshot captured it.
 ///
 /// Runs `start_cmd` in the background (template user, workdir and
-/// environment of `ctx`), then polls `ready_cmd` every [`READY_INTERVAL`]
-/// until it exits 0, failing when the start command exits non-zero or after
-/// [`READY_TIMEOUT`]. A start command without a ready command gets
-/// `sleep 20`. Used by template snapshots and by every sandbox cold boot
-/// (whose fresh kernel runs none of it).
+/// environment of `ctx`), then polls `ready_cmd` until it exits 0, at once and
+/// then after pauses that double up to [`READY_INTERVAL`]. Fails when the start
+/// command exits non-zero, or after [`READY_TIMEOUT`]
+/// ([`MACOS_READY_CMD_TIMEOUT`] on macOS). A start command without a ready
+/// command gets `sleep 20`. Used by template builds and by every sandbox cold
+/// boot (whose fresh kernel runs none of it).
 ///
 /// Returns the task that streams the start command's output to `log`; the
 /// guest process keeps running when the task is dropped or aborted.
@@ -1337,7 +1360,7 @@ pub async fn start_service(
 		tty:  false,
 		user: Some(ctx.user.clone()),
 	};
-	let (exit_tx, mut exit_rx) = tokio::sync::watch::channel(None::<i32>);
+	let (exit_tx, exit_rx) = tokio::sync::watch::channel(None::<i32>);
 	let start_task = match start_cmd {
 		Some(cmd) => {
 			log.info(format!("Running start command: {cmd}"));
@@ -1371,35 +1394,22 @@ pub async fn start_service(
 	// Without a ready command there is a start command (see above).
 	let ready = &*ctx.ready_cmd(ready_cmd.unwrap_or("sleep 20"));
 	log.info(format!("Waiting for template to be ready: {ready}"));
-	let ready_started = Instant::now();
-	let result = async {
-		loop {
-			if let Some(code) = *exit_rx.borrow_and_update()
+	let limit = match ctx.guest_os {
+		GuestOs::Linux => READY_TIMEOUT,
+		GuestOs::Macos => MACOS_READY_CMD_TIMEOUT,
+	};
+	let result = wait_ready(limit, || {
+		let (exit_rx, probe) = (&exit_rx, run_as(ready));
+		async move {
+			if let Some(code) = *exit_rx.borrow()
 				&& code != 0
 			{
 				bail!("start command failed with exit code {code}");
 			}
-			let remaining = READY_TIMEOUT.saturating_sub(ready_started.elapsed());
-			if remaining.is_zero() {
-				bail!("ready command timed out after {}", format_duration(READY_TIMEOUT));
-			}
-			let (_, _, code) = match tokio::time::timeout(remaining, async {
-				agent.exec(&run_as(ready)).await?.output().await
-			})
-			.await
-			{
-				Ok(result) => result?,
-				Err(_) => bail!("ready command timed out after {}", format_duration(READY_TIMEOUT)),
-			};
-			if code == 0 {
-				return Ok(());
-			}
-			tokio::time::sleep(
-				READY_INTERVAL.min(READY_TIMEOUT.saturating_sub(ready_started.elapsed())),
-			)
-			.await;
+			let (_, _, code) = agent.exec(&probe).await?.output().await?;
+			Ok(code == 0)
 		}
-	}
+	})
 	.await;
 	match result {
 		Ok(()) => Ok(start_task),
@@ -1410,6 +1420,26 @@ pub async fn start_service(
 			Err(error)
 		},
 	}
+}
+
+/// Runs `probe` until it says the service is ready: at once, then after pauses
+/// that double from [`READY_FIRST_PAUSE`] up to [`READY_INTERVAL`]. Fails once
+/// `limit` has passed, abandoning a probe still running.
+async fn wait_ready<F: Future<Output = Result<bool>>>(
+	limit: Duration,
+	mut probe: impl FnMut() -> F,
+) -> Result<()> {
+	let polling = async {
+		let mut pause = READY_FIRST_PAUSE;
+		while !probe().await? {
+			tokio::time::sleep(pause).await;
+			pause = (pause * 2).min(READY_INTERVAL);
+		}
+		Ok(())
+	};
+	tokio::time::timeout(limit, polling)
+		.await
+		.map_err(|_| anyhow!("ready command timed out after {}", format_duration(limit)))?
 }
 
 /// Recreates the template snapshot of a local artifact on this host
@@ -1691,6 +1721,41 @@ mod tests {
 		let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
 		encoder.write_all(&data).unwrap();
 		encoder.finish().unwrap()
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn readiness_is_checked_soon_then_ever_more_rarely_until_the_limit() {
+		let started = tokio::time::Instant::now();
+		let mut at = Vec::new();
+		wait_ready(READY_TIMEOUT, || {
+			at.push(started.elapsed());
+			let ready = at.len() == 9;
+			async move { Ok(ready) }
+		})
+		.await
+		.unwrap();
+		assert!(at[0].is_zero(), "the first check does not wait");
+		for (pause, expected) in at
+			.windows(2)
+			.zip([50, 100, 200, 400, 800, 1600, 2000, 2000])
+		{
+			let (pause, expected) =
+				(pause[1].saturating_sub(pause[0]), Duration::from_millis(expected));
+			// The timer rounds up to its millisecond.
+			assert!(pause >= expected && pause <= expected + Duration::from_millis(2), "{pause:?}");
+		}
+
+		let started = tokio::time::Instant::now();
+		let error = wait_ready(MACOS_READY_CMD_TIMEOUT, || async { Ok(false) })
+			.await
+			.unwrap_err();
+		assert!(started.elapsed() < MACOS_READY_CMD_TIMEOUT + Duration::from_secs(1));
+		assert!(
+			error
+				.to_string()
+				.ends_with(&format_duration(MACOS_READY_CMD_TIMEOUT)),
+			"{error}"
+		);
 	}
 
 	#[test]

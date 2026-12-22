@@ -11,9 +11,14 @@ use std::{
 	fs, io,
 	path::{Path, PathBuf},
 	sync::Arc,
+	time::Duration,
 };
 
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use parking_lot::Mutex;
+use tokio::{
+	sync::{Notify, OwnedSemaphorePermit, Semaphore},
+	time::Instant,
+};
 
 use crate::{
 	artifacts::copy::{clone_disk, move_disk, remove_disk},
@@ -22,6 +27,9 @@ use crate::{
 
 /// Most macOS guests Apple lets one Mac run at once.
 pub const MAX_SLOTS: u32 = 2;
+/// How long a slot a build freed is left to sandboxes: longer than the driver
+/// takes to learn of it and retry a queued CI job (every 15 s).
+const SANDBOX_TURN: Duration = Duration::from_secs(20);
 
 /// Auxiliary storage of a guest or template, beside its disk.
 pub const AUX: &str = "aux.img";
@@ -102,30 +110,55 @@ pub struct MacosSlot {
 #[derive(Debug)]
 struct HeldSlot {
 	/// `None` only while dropping.
-	permit:  Option<OwnedSemaphorePermit>,
-	changed: Arc<Notify>,
+	permit: Option<OwnedSemaphorePermit>,
+	slots:  MacosSlots,
+	build:  bool,
 }
 
 impl Drop for HeldSlot {
 	fn drop(&mut self) {
+		// Set before the slot is free, so no build can take it in between.
+		if self.build {
+			*self.slots.builds_from.lock() = Instant::now() + SANDBOX_TURN;
+		}
 		// Freed first: whoever is notified must see the slot free.
 		self.permit.take();
-		self.changed.notify_one();
+		self.slots.changed.notify_one();
+		self.slots.freed.notify_one();
 	}
 }
 
 /// The macOS guest slots of this node.
+///
+/// A template build waits here for a slot; a sandbox is turned away when none
+/// is free and asks again later. So they take turns, and neither starves the
+/// other: a slot a sandbox frees goes to the build waiting longest at once, and
+/// one a build frees is left to sandboxes for [`SANDBOX_TURN`] before the next
+/// build may take it.
 #[derive(Clone, Debug)]
 pub struct MacosSlots {
-	total:   u32,
-	free:    Arc<Semaphore>,
-	changed: Arc<Notify>,
+	total:       u32,
+	free:        Arc<Semaphore>,
+	changed:     Arc<Notify>,
+	/// Wakes the build that waits for a slot.
+	freed:       Arc<Notify>,
+	/// Until then, a free slot is for sandboxes only.
+	builds_from: Arc<Mutex<Instant>>,
+	/// Held by the one build waiting for a slot; the others queue behind it.
+	next_build:  Arc<tokio::sync::Mutex<()>>,
 }
 
 impl MacosSlots {
 	/// `total` slots; 0 (the default) = this node runs no macOS guests.
 	pub fn new(total: u32) -> Self {
-		Self { total, free: Arc::new(Semaphore::new(total as usize)), changed: Arc::default() }
+		Self {
+			total,
+			free: Arc::new(Semaphore::new(total as usize)),
+			changed: Arc::default(),
+			freed: Arc::default(),
+			builds_from: Arc::new(Mutex::new(Instant::now())),
+			next_build: Arc::default(),
+		}
 	}
 
 	/// Waits until a slot was taken or freed since the last call. With so few
@@ -135,9 +168,9 @@ impl MacosSlots {
 		self.changed.notified().await;
 	}
 
-	fn slot(&self, permit: OwnedSemaphorePermit) -> MacosSlot {
+	fn slot(&self, permit: OwnedSemaphorePermit, build: bool) -> MacosSlot {
 		self.changed.notify_one();
-		let held = HeldSlot { permit: Some(permit), changed: Arc::clone(&self.changed) };
+		let held = HeldSlot { permit: Some(permit), slots: self.clone(), build };
 		MacosSlot { _held: Arc::new(held) }
 	}
 
@@ -160,13 +193,25 @@ impl MacosSlots {
 				format!("all {} macOS guest slots of this node are taken", self.total)
 			})
 		})?;
-		Ok(self.slot(permit))
+		Ok(self.slot(permit, false))
 	}
 
-	/// A slot for a template build, which waits for one.
+	/// A slot for a template build, which waits for its turn.
 	pub async fn take(&self) -> anyhow::Result<MacosSlot> {
 		anyhow::ensure!(self.total > 0, "this node runs no macOS guests");
-		Ok(self.slot(Arc::clone(&self.free).acquire_owned().await?))
+		let _next = self.next_build.lock().await;
+		loop {
+			let from = *self.builds_from.lock();
+			tokio::time::sleep_until(from).await;
+			match Arc::clone(&self.free).try_acquire_owned() {
+				// Read again: a build may have freed this slot just now.
+				Ok(permit) if *self.builds_from.lock() <= Instant::now() => {
+					return Ok(self.slot(permit, true));
+				},
+				Ok(_) => {},
+				Err(_) => self.freed.notified().await,
+			}
+		}
 	}
 }
 
@@ -255,6 +300,42 @@ mod tests {
 			.expect("freeing a slot is a change")
 			.unwrap();
 		assert_eq!(used, 0, "the report must already count the slot as free");
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn queued_builds_and_sandboxes_take_turns() {
+		let slots = MacosSlots::new(1);
+		let queue = || {
+			let slots = slots.clone();
+			tokio::spawn(async move { slots.take().await.unwrap() })
+		};
+		let second = Duration::from_secs(1);
+		let running = slots.take().await.unwrap();
+		let (next, last) = (queue(), queue());
+		tokio::time::sleep(second).await;
+
+		// The build ends: a queued CI job, retried 15 s later, comes first.
+		drop(running);
+		tokio::time::sleep(Duration::from_secs(15)).await;
+		let sandbox = slots
+			.try_take()
+			.expect("the freed slot is left to sandboxes");
+		tokio::time::sleep(SANDBOX_TURN).await;
+		assert!(!next.is_finished() && !last.is_finished());
+
+		// The sandbox ends: now a build's turn, without a pause.
+		drop(sandbox);
+		let running = tokio::time::timeout(second, next)
+			.await
+			.expect("a slot a sandbox freed goes to the waiting build at once")
+			.unwrap();
+
+		// No sandbox wants it: the next build gets it after their turn.
+		drop(running);
+		tokio::time::timeout(SANDBOX_TURN + second, last)
+			.await
+			.expect("an unwanted slot goes to the next build")
+			.unwrap();
 	}
 
 	#[tokio::test]
