@@ -6,7 +6,7 @@
 
 use std::{
 	fs, io,
-	os::unix::fs::{MetadataExt, PermissionsExt, fchown},
+	os::unix::fs::{MetadataExt, PermissionsExt, chown, fchown},
 	path::{Path, PathBuf},
 	process::{Command, Stdio},
 };
@@ -147,12 +147,18 @@ pub fn prepare(request: &Prepare) -> anyhow::Result<Image> {
 	let files = GuestFiles::new(dir, dir.join(DISK));
 	clone_disk(&request.from.join("disk.img"), &files.disk).context("cloning the disk")?;
 	fs::copy(request.from.join("nvram.bin"), &files.aux).context("copying the boot storage")?;
+	// Both copies keep the source's owner, who could write to the disk while
+	// root works on it, and to the finished image, where every template starts.
+	for file in [&files.disk, &files.aux] {
+		chown(file, Some(0), Some(0))?;
+		fs::set_permissions(file, fs::Permissions::from_mode(0o644))?;
+	}
 	fs::write(&files.identity, serde_json::to_vec(&json!({ "hardwareModel": model }))?)?;
 	install_agent(&files.disk, &dir.join("data"), &agent, &request.user)?;
 	let info = ImageInfo { user: request.user.clone(), agent_digest: sha256_digest(&agent) };
 	fs::write(dir.join(IMAGE), serde_json::to_vec_pretty(&info)?)?;
 	// The node clones the image as another user.
-	for file in [&files.disk, &files.aux, &files.identity, &dir.join(IMAGE)] {
+	for file in [&files.identity, &dir.join(IMAGE)] {
 		fs::set_permissions(file, fs::Permissions::from_mode(0o644))?;
 	}
 	fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
