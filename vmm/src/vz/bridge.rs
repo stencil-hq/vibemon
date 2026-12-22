@@ -189,7 +189,15 @@ impl<D: FnMut() -> Option<OwnedFd>> Bridge<D> {
 						to_client.clear();
 					}
 				} else if scan.seen {
-					client = accept_agent_client(&self.listener, self.launch_uid)?;
+					match accept_agent_client(&self.listener, self.launch_uid) {
+						Ok(accepted) => client = accepted,
+						// Out of descriptors, say, which the guest's own connections can
+						// cause: the client stays queued and is tried again.
+						Err(error) => {
+							tracing::debug!(%error, "accepting an agent client failed");
+							thread::sleep(DIAL_RETRY);
+						},
+					}
 				}
 			}
 
@@ -223,7 +231,9 @@ impl<D: FnMut() -> Option<OwnedFd>> Bridge<D> {
 
 #[cfg(test)]
 mod tests {
-	use std::{path::PathBuf, sync::atomic::AtomicU32, thread::JoinHandle};
+	use std::{
+		os::fd::RawFd, path::PathBuf, sync::atomic::AtomicU32, thread::JoinHandle, time::Instant,
+	};
 
 	use vmon_agent::proto::SYNC;
 
@@ -233,10 +243,13 @@ mod tests {
 
 	/// A running bridge whose guest streams the test hands out.
 	struct Rig {
-		sock:   PathBuf,
-		guests: flume::Sender<OwnedFd>,
-		stop:   Arc<AtomicBool>,
-		thread: Option<JoinHandle<io::Result<()>>>,
+		sock:        PathBuf,
+		guests:      flume::Sender<OwnedFd>,
+		stop:        Arc<AtomicBool>,
+		thread:      Option<JoinHandle<io::Result<()>>>,
+		listener:    UnixListener,
+		/// The descriptor the bridge accepts on.
+		listener_fd: RawFd,
 	}
 
 	impl Rig {
@@ -249,6 +262,7 @@ mod tests {
 			));
 			let _ = std::fs::remove_file(&sock);
 			let listener = UnixListener::bind(&sock).unwrap();
+			let (kept, listener_fd) = (listener.try_clone().unwrap(), listener.as_raw_fd());
 			let (guests, dialed) = flume::unbounded();
 			let stop = Arc::new(AtomicBool::new(false));
 			let bridge = Bridge {
@@ -259,7 +273,15 @@ mod tests {
 				stop: Arc::clone(&stop),
 			};
 			let thread = Some(thread::spawn(move || bridge.run()));
-			Self { sock, guests, stop, thread }
+			Self { sock, guests, stop, thread, listener: kept, listener_fd }
+		}
+
+		/// Puts `with` under the descriptor the bridge accepts on.
+		fn replace_listener(&self, with: &impl AsRawFd) {
+			// SAFETY: both descriptors are open; `dup2` replaces one atomically
+			// and the bridge goes on owning its number.
+			let fd = unsafe { libc::dup2(with.as_raw_fd(), self.listener_fd) };
+			assert_eq!(fd, self.listener_fd);
 		}
 
 		/// Makes a new guest stream the next one dialed.
@@ -328,6 +350,30 @@ mod tests {
 		expect(&mut guest, b"two");
 		guest.write_all(b"for two").unwrap();
 		expect(&mut second, b"for two");
+	}
+
+	#[test]
+	fn a_failed_accept_does_not_end_the_bridge() {
+		let rig = Rig::new();
+		// Polls readable like a listener with a client, but `accept` fails on it.
+		let (broken, mut other) = UnixStream::pair().unwrap();
+		other.write_all(b"x").unwrap();
+		rig.replace_listener(&broken);
+		rig.guest().write_all(&SYNC).unwrap();
+
+		// The next stream is dialed only once that one, which ended after its
+		// marker and so after a failed accept, is done with.
+		let mut guest = rig.guest();
+		let deadline = Instant::now() + TIMEOUT;
+		while !rig.guests.is_empty() {
+			assert!(Instant::now() < deadline, "the bridge stopped dialing");
+			thread::sleep(DIAL_RETRY);
+		}
+		rig.replace_listener(&rig.listener);
+		guest.write_all(&SYNC).unwrap();
+		let mut client = rig.client();
+		client.write_all(b"ping").unwrap();
+		expect(&mut guest, b"ping");
 	}
 
 	#[test]

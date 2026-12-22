@@ -46,6 +46,9 @@ const GUEST_MAC: [u8; 6] = [0x02, 0x76, 0x6d, 0x00, 0x00, 0x01];
 /// How often a quiet control loop checks the deadline and the guest.
 const TICK: Duration = Duration::from_millis(200);
 
+/// Soft descriptor limit the VMM runs with.
+const NOFILE: libc::rlim_t = 4096;
+
 #[derive(Parser)]
 #[command(name = "vmon vmm --macos-guest")]
 struct Args {
@@ -106,11 +109,31 @@ fn parse_share(value: &str) -> std::result::Result<Share, String> {
 	}
 }
 
+/// Raises the soft descriptor limit to [`NOFILE`]: every guest connection
+/// through the NAT holds one, and launchd's default of 256 is soon used up.
+fn raise_nofile_limit() -> Result<()> {
+	let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+	// SAFETY: `limit` points to a valid `rlimit` for libc to fill.
+	if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+		return Err(err(format!("getrlimit(RLIMIT_NOFILE): {}", std::io::Error::last_os_error())));
+	}
+	let target = NOFILE.min(limit.rlim_max);
+	if limit.rlim_cur < target {
+		limit.rlim_cur = target;
+		// SAFETY: `limit` points to a valid `rlimit`; libc copies it.
+		if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+			return Err(err(format!("setrlimit(RLIMIT_NOFILE): {}", std::io::Error::last_os_error())));
+		}
+	}
+	Ok(())
+}
+
 /// Boots or resumes one macOS guest and serves it until it ends.
 pub fn run_cli(args: Vec<String>) -> Result<()> {
 	let argv = std::iter::once("vmon vmm --macos-guest".to_owned()).chain(args);
 	let args = Args::try_parse_from(argv).map_err(|e| err(e.to_string()))?;
 	crate::init_logging(&args.log_level, args.log_format)?;
+	raise_nofile_limit()?;
 
 	let launch_uid = launch_owner_uid()?;
 	let control = control::bind(args.api_sock.clone(), None, launch_uid)
@@ -333,11 +356,20 @@ impl Guest<'_> {
 		sync(&net_state)?;
 		// The framework encrypts the state with a key macOS only hands out to an
 		// unlocked session, and reports a refusal as a bare "permission denied".
-		self.machine.save(&partial).map_err(|e| {
-			err(format!("{e}; saving needs this user logged in on the Mac with the screen unlocked"))
+		let save = || -> Result<()> {
+			self.machine.save(&partial).map_err(|e| {
+				err(format!(
+					"{e}; saving needs this user logged in on the Mac with the screen unlocked"
+				))
+			})?;
+			sync(&partial)?;
+			fs::rename(&partial, &state)?;
+			Ok(())
+		};
+		// A partial state is as large as the guest's memory: it must not stay.
+		save().inspect_err(|_| {
+			let _ = fs::remove_file(&partial);
 		})?;
-		sync(&partial)?;
-		fs::rename(&partial, &state)?;
 		sync(dir)?;
 		Ok(())
 	}
