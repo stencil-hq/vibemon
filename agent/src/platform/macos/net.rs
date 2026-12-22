@@ -1,5 +1,6 @@
 //! `net_config` through `scutil` and `networksetup`, so `configd` owns the
-//! result and does not undo it. Every step sets a value, so repeats are safe.
+//! result and does not undo it. Every step sets a value, so repeats are safe,
+//! and settings the disk already carries are not set again.
 
 use std::{
 	net::Ipv4Addr,
@@ -15,6 +16,9 @@ const NETWORKSETUP: &str = "/usr/sbin/networksetup";
 const SCUTIL: &str = "/usr/sbin/scutil";
 /// Host name when the system names none.
 const DEFAULT_HOSTNAME: &str = "vibemon";
+/// The settings last applied in full. Root's, and on the disk, so clones and
+/// reboots carry it along with the settings themselves.
+const APPLIED: &str = "/var/db/vmon-agent.net";
 /// How long `configd` may take to apply the address.
 const APPLY_WAIT: Duration = Duration::from_secs(10);
 /// How long a setting is retried ([`set`]).
@@ -32,6 +36,17 @@ pub fn apply_net_config(ip: &str, prefix: u8, gw: &str, dns: &[String]) -> Resul
 			.map_err(|err| format!("dns {server:?}: {err}"))?;
 	}
 
+	let wanted = format!("{ip}/{prefix} {gw} {}", dns.join(" "));
+	if std::fs::read_to_string(APPLIED).is_ok_and(|applied| applied == wanted) && has_address(ip) {
+		return Ok(());
+	}
+	// A change that fails halfway must not leave the old record standing.
+	if let Err(err) = std::fs::remove_file(APPLIED)
+		&& err.kind() != std::io::ErrorKind::NotFound
+	{
+		return Err(format!("remove {APPLIED}: {err}"));
+	}
+
 	set_hostname()?;
 	let service = service()?;
 	set(NETWORKSETUP, &["-setnetworkserviceenabled", &service, "on"])?;
@@ -47,7 +62,10 @@ pub fn apply_net_config(ip: &str, prefix: u8, gw: &str, dns: &[String]) -> Resul
 		args.extend(dns.iter().map(String::as_str));
 		set(NETWORKSETUP, &args)?;
 	}
-	wait_for_address(ip)
+	wait_for_address(ip)?;
+	// Without the record the next call only does the work again.
+	let _ = std::fs::write(APPLIED, wanted);
+	Ok(())
 }
 
 /// [`run`] a command that changes a setting. Early in the boot other services

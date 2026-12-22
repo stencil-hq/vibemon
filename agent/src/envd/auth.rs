@@ -1,4 +1,5 @@
-//! envd authorization: `X-Access-Token` enforcement and its exempt routes,
+//! envd authorization: what answers before `/init` has set the agent up,
+//! `X-Access-Token` enforcement and its exempt routes,
 //! `/files` URL signatures (`v1_` + base64(sha256(path:op:user:token[:exp]))),
 //! Basic-auth usernames, and the loopback-root peer check that lets the
 //! host's GC4 tunnel rotate the token on `/init` (our stand-in for MMDS).
@@ -11,6 +12,7 @@ mod os;
 
 use base64::Engine;
 use http::{HeaderMap, Method};
+pub use os::SET_UP_AT_BOOT;
 use sha2::{Digest, Sha256};
 
 /// Body of the 401 envd returns for a missing/invalid token.
@@ -25,6 +27,23 @@ pub fn is_exempt(method: &Method, path: &str) -> bool {
 			| (&Method::GET | &Method::POST, "/files")
 			| (&Method::POST, "/init")
 	)
+}
+
+/// Whether a request may reach its handler. An agent that is not set up answers
+/// `/health` and `/init` alone, whatever the request carries; one that is asks
+/// for the token on every route but the exempt ones.
+pub fn admits(
+	method: &Method,
+	path: &str,
+	headers: &HeaderMap,
+	set_up: bool,
+	token: Option<&str>,
+) -> bool {
+	if set_up {
+		is_exempt(method, path) || token_ok(headers, token)
+	} else {
+		matches!((method, path), (&Method::GET, "/health") | (&Method::POST, "/init"))
+	}
 }
 
 /// Constant-time equality.

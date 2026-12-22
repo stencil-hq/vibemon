@@ -18,6 +18,10 @@ pub use crate::os::RUN_DIR;
 /// Values `/init` sets and later requests consume.
 #[derive(Debug, Default)]
 pub struct Defaults {
+	/// Whether the agent may serve: from the start, or once a `/init` has
+	/// applied ([`super::auth::admits`]). Not implied by `access_token`, which a
+	/// sandbox may do without.
+	pub set_up:         bool,
 	/// Default user (`/init.defaultUser`, else `root`).
 	pub user:           String,
 	/// Default working directory (`/init.defaultWorkdir`).

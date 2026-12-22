@@ -6,7 +6,11 @@ use std::{
 	io,
 	os::unix::ffi::OsStrExt,
 	path::{Path, PathBuf},
-	sync::atomic::{AtomicBool, Ordering},
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
+	time::Duration,
 };
 
 use core_foundation_sys::{
@@ -14,7 +18,12 @@ use core_foundation_sys::{
 	base::{CFAllocatorRef, CFIndex, CFRelease, kCFAllocatorDefault},
 	string::{CFStringCreateWithBytes, kCFStringEncodingUTF8},
 };
-use tokio::sync::mpsc;
+use parking_lot::Mutex;
+use tokio::{
+	sync::mpsc,
+	task::JoinHandle,
+	time::{Interval, MissedTickBehavior},
+};
 
 use super::{
 	super::connect::RpcError,
@@ -34,6 +43,8 @@ const ROOT_CHANGED: u32 = 0x20;
 const LATENCY: f64 = 0.01;
 /// Batches buffered before they are dropped and the tree is rescanned.
 const QUEUE_DEPTH: usize = 1024;
+/// How often files are looked at for writes ([`Snapshot::written`]).
+const WRITE_POLL: Duration = Duration::from_secs(1);
 
 /// File system types reported as network mounts even when flagged local.
 const NETWORK_FS: [&[u8]; 7] =
@@ -71,6 +82,7 @@ unsafe extern "C" {
 		flags: u32,
 	) -> *mut c_void;
 	fn FSEventStreamSetDispatchQueue(stream: *mut c_void, queue: *mut c_void);
+	fn FSEventsGetCurrentEventId() -> u64;
 	fn FSEventStreamStart(stream: *mut c_void) -> u8;
 	fn FSEventStreamStop(stream: *mut c_void);
 	fn FSEventStreamInvalidate(stream: *mut c_void);
@@ -92,6 +104,9 @@ unsafe extern "C" {
 struct Delivery {
 	batches: mpsc::Sender<Batch>,
 	dropped: AtomicBool,
+	/// The last event before the watch; `FSEvents` may still deliver it and
+	/// earlier ones.
+	since:   u64,
 }
 
 /// Runs on the stream's dispatch queue.
@@ -101,22 +116,28 @@ unsafe extern "C" fn deliver(
 	count: usize,
 	paths: *mut c_void,
 	flags: *const u32,
-	_ids: *const u64,
+	ids: *const u64,
 ) {
 	// SAFETY: `info` is the stream's `Delivery`, which outlives every callback.
 	// Without `UseCFTypes`, `paths` is an array of `count` C strings, and
-	// `flags` has `count` entries.
-	let (delivery, paths, flags) = unsafe {
+	// `flags` and `ids` have `count` entries.
+	let (delivery, paths, flags, ids) = unsafe {
 		(
 			&*info.cast::<Delivery>(),
 			std::slice::from_raw_parts(paths.cast::<*const c_char>(), count),
 			std::slice::from_raw_parts(flags, count),
+			std::slice::from_raw_parts(ids, count),
 		)
 	};
 	let batch = paths
 		.iter()
 		.zip(flags)
-		.map(|(&path, &flags)| {
+		.zip(ids)
+		// Notices about the stream itself carry no event ID.
+		.filter(|&((_, &flags), &id)| {
+			id > delivery.since || flags & (LOST_EVENTS | ROOT_CHANGED) != 0
+		})
+		.map(|((&path, &flags), _)| {
 			// SAFETY: each entry is a NUL-terminated path, valid for this call.
 			let path = unsafe { CStr::from_ptr(path) };
 			(PathBuf::from(OsStr::from_bytes(path.to_bytes())), flags)
@@ -142,7 +163,9 @@ unsafe impl Send for Stream {}
 
 impl Stream {
 	fn start(root: &Path, batches: mpsc::Sender<Batch>) -> io::Result<Self> {
-		let delivery = Box::new(Delivery { batches, dropped: AtomicBool::new(false) });
+		// SAFETY: no preconditions.
+		let since = unsafe { FSEventsGetCurrentEventId() };
+		let delivery = Box::new(Delivery { batches, dropped: AtomicBool::new(false), since });
 		let bytes = root.as_os_str().as_bytes();
 		// SAFETY: `bytes` is readable for its length; a failure returns null.
 		let path = unsafe {
@@ -222,14 +245,20 @@ impl Drop for Stream {
 
 /// An armed watch.
 pub struct Backend {
-	stream:   Stream,
-	batches:  mpsc::Receiver<Batch>,
-	snapshot: Snapshot,
+	stream:    Stream,
+	batches:   mpsc::Receiver<Batch>,
+	/// Locked by the one comparison running, and between them.
+	snapshot:  Arc<Mutex<Snapshot>>,
 	/// The watched directory as `FSEvents` names it (symlinks resolved).
-	root:     PathBuf,
+	root:      PathBuf,
+	poll:      Interval,
+	/// The comparison running on the blocking pool. Kept here, so a caller that
+	/// stops waiting loses none of its events.
+	comparing: Option<JoinHandle<Vec<(PathBuf, EventType)>>>,
 }
 
 impl Backend {
+	/// Arm the watch. It reads the whole tree, so call it off the async workers.
 	pub fn arm(root: &Path, recursive: bool) -> Result<Self, RpcError> {
 		let fail =
 			|e: io::Error| RpcError::internal(format!("error watching {}: {e}", root.display()));
@@ -238,17 +267,49 @@ impl Backend {
 		// Started before the snapshot, so no change falls between the two.
 		let stream = Stream::start(&canonical, tx).map_err(fail)?;
 		let snapshot = Snapshot::take(&canonical, recursive).map_err(fail)?;
-		Ok(Self { stream, batches, snapshot, root: canonical })
+		let mut poll = tokio::time::interval_at(tokio::time::Instant::now() + WRITE_POLL, WRITE_POLL);
+		poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+		Ok(Self {
+			stream,
+			batches,
+			snapshot: Arc::new(Mutex::new(snapshot)),
+			root: canonical,
+			poll,
+			comparing: None,
+		})
 	}
 
 	/// Wait for one batch of notifications (which may amount to no change).
 	pub async fn next_changes(&mut self) -> io::Result<Vec<(PathBuf, EventType)>> {
-		let batch = self
-			.batches
-			.recv()
-			.await
-			.ok_or_else(|| io::Error::other("FSEvents stream ended"))?;
+		if self.comparing.is_none() {
+			self.comparing = tokio::select! {
+				batch = self.batches.recv() => {
+					let batch = batch.ok_or_else(|| io::Error::other("FSEvents stream ended"))?;
+					Some(self.compare(batch))
+				},
+				_ = self.poll.tick() => {
+					let snapshot = self.snapshot.clone();
+					Some(tokio::task::spawn_blocking(move || snapshot.lock().written()))
+				},
+			};
+		}
+		let Some(comparing) = &mut self.comparing else {
+			return Ok(Vec::new());
+		};
+		let events = comparing.await;
+		self.comparing = None;
+		events.map_err(io::Error::other)
+	}
+
+	/// Start comparing what `batch` names with the snapshot.
+	fn compare(&mut self, mut batch: Batch) -> JoinHandle<Vec<(PathBuf, EventType)>> {
 		let mut lost = self.stream.delivery.dropped.swap(false, Ordering::Acquire);
+		if lost || batch.iter().any(|&(_, flags)| flags & LOST_EVENTS != 0) {
+			// One rescan answers for every batch already waiting.
+			while let Ok(more) = self.batches.try_recv() {
+				batch.extend(more);
+			}
+		}
 		let mut changes = Vec::with_capacity(batch.len());
 		for (path, flags) in batch {
 			if flags & LOST_EVENTS != 0 {
@@ -260,11 +321,15 @@ impl Backend {
 				changes.push((rel.to_owned(), flags));
 			}
 		}
-		let mut events = self.snapshot.apply(&changes);
-		if lost {
-			events.extend(self.snapshot.rescan());
-		}
-		Ok(events)
+		let snapshot = self.snapshot.clone();
+		tokio::task::spawn_blocking(move || {
+			let mut snapshot = snapshot.lock();
+			let mut events = snapshot.apply(&changes);
+			if lost {
+				events.extend(snapshot.rescan());
+			}
+			events
+		})
 	}
 }
 

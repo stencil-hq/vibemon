@@ -2,6 +2,10 @@
 
 use std::net::{IpAddr, SocketAddr};
 
+/// The agent is the guest's init: nothing runs before it, and it lives as long
+/// as the VM, so it serves from the start.
+pub const SET_UP_AT_BOOT: bool = true;
+
 /// Whether root owns the socket whose local address is `client` and remote
 /// address is `server`.
 pub fn root_owns(client: SocketAddr, server: SocketAddr) -> bool {

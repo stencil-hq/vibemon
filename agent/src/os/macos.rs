@@ -15,6 +15,20 @@ const SYS_INITGROUPS: libc::c_int = 243;
 /// Orphans go to `launchd`, which reaps them.
 pub const fn adopt_orphans() {}
 
+/// Mark every descriptor above standard error close-on-exec.
+///
+/// Darwin creates pipes, accepted sockets, and ptys without the flag and sets
+/// it afterwards, so a child that another thread forks in between inherits
+/// them. Async-signal-safe, for `pre_exec`.
+pub fn close_inherited_on_exec() {
+	// SAFETY: getdtablesize has no preconditions.
+	let limit = unsafe { libc::getdtablesize() };
+	for fd in 3..limit {
+		// SAFETY: F_SETFD takes an integer; a closed descriptor only fails.
+		unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+	}
+}
+
 /// Switch this process to `uid`/`gid` with supplementary `groups`.
 /// Async-signal-safe, for `pre_exec`.
 ///

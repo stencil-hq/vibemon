@@ -24,8 +24,9 @@ pub fn cpu_ticks() -> Result<Option<(u64, u64)>, String> {
 	Ok(Some((busy, busy + ticks(libc::CPU_STATE_IDLE))))
 }
 
-/// (total, used, cached) bytes; used = total − free − inactive (gopsutil),
-/// cached = file-backed pages.
+/// (total, used, cached) bytes; used = wired + compressor + anonymous pages
+/// that cannot be purged, so file cache does not count, as on Linux; cached =
+/// file-backed pages.
 pub fn memory() -> Result<(u64, u64, u64), String> {
 	let total = mem_total().ok_or("sysctl hw.memsize failed")?;
 	// SAFETY: plain data; zero is a valid value.
@@ -46,9 +47,13 @@ pub fn memory() -> Result<(u64, u64, u64), String> {
 	}
 	// SAFETY: sysconf is always safe to call.
 	let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(16 << 10);
-	let available = (u64::from(vm.free_count) + u64::from(vm.inactive_count)) * page;
+	let used = (u64::from(vm.wire_count)
+		+ u64::from(vm.compressor_page_count)
+		+ u64::from(vm.internal_page_count))
+	.saturating_sub(u64::from(vm.purgeable_count))
+		* page;
 	let cached = u64::from(vm.external_page_count) * page;
-	Ok((total, total.saturating_sub(available), cached))
+	Ok((total, used, cached))
 }
 
 pub fn mem_total() -> Option<u64> {

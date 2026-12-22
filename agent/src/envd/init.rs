@@ -1,5 +1,6 @@
 //! `POST /init`: authorize (current token, first-time setup, or a
-//! loopback root peer = the node's GC4 tunnel, our stand-in for MMDS), step
+//! loopback root peer = the node's GC4 tunnel, our stand-in for MMDS; an agent
+//! that is not set up takes the tunnel only), step
 //! the clock, thaw a pre-pause freeze, and apply env vars, token, default
 //! user/workdir, sandbox identity, CA bundle, volume mounts, and CPU target
 //! (newest timestamp wins).
@@ -58,8 +59,16 @@ pub struct InitRequest {
 	pub template_id:     Option<String>,
 }
 
-/// Who may call `/init`.
-pub fn authorized(current: Option<&str>, headers: &HeaderMap, local_root_peer: bool) -> bool {
+/// Who may call `/init`. Only the host sets an agent up.
+pub fn authorized(
+	set_up: bool,
+	current: Option<&str>,
+	headers: &HeaderMap,
+	local_root_peer: bool,
+) -> bool {
+	if !set_up {
+		return local_root_peer;
+	}
 	match current {
 		None => true,
 		Some(token) => local_root_peer || auth::token_ok(headers, Some(token)),
@@ -86,9 +95,12 @@ pub async fn handle(
 	let skip_thaw = req.thaw.as_deref() == Some("skip");
 	let _init = state.init_lock.lock().await;
 
-	let current = state.access_token();
-	let local_root = current.is_some() && auth::peer_is_local_root(peer, local);
-	if !authorized(current.as_deref(), headers, local_root) {
+	let (set_up, current) = {
+		let d = state.defaults.read();
+		(d.set_up, d.access_token.clone())
+	};
+	let local_root = (!set_up || current.is_some()) && auth::peer_is_local_root(peer, local);
+	if !authorized(set_up, current.as_deref(), headers, local_root) {
 		let mut resp = text_error(StatusCode::UNAUTHORIZED, "access token validation failed");
 		if skip_thaw {
 			resp
@@ -191,10 +203,16 @@ async fn apply(
 		.map_err(|e| e.to_string())??;
 	}
 	if let Some(bundle) = req.ca_bundle.filter(|b| !b.trim().is_empty()) {
-		tokio::task::spawn_blocking(move || install_ca(&bundle))
-			.await
-			.map_err(|e| e.to_string())?
-			.map_err(|e| format!("install CA bundle: {e}"))?;
+		// Files alone are written here and now: the blocking pool can be full of
+		// opens that never return, and `/init` must answer for all that.
+		let installed = if os::TRUST_STORE_IS_SLOW {
+			tokio::task::spawn_blocking(move || install_ca(&bundle))
+				.await
+				.map_err(|e| e.to_string())?
+		} else {
+			install_ca(&bundle)
+		};
+		installed.map_err(|e| format!("install CA bundle: {e}"))?;
 	}
 	if let Some(ip) = req.hyperloop_ip.as_deref().filter(|ip| !ip.is_empty()) {
 		let _ = set_events_host(ip);
@@ -204,6 +222,7 @@ async fn apply(
 		d.init_env = env;
 	}
 	d.access_token = req.access_token.filter(|t| !t.is_empty());
+	d.set_up = true;
 	if let Some(user) = req.default_user.filter(|u| !u.is_empty()) {
 		d.user = user;
 	}
@@ -319,21 +338,63 @@ fn mount_volume(tag: Option<&str>, nfs_target: Option<&str>, path: &str) -> Resu
 
 #[cfg(test)]
 mod tests {
-	use super::*;
+	use http::Method;
+
+	use super::{
+		super::server::{EnvdConfig, build_state},
+		*,
+	};
 
 	#[test]
 	fn init_authorization_rules() {
 		let mut h = HeaderMap::new();
 		// First-time setup: anyone.
-		assert!(authorized(None, &h, false));
+		assert!(authorized(true, None, &h, false));
 		// Token set: need the same token...
-		assert!(!authorized(Some("old"), &h, false));
+		assert!(!authorized(true, Some("old"), &h, false));
 		h.insert("x-access-token", "new".parse().unwrap());
-		assert!(!authorized(Some("old"), &h, false));
+		assert!(!authorized(true, Some("old"), &h, false));
 		h.insert("x-access-token", "old".parse().unwrap());
-		assert!(authorized(Some("old"), &h, false));
+		assert!(authorized(true, Some("old"), &h, false));
 		// ...or the node's tunnel (loopback root peer) rotating it.
-		assert!(authorized(Some("old"), &HeaderMap::new(), true));
+		assert!(authorized(true, Some("old"), &HeaderMap::new(), true));
+	}
+
+	#[tokio::test]
+	async fn an_agent_that_is_not_set_up_waits_for_the_hosts_init() {
+		let state = build_state(&EnvdConfig { set_up: false, ..EnvdConfig::default() });
+		let mut token = HeaderMap::new();
+		token.insert("x-access-token", "guess".parse().unwrap());
+		let admits = |method: Method, path: &str, headers: &HeaderMap| {
+			let d = state.defaults.read();
+			auth::admits(&method, path, headers, d.set_up, d.access_token.as_deref())
+		};
+		for headers in [&HeaderMap::new(), &token] {
+			assert!(!admits(Method::POST, "/process.Process/Start", headers));
+			assert!(!admits(Method::GET, "/envs", headers));
+			// Exempt from the token, and so open to signed URLs, once set up.
+			assert!(!admits(Method::GET, "/files", headers));
+			assert!(!admits(Method::POST, "/files", headers));
+			assert!(admits(Method::GET, "/health", headers));
+			assert!(admits(Method::POST, "/init", headers));
+			// Not the host's tunnel: a peer on another address.
+			let resp = handle(
+				&state,
+				headers,
+				b"",
+				"10.0.0.2:40000".parse().unwrap(),
+				"127.0.0.1:49983".parse().unwrap(),
+			)
+			.await;
+			assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+		}
+		assert!(authorized(false, None, &HeaderMap::new(), true));
+		assert!(!state.defaults.read().set_up);
+
+		// The host's `/init` of a sandbox without a token.
+		apply(&state, InitRequest::default(), None).await.unwrap();
+		assert!(admits(Method::POST, "/process.Process/Start", &HeaderMap::new()));
+		assert!(admits(Method::GET, "/files", &HeaderMap::new()));
 	}
 
 	#[test]

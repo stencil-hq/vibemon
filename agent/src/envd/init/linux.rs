@@ -12,6 +12,9 @@ pub const CA_BUNDLES: [&str; 4] = [
 	"/etc/ssl/ca-bundle.pem",
 ];
 
+/// Whether installing a CA may take long enough to leave the async workers.
+pub const TRUST_STORE_IS_SLOW: bool = false;
+
 /// The bundle files are the whole trust store.
 #[allow(clippy::unnecessary_wraps, reason = "same signature as the macOS keychain")]
 pub const fn trust_ca(_pem: &str) -> io::Result<()> {

@@ -734,6 +734,7 @@ impl ChildSetup {
 					return Err(io::Error::last_os_error());
 				}
 			}
+			crate::os::close_inherited_on_exec();
 			os::confine_child(self.cgroup_procs);
 			let c = &self.creds;
 			if libc::geteuid() == 0 {

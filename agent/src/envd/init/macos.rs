@@ -17,6 +17,10 @@ pub const CA_BUNDLES: [&str; 1] = ["/etc/ssl/cert.pem"];
 const SYSTEM_KEYCHAIN: &str = "/Library/Keychains/System.keychain";
 const END_CERTIFICATE: &str = "-----END CERTIFICATE-----";
 
+/// Whether installing a CA may take long enough to leave the async workers: the
+/// keychain is changed by a tool.
+pub const TRUST_STORE_IS_SLOW: bool = true;
+
 /// Add every certificate of `pem` to the system keychain as a trusted root.
 pub fn trust_ca(pem: &str) -> io::Result<()> {
 	std::fs::create_dir_all(RUN_DIR)?;

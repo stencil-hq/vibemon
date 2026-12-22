@@ -54,6 +54,8 @@ pub struct EnvdConfig {
 	pub template_id: Option<String>,
 	/// Template/agent environment (incl. `PATH`) every process starts with.
 	pub env:         Vec<(String, String)>,
+	/// Serve before the first `/init` (default [`auth::SET_UP_AT_BOOT`]).
+	pub set_up:      bool,
 }
 
 impl Default for EnvdConfig {
@@ -64,6 +66,7 @@ impl Default for EnvdConfig {
 			sandbox_id:  None,
 			template_id: None,
 			env:         Vec::new(),
+			set_up:      auth::SET_UP_AT_BOOT,
 		}
 	}
 }
@@ -133,6 +136,7 @@ pub(super) fn build_state(config: &EnvdConfig) -> Arc<EnvdState> {
 		template_env,
 		path_env,
 		defaults: parking_lot::RwLock::new(Defaults {
+			set_up: config.set_up,
 			user: "root".into(),
 			sandbox_id: config.sandbox_id.clone(),
 			template_id: config.template_id.clone(),
@@ -257,12 +261,15 @@ async fn route(
 	{
 		return h::preflight(req.headers().get(header::ACCESS_CONTROL_REQUEST_HEADERS));
 	}
-	let mut resp = if !auth::is_exempt(&method, &path)
-		&& !auth::token_ok(req.headers(), state.access_token().as_deref())
-	{
-		h::error(StatusCode::UNAUTHORIZED, auth::UNAUTHORIZED_MESSAGE)
-	} else {
+	// One read: `/init` sets the token and the flag together.
+	let admitted = {
+		let d = state.defaults.read();
+		auth::admits(&method, &path, req.headers(), d.set_up, d.access_token.as_deref())
+	};
+	let mut resp = if admitted {
 		dispatch(&state, req, &method, &path, peer, local).await
+	} else {
+		h::error(StatusCode::UNAUTHORIZED, auth::UNAUTHORIZED_MESSAGE)
 	};
 	h::add_cors(&mut resp);
 	resp
@@ -751,12 +758,15 @@ async fn unary(call: &Call, service: Service, name: &str, body: Bytes) -> Result
 			run_unary(codec, &body, |req: fspb::CreateWatcherRequest| async move {
 				let user = call.user()?;
 				let path = call.resolve(&user, &req.path)?;
-				let watcher = watch::Watcher::new(
-					&path,
-					req.recursive,
-					req.include_entry,
-					req.allow_network_mounts,
-				)?;
+				let watcher = blocking(move || {
+					watch::Watcher::new(
+						&path,
+						req.recursive,
+						req.include_entry,
+						req.allow_network_mounts,
+					)
+				})
+				.await?;
 				Ok(fspb::CreateWatcherResponse { watcher_id: call.state.watchers.create(watcher) })
 			})
 			.await
@@ -840,8 +850,10 @@ async fn server_stream(
 			let req: fspb::WatchDirRequest = call.codec.decode(message)?;
 			let user = call.user()?;
 			let path = call.resolve(&user, &req.path)?;
-			let watcher =
-				watch::Watcher::new(&path, req.recursive, req.include_entry, req.allow_network_mounts)?;
+			let watcher = blocking(move || {
+				watch::Watcher::new(&path, req.recursive, req.include_entry, req.allow_network_mounts)
+			})
+			.await?;
 			within(call.deadline, watch::stream(watcher, sink, keepalive)).await
 		},
 		_ => Err(RpcError::new(

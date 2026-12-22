@@ -18,6 +18,9 @@ pub fn adopt_orphans() {
 	});
 }
 
+/// Nothing to mark: descriptors arrive close-on-exec.
+pub const fn close_inherited_on_exec() {}
+
 /// Switch this process to `uid`/`gid` with supplementary `groups`.
 /// Async-signal-safe, for `pre_exec`.
 pub fn set_credentials(

@@ -307,6 +307,7 @@ impl<W: Write + Send + 'static> Agent<W> {
 					libc::close(slave_fd);
 				}
 				libc::close(master_fd);
+				os::close_inherited_on_exec();
 				Ok(())
 			});
 		}
@@ -557,10 +558,11 @@ impl<W: Write + Send + 'static> Agent<W> {
 		}
 		command.env_clear();
 		command.envs(environ);
-		// SAFETY: setsid is async-signal-safe and isolates timeout
-		// termination.
+		// SAFETY: setsid and the descriptor flags are async-signal-safe; setsid
+		// isolates timeout termination.
 		unsafe {
 			command.pre_exec(|| {
+				os::close_inherited_on_exec();
 				if libc::setsid() < 0 {
 					Err(io::Error::last_os_error())
 				} else {
@@ -704,6 +706,7 @@ impl<W: Write + Send + 'static> Agent<W> {
 						libc::close(slave_fd);
 					}
 					libc::close(master_fd);
+					os::close_inherited_on_exec();
 					Ok(())
 				});
 			}
@@ -713,10 +716,11 @@ impl<W: Write + Send + 'static> Agent<W> {
 				.stdout(Stdio::piped())
 				.stderr(Stdio::piped());
 			// SAFETY: `pre_exec` runs in the child after fork and before
-			// exec. `setsid` is async-signal-safe and isolates the process
-			// group used by later kill requests.
+			// exec. `setsid` and the descriptor flags are async-signal-safe;
+			// `setsid` isolates the process group used by later kill requests.
 			unsafe {
 				command.pre_exec(|| {
+					os::close_inherited_on_exec();
 					if libc::setsid() < 0 {
 						Err(io::Error::last_os_error())
 					} else {
