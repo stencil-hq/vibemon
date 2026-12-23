@@ -37,7 +37,8 @@ pub struct NodeConfig {
 	pub vmon_bin:                PathBuf,
 	/// Concurrent VM boots; 0 = 4 × logical CPUs.
 	pub boot_concurrency:        usize,
-	/// Concurrent template builds; 0 = 2.
+	/// Concurrent template builds; 0 = 2. macOS builds take a macOS slot
+	/// instead.
 	pub max_parallel_builds:     usize,
 	/// Disk the build step cache may occupy, in MiB; 0 = 10% of the
 	/// filesystem holding `data_dir`.
@@ -50,6 +51,18 @@ pub struct NodeConfig {
 	/// Every node sees the same `volumes_dir` (shared storage).
 	pub shared_volumes:          bool,
 	pub capacity:                CapacityOverrides,
+	/// macOS guests this node may run at once (`--macos-slots`), at most
+	/// [`crate::macos::MAX_SLOTS`]; 0 = Linux guests only. Apple Silicon only.
+	pub macos_slots:             u32,
+	/// Prepared macOS images (`--macos-images`). Clones are instant only on
+	/// `data_dir`'s volume.
+	pub macos_images:            PathBuf,
+	/// Let macOS sandboxes pause with memory (`--macos-memory-pause`); resuming
+	/// one needs the Mac's screen lock off.
+	pub macos_memory_pause:      bool,
+	/// macOS guest agent; `None` = `vmon-agent-macos` beside `vmon_bin`, if
+	/// any. Template builds install it over an older one.
+	pub macos_agent:             Option<PathBuf>,
 	/// Shared cluster secret (node API bearer).
 	pub cluster_secret:          String,
 	/// Linux root only: uid/gid VMMs drop to. `None` as root = `--no-sandbox`.

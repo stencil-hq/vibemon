@@ -35,7 +35,7 @@
 use chrono::{DateTime, SubsecRound, Utc};
 use serde::{Deserialize, Serialize};
 use vmon_cluster::kv::{Range, Scan};
-use vmon_node::api::{ArtifactInfo, BuildReason};
+use vmon_node::api::{ArtifactInfo, BuildReason, GuestOs};
 
 use super::{
 	Cursor, Read, Result, Store, Tx, from_micros, key, now, prefix,
@@ -174,6 +174,19 @@ impl BuildRow {
 	/// Parsed [`BuildStatus`].
 	pub fn status(&self) -> BuildStatus {
 		BuildStatus::parse(&self.status)
+	}
+
+	/// Guest OS of the build: the one its `spec` names, else its artifact's.
+	/// A driver that predates macOS builds may record the result and drops
+	/// `artifact.guestOs` doing so, but keeps the spec as it is. Snapshots
+	/// have no spec.
+	pub fn guest_os(&self) -> GuestOs {
+		self
+			.spec
+			.as_ref()
+			.and_then(|spec| GuestOs::deserialize(spec.get("guestOs")?).ok())
+			.or_else(|| self.artifact.as_ref().map(|artifact| artifact.guest_os))
+			.unwrap_or_default()
 	}
 }
 

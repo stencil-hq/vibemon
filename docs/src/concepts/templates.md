@@ -35,7 +35,7 @@ An uncached `fromImage` build runs on one node, in VMs, through these phases. `f
 4. **Steps.** In the same VM, with networking and the guest clock set, the template's steps run against the build's file context mounted read-only. Unless the client is an E2B SDK older than 2.3.0 (template version 2.0, selected from the `User-Agent`), a first layer creates the user `user` with passwordless sudo and makes it the default user.
 5. **Finalize.** A fresh VM boots the rootfs with the distro init, networking, and the build's vCPUs and memory. Upstream's `configure.sh` creates `/.e2b`, user `user` with sudo, and `/code`. envd is initialized, the start command runs in the background, and the ready command is polled. The node then syncs the filesystem and snapshots the VM.
 
-A node runs at most `--max-builds` builds at once (default 2). A build that runs longer than 1 hour fails with `build status polling timed out. Maximum build time is 1h0m0s.` A build also fails if its builder node dies. The build's disk is the team's `max_disk_mb`.
+A node runs at most `--max-builds` builds at once (default 2); builds of [macOS templates](../operate/macos.md) wait for a macOS slot instead. A build that runs longer than 1 hour fails with `build status polling timed out. Maximum build time is 1h0m0s.` A build also fails if its builder node dies. The build's disk is the team's `max_disk_mb`.
 
 ### Registry authentication and mirror
 

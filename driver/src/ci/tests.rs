@@ -13,17 +13,22 @@ use axum::{
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use vmon_node::ci_cache::{
-	index::{self, Reserved},
-	records::CacheScope,
+use vmon_node::{
+	api::{ArtifactInfo, GuestOs},
+	ci_cache::{
+		index::{self, Reserved},
+		records::CacheScope,
+	},
 };
 
 use super::webhook::sign;
 use crate::{
-	lifecycle::tests::{Harness, eventually, harness_with},
+	builds::art_key,
+	lifecycle::tests::{Harness, artifact, eventually, harness_with},
 	store::{
 		self,
 		ci::{CiAppRow, InstallationSeen, JobState, RunnerState},
+		templates::{RegisterBuild, RegisterOutcome},
 	},
 };
 
@@ -657,6 +662,246 @@ async fn webhooks_drive_runners_from_queued_to_teardown() {
 	assert_ne!(status, StatusCode::CONFLICT, "a held job's log is available");
 	let (status, ..) = h.api.call_with_headers("GET", "/admin/ci", &[], None).await;
 	assert_eq!(status, StatusCode::UNAUTHORIZED);
+	h.finish().await;
+}
+
+/// Registers a ready macOS template `alias` for the harness team and gives the
+/// node macOS slots.
+async fn macos_template(h: &Harness, alias: &str) {
+	let build_id = uuid::Uuid::new_v4().to_string();
+	let registered = h
+		.store
+		.register_build(&RegisterBuild {
+			team_id: &h.team.id,
+			namespace: &h.team.slug,
+			alias,
+			new_template_id: "tpl0000000000000000m",
+			build_id: &build_id,
+			tags: &["default".to_owned()],
+			vcpus: 2,
+			memory_mb: 512,
+			disk_mb: 2048,
+			min_free_disk_mb: None,
+			max_concurrent_builds: 10,
+		})
+		.await
+		.unwrap();
+	assert!(matches!(registered, RegisterOutcome::Registered { .. }), "{registered:?}");
+	let artifact = ArtifactInfo { guest_os: GuestOs::Macos, ..artifact(&build_id) };
+	assert!(
+		h.store
+			.finish_build_ready(&build_id, &artifact)
+			.await
+			.unwrap()
+	);
+	h.cluster
+		.kv
+		.put(&art_key(&build_id, artifact.node_id), serde_json::to_vec(&artifact).unwrap(), None)
+		.await
+		.unwrap();
+	h.cluster
+		.update_meta(|meta| meta.node.as_mut().unwrap().macos_slots = 2);
+	eventually("the macOS slots in gossip", || async {
+		h.state
+			.node_members()
+			.iter()
+			.any(|(_, meta)| meta.node.as_ref().is_some_and(|node| node.macos_slots == 2))
+	})
+	.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn macos_jobs_run_only_on_macos_templates() {
+	let (github_url, _github) = fake_github().await;
+	let h = harness_with(|config| {
+		config.ci_github_api = github_url;
+		config.ci_macos_template = "mac-tpl".into();
+	})
+	.await;
+	super::spawn_controller(h.state.clone());
+	configure(&h).await;
+	macos_template(&h, "mac-tpl").await;
+
+	// Each system's size with the other system's template: refused, no sandbox.
+	for (job_id, label, reason) in [
+		(
+			30,
+			"vmon-macos/from=my-tpl",
+			"template 'my-tpl' is a Linux build, but the sandbox needs a macOS guest",
+		),
+		(
+			31,
+			"vmon-small/from=mac-tpl",
+			"template 'mac-tpl' is a macOS build, but the sandbox needs a Linux guest",
+		),
+	] {
+		deliver(&h, "workflow_job", &payload("queued", job_id, &[label], None, true)).await;
+		eventually("the job refused", || async { job_state(&h, job_id).await == JobState::Refused })
+			.await;
+		let job = h.store.ci_job(job_id).await.unwrap().unwrap();
+		assert_eq!(job.reason.as_deref(), Some(reason));
+	}
+	assert_eq!(h.fake.lock().creates.len(), 0, "a refused job gets no sandbox");
+
+	// Without `from=` the macOS default template; the runner starts as its
+	// default user and from that user's home.
+	let labels = ["self-hosted", "macos", "arm64", "vmon-macos"];
+	deliver(&h, "workflow_job", &payload("queued", 32, &labels, None, true)).await;
+	eventually("the macOS runner started", || async { !h.fake.lock().processes.is_empty() }).await;
+	{
+		let fake = h.fake.lock();
+		assert_eq!(fake.creates.len(), 1);
+		let create = &fake.creates[0];
+		// Every core of the fake node's Mac, within the team's limit.
+		assert_eq!((create.vcpus, create.memory_mb), (8, 8192));
+		let (_, process) = &fake.processes[0];
+		// The agent refuses a missing directory: a template without the runner
+		// fails the job instead of looping.
+		assert_eq!(
+			(process.user.as_deref(), process.cwd.as_deref()),
+			(None, Some("~/actions-runner"))
+		);
+		let command = process.args.concat();
+		assert!(command.ends_with("exec ./run.sh --jitconfig \"$c\""), "{command}");
+		assert!(!command.contains("JIT-"), "the JIT config stays out of argv");
+		assert_eq!(process.envs["VMON_CI_JITCONFIG"], "JIT-vmon-32-1");
+		let gate = &process.envs["VMON_CI_GATE"];
+		assert!(gate.contains("/sbin/halt -q"), "{gate}");
+		for linux_only in ["/home/", "/proc"] {
+			assert!(!command.contains(linux_only) && !gate.contains(linux_only), "{command}");
+		}
+	}
+	h.finish().await;
+}
+
+/// Rewrites the stored record at `key`, as time or another driver would.
+async fn edit_record(h: &Harness, key: &str, edit: impl FnOnce(&mut Value)) {
+	let entry = h.cluster.kv.get(key).await.unwrap().unwrap();
+	let mut record: Value = serde_json::from_slice(&entry.value).unwrap();
+	edit(&mut record);
+	h.cluster
+		.kv
+		.put(key, serde_json::to_vec(&record).unwrap(), None)
+		.await
+		.unwrap();
+}
+
+/// Publishes `used` of the node's macOS slots as taken.
+async fn use_macos_slots(h: &Harness, used: u32) {
+	h.cluster
+		.update_meta(move |meta| meta.node.as_mut().unwrap().macos_used = used);
+	eventually("the macOS slots in gossip", || async {
+		h.state.node_members().iter().any(|(_, meta)| {
+			meta
+				.node
+				.as_ref()
+				.is_some_and(|node| node.macos_used == used)
+		})
+	})
+	.await;
+}
+
+fn hours_ago(hours: i64) -> Value {
+	json!(store::now() - chrono::Duration::hours(hours))
+}
+
+/// The 6 hours of a job start with its sandbox, not while it waits for a
+/// Mac's slot; a runner that never gets one fails its job after 24 hours.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_for_a_slot_is_not_runtime() {
+	let (github_url, _github) = fake_github().await;
+	let h = harness_with(|config| {
+		config.ci_github_api = github_url;
+		config.ci_macos_template = "mac-tpl".into();
+	})
+	.await;
+	super::spawn_controller(h.state.clone());
+	configure(&h).await;
+	macos_template(&h, "mac-tpl").await;
+	use_macos_slots(&h, 2).await;
+
+	deliver(&h, "workflow_job", &payload("queued", 40, &["vmon-macos"], None, true)).await;
+	eventually("the job waiting", || async { job_state(&h, 40).await == JobState::Waiting }).await;
+	use_macos_slots(&h, 0).await;
+	edit_record(&h, "db/ci_runner/vmon-40-1", |runner| {
+		runner["created_at"] = hours_ago(7);
+		runner["next_try_at"] = Value::Null;
+	})
+	.await;
+	eventually("the runner started", || async { !h.fake.lock().processes.is_empty() }).await;
+	let runner = h.store.ci_runner("vmon-40-1").await.unwrap().unwrap();
+	assert!(runner.created_at > store::now() - chrono::Duration::hours(1), "the limit starts now");
+	assert_eq!(h.fake.lock().kills, [] as [String; 0]);
+
+	use_macos_slots(&h, 2).await;
+	deliver(&h, "workflow_job", &payload("queued", 41, &["vmon-macos"], None, true)).await;
+	eventually("the job waiting", || async { job_state(&h, 41).await == JobState::Waiting }).await;
+	edit_record(&h, "db/ci_runner/vmon-41-1", |runner| runner["created_at"] = hours_ago(25)).await;
+	eventually("the job failed", || async { job_state(&h, 41).await == JobState::Failed }).await;
+	let job = h.store.ci_job(41).await.unwrap().unwrap();
+	assert_eq!(job.reason.as_deref(), Some("no capacity for the job within 24 hours"));
+	assert_eq!(job.provisions, 1, "no fresh runner waits again");
+	h.finish().await;
+}
+
+/// A macOS template whose runner starts but never takes the job fails it
+/// after three runners instead of holding a slot forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_macos_runner_that_never_takes_its_job_fails_it() {
+	let (github_url, _github) = fake_github().await;
+	let h = harness_with(|config| {
+		config.ci_github_api = github_url;
+		config.ci_macos_template = "mac-tpl".into();
+	})
+	.await;
+	super::spawn_controller(h.state.clone());
+	configure(&h).await;
+	macos_template(&h, "mac-tpl").await;
+
+	deliver(&h, "workflow_job", &payload("queued", 45, &["vmon-macos"], None, true)).await;
+	for n in 1..=3 {
+		let name = format!("vmon-45-{n}");
+		eventually("the runner idle", || async {
+			h.store
+				.ci_runner(&name)
+				.await
+				.unwrap()
+				.is_some_and(|runner| runner.state == RunnerState::Idle)
+		})
+		.await;
+		edit_record(&h, &format!("db/ci_runner/{name}"), |runner| {
+			runner["idle_since"] = hours_ago(1);
+		})
+		.await;
+	}
+	eventually("the job failed", || async { job_state(&h, 45).await == JobState::Failed }).await;
+	assert_eq!(h.fake.lock().creates.len(), 3);
+	h.finish().await;
+}
+
+/// A job or runner record a newer driver wrote does not stop the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreadable_ci_records_do_not_stop_the_others() {
+	let (github_url, _github) = fake_github().await;
+	let h = harness_with(|config| config.ci_github_api = github_url).await;
+	configure(&h).await;
+	for job_id in [50, 51] {
+		let queued = payload("queued", job_id, &[TEMPLATE_LABEL], None, true);
+		deliver(&h, "workflow_job", &queued).await;
+	}
+	edit_record(&h, &format!("db/ci_job/{:020}", 50), |job| {
+		job["spec"]["size"] = json!("vmon-future");
+	})
+	.await;
+	h.cluster
+		.kv
+		.put("db/ci_runner/vmon-99-1", b"{}".to_vec(), None)
+		.await
+		.unwrap();
+	super::spawn_controller(h.state.clone());
+	eventually("the other job's runner started", || async { !h.fake.lock().processes.is_empty() })
+		.await;
+	assert_eq!(h.fake.lock().processes[0].1.envs["VMON_CI_JITCONFIG"], "JIT-vmon-51-1");
 	h.finish().await;
 }
 

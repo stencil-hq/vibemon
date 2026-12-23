@@ -40,6 +40,8 @@ mod vmm;
 #[cfg(target_os = "windows")]
 #[path = "vmm_windows.rs"]
 mod vmm;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod vz;
 #[cfg(target_os = "windows")]
 mod windows_pipe;
 
@@ -61,8 +63,14 @@ pub fn run_cli(args: Vec<String>) -> result::Result<()> {
 		println!("{}", arch::state::cpu_baseline()?);
 		return Ok(());
 	}
+	if args.first().map(String::as_str) == Some("--macos-guest") {
+		#[cfg(target_os = "macos")]
+		return vz::run_cli(args.into_iter().skip(1).collect());
+		#[cfg(not(target_os = "macos"))]
+		return Err(result::err("--macos-guest requires a macOS host"));
+	}
 	let config = Config::from_args(args)?;
-	init_logging(&config)?;
+	init_logging(&config.log_level, config.log_format)?;
 	tracing::info!(
 		boot_mode = ?config.boot_mode,
 		transport = config.transport.as_str(),
@@ -81,11 +89,11 @@ pub fn cpu_baseline() -> result::Result<String> {
 	arch::state::cpu_baseline()
 }
 
-fn init_logging(config: &Config) -> result::Result<()> {
-	let filter = EnvFilter::try_new(&config.log_level)
-		.map_err(|e| result::err(format!("invalid --log-level {}: {e}", config.log_level)))?;
+fn init_logging(level: &str, format: LogFormat) -> result::Result<()> {
+	let filter = EnvFilter::try_new(level)
+		.map_err(|e| result::err(format!("invalid --log-level {level}: {e}")))?;
 
-	match config.log_format {
+	match format {
 		LogFormat::Text => {
 			let _ = tracing_subscriber::fmt()
 				.with_env_filter(filter)

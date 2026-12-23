@@ -62,7 +62,7 @@ Every pooled TAP carries these rules from creation, tagged `-m comment --comment
 
 The policy chains are closed (a single `DROP`) while no sandbox is attached, so a resumed sandbox cannot reach the network before its policy is in place. Attaching a sandbox is one add-only `iptables-restore` that inserts its policy above the `DROP` and runs while the guest configures its network; a live update replaces the chains atomically; detaching resets them to closed in the background.
 
-Template build VMs get a fresh TAP without egress hooks: builds have unrestricted egress.
+Template build VMs get a fresh TAP without egress hooks: builds have unrestricted egress. On macOS nodes, where a guest's connections come from the node's own process, builds are kept off the always-denied ranges like sandboxes.
 
 ## macOS: user-mode NAT
 
@@ -113,8 +113,9 @@ UDP and ICMP follow steps 2–5.
 By default, sandboxes cannot reach these destinations:
 
 ```text
-10.0.0.0/8      100.64.0.0/10   127.0.0.0/8     169.254.0.0/16
-172.16.0.0/12   192.168.0.0/16  ::1/128         fc00::/7        fe80::/10
+0.0.0.0/8       10.0.0.0/8      100.64.0.0/10   127.0.0.0/8
+169.254.0.0/16  172.16.0.0/12   192.168.0.0/16  224.0.0.0/4
+::1/128         fc00::/7        fe80::/10
 ```
 
 `vmon serve --egress-internal-allow` (`VMON_EGRESS_INTERNAL_ALLOW`, comma-separated CIDRs) exempts ranges on that node, for example an internal package mirror:

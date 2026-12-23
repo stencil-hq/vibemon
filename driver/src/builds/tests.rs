@@ -110,6 +110,7 @@ fn artifact(build_id: &str) -> ArtifactInfo {
 		build_id:        build_id.into(),
 		node_id:         NODE_ID,
 		arch:            "x86_64".into(),
+		guest_os:        vmon_node::api::GuestOs::Linux,
 		backend:         "kvm".into(),
 		cpu_baseline:    "x86-64-v3".into(),
 		has_snapshot:    true,
@@ -129,6 +130,8 @@ fn artifact(build_id: &str) -> ArtifactInfo {
 fn capacity() -> NodeCapacity {
 	NodeCapacity {
 		arch:           "x86_64".into(),
+		macos_slots:    0,
+		macos_used:     0,
 		backend:        "kvm".into(),
 		os:             "linux".into(),
 		cpu_model:      "Test CPU".into(),
@@ -238,16 +241,17 @@ async fn fixture() -> Fixture {
 	tokio::spawn(async move { axum::serve(node_listener, node_router).await.unwrap() });
 
 	let config = DriverConfig {
-		domain:         "e2b.test".into(),
-		public_url:     "http://127.0.0.1:9".into(),
-		admin_token:    None,
-		cluster_secret: SECRET.into(),
-		data_dir:       dir.path().to_path_buf(),
-		default_limits: TeamLimits::default(),
-		shared_volumes: false,
-		object_store:   None,
-		ci_template:    "ci".into(),
-		ci_github_api:  "https://api.github.com".into(),
+		domain:            "e2b.test".into(),
+		public_url:        "http://127.0.0.1:9".into(),
+		admin_token:       None,
+		cluster_secret:    SECRET.into(),
+		data_dir:          dir.path().to_path_buf(),
+		default_limits:    TeamLimits::default(),
+		shared_volumes:    false,
+		object_store:      None,
+		ci_template:       "ci".into(),
+		ci_macos_template: "ci-macos".into(),
+		ci_github_api:     "https://api.github.com".into(),
 	};
 	let state =
 		AppState::new(config, store.clone(), driver.clone(), Keys::derive(SECRET.as_bytes()));
@@ -659,16 +663,17 @@ async fn a_node_that_fetched_a_build_is_recorded_as_its_holder() {
 	);
 	tokio::spawn(async move { axum::serve(node_listener, node_router).await.unwrap() });
 	let config = DriverConfig {
-		domain:         "e2b.test".into(),
-		public_url:     "http://127.0.0.1:9".into(),
-		admin_token:    None,
-		cluster_secret: SECRET.into(),
-		data_dir:       dir.path().to_path_buf(),
-		default_limits: TeamLimits::default(),
-		shared_volumes: false,
-		object_store:   None,
-		ci_template:    "ci".into(),
-		ci_github_api:  "https://api.github.com".into(),
+		domain:            "e2b.test".into(),
+		public_url:        "http://127.0.0.1:9".into(),
+		admin_token:       None,
+		cluster_secret:    SECRET.into(),
+		data_dir:          dir.path().to_path_buf(),
+		default_limits:    TeamLimits::default(),
+		shared_volumes:    false,
+		object_store:      None,
+		ci_template:       "ci".into(),
+		ci_macos_template: "ci-macos".into(),
+		ci_github_api:     "https://api.github.com".into(),
 	};
 	let state =
 		AppState::new(config, store.clone(), driver.clone(), Keys::derive(SECRET.as_bytes()));

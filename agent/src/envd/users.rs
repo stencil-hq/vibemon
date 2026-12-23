@@ -1,6 +1,7 @@
-//! Guest user database access (`/etc/passwd` + `/etc/group` via libc, which
-//! is static musl without NSS): resolve the user an RPC or file transfer runs
-//! as, and map uid/gid back to names for `EntryInfo.owner/group`.
+//! Guest user database access through libc (`/etc/passwd` + `/etc/group` on
+//! Linux, whose static musl has no NSS; `OpenDirectory` on macOS): resolve the
+//! user an RPC or file transfer runs as, and map uid/gid back to names for
+//! `EntryInfo.owner/group`.
 
 use std::{
 	collections::HashMap,
@@ -78,22 +79,17 @@ unsafe fn cstr(p: *const libc::c_char) -> String {
 }
 
 fn group_list(name: &CStr, gid: u32) -> Vec<u32> {
-	let mut n: libc::c_int = 32;
+	let mut n = 32;
 	loop {
-		let mut groups = vec![0 as libc::gid_t; usize::try_from(n).unwrap_or(32)];
-		let mut count = n;
-		// SAFETY: groups has `count` slots; name is NUL-terminated.
-		let rc = unsafe { libc::getgrouplist(name.as_ptr(), gid, groups.as_mut_ptr(), &mut count) };
-		if rc >= 0 {
-			groups.truncate(usize::try_from(count).unwrap_or(0));
-			let mut out = vec![gid];
-			out.extend(groups.into_iter().filter(|&g| g != gid));
-			return out;
+		match crate::os::group_list(name, gid, n) {
+			Ok(groups) => {
+				let mut out = vec![gid];
+				out.extend(groups.into_iter().filter(|&g| g != gid));
+				return out;
+			},
+			Err(count) if count > n && n <= 65536 => n = count,
+			Err(_) => return vec![gid],
 		}
-		if count <= n || n > 65536 {
-			return vec![gid];
-		}
-		n = count;
 	}
 }
 

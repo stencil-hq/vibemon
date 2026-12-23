@@ -90,7 +90,12 @@ export function CiJobPage({ id }: { id: string }) {
           Debug hold: the failed job's sandbox stays up{" "}
           {heldFor > 0 ? `for another ${fmt.duration(heldFor)}` : "until the reaper runs"} (until{" "}
           {fmt.dateTime(data.heldUntil)}). Open its terminal to inspect{" "}
-          <code>/home/user/actions-runner/_work</code>.
+          <code>
+            {data.size === "vmon-macos"
+              ? "~/actions-runner/_work"
+              : "/home/user/actions-runner/_work"}
+          </code>
+          .
         </p>
       )}
 
@@ -141,7 +146,9 @@ export function CiJobPage({ id }: { id: string }) {
             <span className="mono">{sizeLabel(data)}</span>
           </Detail>
           <Detail label="Template">
-            <span className="mono">{data.from ?? (data.size ? "ci" : "—")}</span>
+            <span className="mono">
+              {data.from ?? (data.size === "vmon-macos" ? "ci-macos" : data.size ? "ci" : "—")}
+            </span>
           </Detail>
           <Detail label="Debug hold">{data.debug ? "On failure, 30 min" : "Off"}</Detail>
           <Detail label="Conclusion">{data.conclusion ?? <span className="faint">—</span>}</Detail>

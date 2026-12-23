@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Build and package the supported Linux/musl release binaries locally.
+# Build and package the release binaries of one supported target locally.
 set -euo pipefail
 
 ROOT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 DIST_DIR="${ROOT_DIR}/dist"
 
 usage() {
-    echo "usage: $0 --target <x86_64-unknown-linux-musl|aarch64-unknown-linux-musl>" >&2
+    echo "usage: $0 --target <x86_64-unknown-linux-musl|aarch64-unknown-linux-musl|aarch64-apple-darwin>" >&2
 }
 
 fail() {
@@ -44,10 +44,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "${TARGET}" ]] || { usage; exit 2; }
+# The node finds its guest agents next to `vmon` under these names.
 case "${TARGET}" in
-    x86_64-unknown-linux-musl) ARCH=x86_64 ;;
-    aarch64-unknown-linux-musl) ARCH=aarch64 ;;
-    *) fail "unsupported release target '${TARGET}'; only x86_64-unknown-linux-musl and aarch64-unknown-linux-musl are supported" ;;
+    x86_64-unknown-linux-musl) AGENT_NAME=vmon-agent-x86_64 ;;
+    aarch64-unknown-linux-musl) AGENT_NAME=vmon-agent-aarch64 ;;
+    aarch64-apple-darwin) AGENT_NAME=vmon-agent-macos ;;
+    *) fail "unsupported release target '${TARGET}'; only x86_64-unknown-linux-musl, aarch64-unknown-linux-musl and aarch64-apple-darwin are supported" ;;
 esac
 
 PACKAGE="vmon-${TARGET}"
@@ -67,14 +69,21 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 
 # Refuse an expensive build before learning that the resulting target cannot be
 # executed. Cross builds require qemu-user on Linux or an explicit executable
-# wrapper in VMON_RELEASE_RUNNER; macOS cannot directly run Linux/musl output.
+# wrapper in VMON_RELEASE_RUNNER; macOS cannot directly run Linux/musl output,
+# and Linux cannot build or run the macOS one.
 "${ROOT_DIR}/scripts/release-smoke.sh" --target "${TARGET}" --check
 
 # Always ask Cargo to build both packages. Cargo may reuse valid artifacts, but
 # its dependency tracking prevents an arbitrary stale binary from being packed.
 (
     cd "${ROOT_DIR}"
-    cargo zigbuild --locked --release --target "${TARGET}" -p vmon -p vmon-agent
+    if [[ "${TARGET}" == aarch64-apple-darwin ]]; then
+        # Guests may run an older macOS than the node, which needs 15.
+        cargo build --locked --release --target "${TARGET}" -p vmon-agent
+        MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --locked --release --target "${TARGET}" -p vmon
+    else
+        cargo zigbuild --locked --release --target "${TARGET}" -p vmon -p vmon-agent
+    fi
 )
 
 if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
@@ -97,8 +106,11 @@ STAGE_DIR="${WORK_DIR}/${PACKAGE}"
 # rather than inheriting the caller's umask.
 install -d -m 0755 "${STAGE_DIR}"
 install -m 0755 "${VMON_BIN}" "${STAGE_DIR}/vmon"
-# The node finds the guest agent next to `vmon` under its arch-suffixed name.
-install -m 0755 "${AGENT_BIN}" "${STAGE_DIR}/vmon-agent-${ARCH}"
+install -m 0755 "${AGENT_BIN}" "${STAGE_DIR}/${AGENT_NAME}"
+if [[ "${TARGET}" == aarch64-apple-darwin ]]; then
+    # Without these entitlements macOS lets vmon start no VM.
+    codesign --force --sign - --entitlements "${ROOT_DIR}/hvf.entitlements" "${STAGE_DIR}/vmon"
+fi
 install -m 0644 \
     "${ROOT_DIR}/LICENSE" \
     "${ROOT_DIR}/LICENSE-APACHE" \
@@ -115,7 +127,7 @@ python3 "${ROOT_DIR}/scripts/deterministic-tar.py" "${TEMP_ARCHIVE}" "${STAGE_DI
 "${ROOT_DIR}/scripts/release-smoke.sh" \
     --target "${TARGET}" \
     --vmon "${STAGE_DIR}/vmon" \
-    --agent "${STAGE_DIR}/vmon-agent-${ARCH}"
+    --agent "${STAGE_DIR}/${AGENT_NAME}"
 
 ARCHIVE_SHA256=$(hash_file "${TEMP_ARCHIVE}")
 TEMP_CHECKSUM="${WORK_DIR}/${PACKAGE}.tar.gz.sha256"
@@ -125,6 +137,6 @@ printf '%s  %s\n' "${ARCHIVE_SHA256}" "${PACKAGE}.tar.gz" > "${TEMP_CHECKSUM}"
 mv "${TEMP_CHECKSUM}" "${CHECKSUM}"
 mv "${TEMP_ARCHIVE}" "${ARCHIVE}"
 
-echo "Rust release artifact (${ARCH}, ${TARGET}):"
+echo "Rust release artifact (${TARGET}):"
 echo "  ${ARCHIVE}"
 echo "  ${CHECKSUM}"

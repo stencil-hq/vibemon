@@ -24,6 +24,8 @@ async fn start_server() -> EnvdHandle {
 		port: 0,
 		bind: "127.0.0.1".parse().unwrap(),
 		env: vec![("PATH".into(), "/usr/bin:/bin".into()), ("TEMPLATE_VAR".into(), "t".into())],
+		// The tests drive a set-up server on every platform.
+		set_up: true,
 		..EnvdConfig::default()
 	})
 	.unwrap();

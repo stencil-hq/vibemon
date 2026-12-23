@@ -116,6 +116,12 @@ pub struct NodeCapacity {
 	pub cached_builds:  Vec<String>,
 	/// GPUs found on the host, assignable or not.
 	pub gpus:           Vec<GpuInfo>,
+	/// macOS guests this node may run at once; 0 = Linux guests only.
+	#[serde(default)]
+	pub macos_slots:    u32,
+	/// macOS guests running or being started, builds included.
+	#[serde(default)]
+	pub macos_used:     u32,
 }
 
 /// One host GPU as published in [`NodeCapacity::gpus`]; the scheduler counts

@@ -35,6 +35,10 @@ use super::{
 	users::User,
 };
 
+#[cfg_attr(target_os = "linux", path = "process/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "process/macos.rs")]
+mod os;
+
 /// How long an exited process stays connectable.
 pub const EXIT_RETENTION: Duration = Duration::from_secs(30);
 /// Read chunk for pipes (envd: ≤ 32 KiB).
@@ -67,24 +71,13 @@ struct Fanout {
 	end:         Option<ev::EndEvent>,
 }
 
-/// How `Proc::signal` reaches the process.
-enum SignalTarget {
-	/// Its pidfd, so a recycled pid is never hit.
-	Pidfd(OwnedFd),
-	/// Its bare pid, where `pidfd_open` is unavailable.
-	Pid,
-	/// Reaped: nothing to signal, and the pidfd is closed (an exited process
-	/// stays in the registry for `EXIT_RETENTION`, which must not pin an fd).
-	Reaped,
-}
-
 /// A tracked process.
 pub struct Proc {
 	pub pid:    u32,
 	pub tag:    Option<String>,
 	pub config: ProcessConfig,
 	io:         Io,
-	target:     Mutex<SignalTarget>,
+	target:     Mutex<os::SignalTarget>,
 	fanout:     Mutex<Fanout>,
 }
 
@@ -132,34 +125,13 @@ impl Proc {
 		self.fanout.lock().end.is_some()
 	}
 
-	/// Deliver `sig` to the process itself (not its group), via pidfd so a
-	/// recycled pid is never hit.
+	/// Deliver `sig` to the process itself (not its group), never to another
+	/// process that got its recycled pid.
 	pub fn signal(&self, sig: libc::c_int) -> io::Result<()> {
 		if self.has_ended() {
 			return Err(io::Error::from_raw_os_error(libc::ESRCH));
 		}
-		let rc = match &*self.target.lock() {
-			// SAFETY: raw syscall with a valid pidfd and null siginfo.
-			SignalTarget::Pidfd(fd) => unsafe {
-				libc::syscall(
-					libc::SYS_pidfd_send_signal,
-					fd.as_raw_fd(),
-					sig,
-					std::ptr::null::<libc::siginfo_t>(),
-					0,
-				)
-			},
-			SignalTarget::Pid => {
-				// SAFETY: plain kill(2).
-				libc::c_long::from(unsafe { libc::kill(self.pid.cast_signed(), sig) })
-			},
-			SignalTarget::Reaped => return Err(io::Error::from_raw_os_error(libc::ESRCH)),
-		};
-		if rc == 0 {
-			Ok(())
-		} else {
-			Err(io::Error::last_os_error())
-		}
+		self.target.lock().signal(self.pid, sig)
 	}
 
 	/// Write to stdin (pipe processes).
@@ -357,7 +329,7 @@ pub fn end_event(status: std::process::ExitStatus) -> ev::EndEvent {
 			} else {
 				""
 			};
-			(false, -1, format!("signal: {}{core}", signal_name(sig)))
+			(false, -1, format!("signal: {}{core}", signal_name(crate::wire::signal_to_wire(sig))))
 		},
 		(None, None) => (false, -1, "unknown exit status".to_owned()),
 	};
@@ -511,7 +483,7 @@ pub fn spawn(
 	drop(guard);
 	drop(cmd); // closes the parent's copies of the PTY slave
 
-	let target = pidfd_open(pid).map_or(SignalTarget::Pid, SignalTarget::Pidfd);
+	let target = os::SignalTarget::new(pid);
 	let io = match &master {
 		Some(m) => Io::Pty(m.clone()),
 		None => Io::Pipes(tokio::sync::Mutex::new(child.stdin.take())),
@@ -557,9 +529,8 @@ pub fn spawn(
 	let st = state.clone();
 	let p = proc.clone();
 	tokio::spawn(async move {
-		let status = child.wait().await;
+		let status = os::reap(&mut child, pid, &p.target).await;
 		crate::reaper::untrack(pid.cast_signed());
-		*p.target.lock() = SignalTarget::Reaped;
 		if let Some(deadline) = deadline {
 			deadline.abort();
 		}
@@ -690,26 +661,13 @@ async fn pump_pty(
 /// Open a PTY pair (both ends close-on-exec), sized `cols`×`rows`
 /// (0 → 80×24); the master is non-blocking and registered with tokio.
 fn open_pty(cols: u32, rows: u32) -> io::Result<(Arc<AsyncFd<OwnedFd>>, OwnedFd)> {
-	// SAFETY: posix_openpt returns a new fd or -1.
-	let master = unsafe {
-		libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC | libc::O_NONBLOCK)
-	};
-	if master < 0 {
-		return Err(io::Error::last_os_error());
-	}
-	// SAFETY: master is a freshly opened fd we own.
-	let master = unsafe { OwnedFd::from_raw_fd(master) };
+	let master = os::open_pty_master()?;
 	// SAFETY: grantpt/unlockpt on a valid pty master fd.
 	if unsafe { libc::grantpt(master.as_raw_fd()) != 0 || libc::unlockpt(master.as_raw_fd()) != 0 } {
 		return Err(io::Error::last_os_error());
 	}
-	let mut name = [0 as libc::c_char; 128];
-	// SAFETY: name is a valid buffer of the given length.
-	let rc = unsafe { libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr(), name.len()) };
-	if rc != 0 {
-		return Err(io::Error::from_raw_os_error(rc));
-	}
-	// SAFETY: ptsname_r NUL-terminates on success.
+	let name = os::pty_slave_name(master.as_raw_fd())?;
+	// SAFETY: `name` is NUL-terminated.
 	let slave =
 		unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
 	if slave < 0 {
@@ -744,14 +702,6 @@ fn set_winsize(fd: RawFd, cols: u32, rows: u32) -> io::Result<()> {
 	}
 }
 
-fn pidfd_open(pid: u32) -> Option<OwnedFd> {
-	// SAFETY: raw pidfd_open(2); returns a new fd or -1.
-	let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-	let fd = RawFd::try_from(fd).ok().filter(|&fd| fd >= 0)?;
-	// SAFETY: a non-negative return is a new fd we own.
-	Some(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
 /// Credentials to switch to in the child, prepared before fork.
 struct Credentials {
 	uid:    libc::uid_t,
@@ -771,8 +721,6 @@ struct ChildSetup {
 	creds:        Credentials,
 }
 
-const OOM_SCORE_ADJ: &std::ffi::CStr = c"/proc/self/oom_score_adj";
-
 impl ChildSetup {
 	/// Runs in the forked child before exec: only async-signal-safe calls.
 	fn apply(&self) -> io::Result<()> {
@@ -782,27 +730,15 @@ impl ChildSetup {
 				if libc::setsid() < 0 {
 					return Err(io::Error::last_os_error());
 				}
-				if libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+				if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
 					return Err(io::Error::last_os_error());
 				}
 			}
-			// envd makes user processes the preferred OOM victims.
-			let fd = libc::open(OOM_SCORE_ADJ.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-			if fd >= 0 {
-				libc::write(fd, b"100".as_ptr().cast(), 3);
-				libc::close(fd);
-			}
-			if let Some(procs) = self.cgroup_procs {
-				libc::write(procs, b"0".as_ptr().cast(), 1);
-			}
+			crate::os::close_inherited_on_exec();
+			os::confine_child(self.cgroup_procs);
 			let c = &self.creds;
 			if libc::geteuid() == 0 {
-				if libc::setgroups(c.groups.len(), c.groups.as_ptr()) != 0
-					|| libc::setgid(c.gid) != 0
-					|| libc::setuid(c.uid) != 0
-				{
-					return Err(io::Error::last_os_error());
-				}
+				crate::os::set_credentials(c.uid, c.gid, &c.groups)?;
 			} else if libc::geteuid() != c.uid {
 				return Err(io::Error::from_raw_os_error(libc::EPERM));
 			}
@@ -936,33 +872,5 @@ mod tests {
 		assert_eq!(posix_signal(9).unwrap(), libc::SIGKILL);
 		assert_eq!(posix_signal(0).unwrap_err().code, Code::Unimplemented);
 		assert_eq!(posix_signal(2).unwrap_err().code, Code::Unimplemented);
-	}
-
-	/// An exited process stays connectable for `EXIT_RETENTION`, but its pidfd
-	/// must close when it is reaped. Kept until the start timeout instead, every
-	/// short command held one descriptor, and a burst exhausted envd's limit
-	/// ("No file descriptors available").
-	#[tokio::test(flavor = "multi_thread")]
-	async fn reaped_process_releases_its_pidfd() {
-		let state = super::super::server::build_state(&super::super::server::EnvdConfig::default());
-		// SAFETY: geteuid is always safe.
-		let me = super::super::users::NameCache::default().user(unsafe { libc::geteuid() });
-		let user = state.resolve_user(Some(&me)).unwrap();
-		let req = pb::StartRequest {
-			process: Some(ProcessConfig { cmd: "/bin/true".into(), ..Default::default() }),
-			stdin: Some(false),
-			..Default::default()
-		};
-		let ctx = SpawnContext { user: &user, lifetime: Some(Duration::from_secs(600)) };
-		let (proc, mut events) = spawn(&state, req, &ctx).unwrap();
-		assert!(matches!(*proc.target.lock(), SignalTarget::Pidfd(_)), "pidfd_open failed");
-		while let Some(event) = events.recv().await {
-			if matches!(event, Event::End(_)) {
-				break;
-			}
-		}
-		let selector = pb::ProcessSelector { selector: Some(Selector::Pid(proc.pid)) };
-		assert!(state.processes.find_connectable(Some(&selector)).is_ok(), "retained for Connect");
-		assert!(matches!(*proc.target.lock(), SignalTarget::Reaped), "pidfd still open");
 	}
 }

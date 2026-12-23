@@ -156,6 +156,7 @@ async fn resume(state: &AppState, target: &Target, path: &str) -> Result<Sandbox
 			StatusCode::NOT_FOUND | StatusCode::GONE => ProxyError::not_found(sandbox_id),
 			StatusCode::CONFLICT => ProxyError::transitioning(sandbox_id),
 			StatusCode::TOO_MANY_REQUESTS => ProxyError::limit(sandbox_id, &error.message),
+			StatusCode::SERVICE_UNAVAILABLE => ProxyError::unavailable(sandbox_id, &error.message),
 			StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => ProxyError::resume_denied(sandbox_id),
 			_ => return Resolve::Internal(error.message),
 		};

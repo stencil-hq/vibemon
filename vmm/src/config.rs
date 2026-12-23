@@ -1234,7 +1234,7 @@ fn parse_boot_mode(s: &str) -> Result<BootMode> {
 	}
 }
 
-fn parse_log_format(s: &str) -> Result<LogFormat> {
+pub fn parse_log_format(s: &str) -> Result<LogFormat> {
 	match s {
 		"text" => Ok(LogFormat::Text),
 		"json" => Ok(LogFormat::Json),

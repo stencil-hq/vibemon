@@ -14,6 +14,25 @@ use std::{
 
 use super::{pb::filesystem as pb, users::NameCache};
 
+#[cfg_attr(target_os = "linux", path = "entry/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "entry/macos.rs")]
+mod os;
+
+/// `st_mode` bits as `u32` (`mode_t` is 16 bits wide on macOS).
+#[allow(clippy::unnecessary_cast, reason = "mode_t is u16 on macOS")]
+mod mode {
+	pub const FMT: u32 = libc::S_IFMT as u32;
+	pub const DIR: u32 = libc::S_IFDIR as u32;
+	pub const LNK: u32 = libc::S_IFLNK as u32;
+	pub const BLK: u32 = libc::S_IFBLK as u32;
+	pub const CHR: u32 = libc::S_IFCHR as u32;
+	pub const FIFO: u32 = libc::S_IFIFO as u32;
+	pub const SOCK: u32 = libc::S_IFSOCK as u32;
+	pub const SUID: u32 = libc::S_ISUID as u32;
+	pub const SGID: u32 = libc::S_ISGID as u32;
+	pub const VTX: u32 = libc::S_ISVTX as u32;
+}
+
 /// xattr namespace for envd file metadata (the prefix is stripped in APIs).
 pub const XATTR_PREFIX: &str = "user.e2b.";
 
@@ -80,34 +99,34 @@ fn type_of(meta: &Metadata) -> pb::FileType {
 /// Go `fs.FileMode.String()` for a Unix `st_mode`, e.g. `drwxr-xr-x`,
 /// `Lrwxrwxrwx`, `urwxr-xr-x`, `Dcrw-rw-rw-`.
 pub fn go_mode_string(mode: u32) -> String {
-	let fmt = mode & libc::S_IFMT;
+	let fmt = mode & mode::FMT;
 	let mut out = String::with_capacity(12);
 	// Order of Go's "dalTLDpSugct?" type/flag letters.
-	if fmt == libc::S_IFDIR {
+	if fmt == mode::DIR {
 		out.push('d');
 	}
-	if fmt == libc::S_IFLNK {
+	if fmt == mode::LNK {
 		out.push('L');
 	}
-	if fmt == libc::S_IFBLK || fmt == libc::S_IFCHR {
+	if fmt == mode::BLK || fmt == mode::CHR {
 		out.push('D');
 	}
-	if fmt == libc::S_IFIFO {
+	if fmt == mode::FIFO {
 		out.push('p');
 	}
-	if fmt == libc::S_IFSOCK {
+	if fmt == mode::SOCK {
 		out.push('S');
 	}
-	if mode & libc::S_ISUID != 0 {
+	if mode & mode::SUID != 0 {
 		out.push('u');
 	}
-	if mode & libc::S_ISGID != 0 {
+	if mode & mode::SGID != 0 {
 		out.push('g');
 	}
-	if fmt == libc::S_IFCHR {
+	if fmt == mode::CHR {
 		out.push('c');
 	}
-	if mode & libc::S_ISVTX != 0 {
+	if mode & mode::VTX != 0 {
 		out.push('t');
 	}
 	if out.is_empty() {
@@ -130,9 +149,7 @@ pub fn read_metadata(path: &Path) -> HashMap<String, String> {
 		return out;
 	};
 	let mut names = vec![0u8; 4096];
-	// SAFETY: names is a valid buffer of the given length.
-	let len = unsafe { libc::llistxattr(cpath.as_ptr(), names.as_mut_ptr().cast(), names.len()) };
-	let Ok(len) = usize::try_from(len) else {
+	let Ok(len) = usize::try_from(os::list_xattr(&cpath, &mut names)) else {
 		return out;
 	};
 	for raw in names[..len].split(|&b| b == 0).filter(|n| !n.is_empty()) {
@@ -146,11 +163,7 @@ pub fn read_metadata(path: &Path) -> HashMap<String, String> {
 			continue;
 		};
 		let mut value = vec![0u8; 4096];
-		// SAFETY: value is a valid buffer of the given length.
-		let n = unsafe {
-			libc::lgetxattr(cpath.as_ptr(), cname.as_ptr(), value.as_mut_ptr().cast(), value.len())
-		};
-		if let Ok(n) = usize::try_from(n) {
+		if let Ok(n) = usize::try_from(os::get_xattr(&cpath, &cname, &mut value)) {
 			out.insert(key.to_owned(), String::from_utf8_lossy(&value[..n]).into_owned());
 		}
 	}
@@ -165,20 +178,14 @@ pub fn write_metadata(path: &Path, metadata: &[(String, String)]) -> io::Result<
 	};
 	for key in read_metadata(path).keys() {
 		if let Ok(cname) = CString::new(format!("{XATTR_PREFIX}{key}")) {
-			// SAFETY: valid NUL-terminated strings.
-			unsafe { libc::lremovexattr(cpath.as_ptr(), cname.as_ptr()) };
+			os::remove_xattr(&cpath, &cname);
 		}
 	}
 	for (key, value) in metadata {
 		let Ok(cname) = CString::new(format!("{XATTR_PREFIX}{key}")) else {
 			continue;
 		};
-		// SAFETY: valid NUL-terminated name and a value buffer of the given
-		// length.
-		let rc = unsafe {
-			libc::lsetxattr(cpath.as_ptr(), cname.as_ptr(), value.as_ptr().cast(), value.len(), 0)
-		};
-		if rc != 0 {
+		if os::set_xattr(&cpath, &cname, value.as_bytes()) != 0 {
 			let err = io::Error::last_os_error();
 			if err.raw_os_error() == Some(libc::ENOTSUP) {
 				return Ok(());
@@ -195,19 +202,23 @@ mod tests {
 
 	#[test]
 	fn go_mode_strings() {
-		assert_eq!(go_mode_string(libc::S_IFREG | 0o644), "-rw-r--r--");
-		assert_eq!(go_mode_string(libc::S_IFDIR | 0o755), "drwxr-xr-x");
-		assert_eq!(go_mode_string(libc::S_IFLNK | 0o777), "Lrwxrwxrwx");
-		assert_eq!(go_mode_string(libc::S_IFREG | libc::S_ISUID | 0o755), "urwxr-xr-x");
-		assert_eq!(go_mode_string(libc::S_IFCHR | 0o666), "Dcrw-rw-rw-");
-		assert_eq!(go_mode_string(libc::S_IFDIR | libc::S_ISVTX | 0o777), "dtrwxrwxrwx");
-		assert_eq!(go_mode_string(libc::S_IFIFO | 0o600), "prw-------");
+		// POSIX file type bits, the same on every system.
+		let (reg, dir, lnk, chr, fifo) = (0o100_000, mode::DIR, mode::LNK, mode::CHR, mode::FIFO);
+		assert_eq!(go_mode_string(reg | 0o644), "-rw-r--r--");
+		assert_eq!(go_mode_string(dir | 0o755), "drwxr-xr-x");
+		assert_eq!(go_mode_string(lnk | 0o777), "Lrwxrwxrwx");
+		assert_eq!(go_mode_string(reg | mode::SUID | 0o755), "urwxr-xr-x");
+		assert_eq!(go_mode_string(chr | 0o666), "Dcrw-rw-rw-");
+		assert_eq!(go_mode_string(dir | mode::VTX | 0o777), "dtrwxrwxrwx");
+		assert_eq!(go_mode_string(fifo | 0o600), "prw-------");
 	}
 
 	#[test]
 	fn entry_for_symlink_describes_target_type_like_released_envd() {
 		let dir = std::env::temp_dir().join(format!("envd-entry-{}", std::process::id()));
 		std::fs::create_dir_all(dir.join("real")).unwrap();
+		// macOS temporary directories sit behind a symlink.
+		let dir = dir.canonicalize().unwrap();
 		let link = dir.join("link");
 		let _ = std::fs::remove_file(&link);
 		std::os::unix::fs::symlink(dir.join("real"), &link).unwrap();

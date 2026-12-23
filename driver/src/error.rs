@@ -7,7 +7,10 @@ use axum::{
 	response::{IntoResponse, Response},
 };
 use serde::Serialize;
-use vmon_node::client::NodeError;
+use vmon_node::{
+	api::{MACOS_MEMORY_PAUSE, MACOS_SCREEN_LOCKED},
+	client::NodeError,
+};
 
 /// API failure rendered in the E2B `Error` schema.
 #[derive(Debug, Clone)]
@@ -143,6 +146,12 @@ impl From<NodeError> for ApiError {
 				Self::conflict(message.clone()).with_code(vmon_node::api::NESTED_VIRTUALIZATION_ACTIVE)
 			},
 			NodeError::Api { status: 409, message, .. } => Self::conflict(message.clone()),
+			NodeError::Api { code, message, .. } if code == MACOS_MEMORY_PAUSE => {
+				Self::bad_request(message.clone()).with_code(MACOS_MEMORY_PAUSE)
+			},
+			NodeError::Api { code, message, .. } if code == MACOS_SCREEN_LOCKED => {
+				Self::unavailable(message.clone()).with_code(MACOS_SCREEN_LOCKED)
+			},
 			NodeError::Api { status: 400, message, .. } => Self::bad_request(message.clone()),
 			NodeError::Api { code, .. } if code == "busy" => {
 				Self::unavailable(error.to_string()).with_code("sandbox_capacity_unavailable")

@@ -258,14 +258,14 @@ pub struct Vmm {
 	gic:              Option<Gic>,
 }
 
-struct AgentSocket {
-	path:       PathBuf,
-	listener:   UnixListener,
-	launch_uid: u32,
+pub struct AgentSocket {
+	path:           PathBuf,
+	pub listener:   UnixListener,
+	pub launch_uid: u32,
 }
 
 impl AgentSocket {
-	fn cleanup(&self) {
+	pub fn cleanup(&self) {
 		cleanup_agent_socket_path(&self.path);
 	}
 }
@@ -309,7 +309,7 @@ struct MachineInfo {
 
 /// VMM-level lifecycle exit reason, distinct from any in-guest process code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VmmExit {
+pub enum VmmExit {
 	Timeout,
 	Quit,
 	Shutdown,
@@ -389,7 +389,7 @@ pub fn run_inner(config: Config) -> Result<()> {
 	run_inner_with_prebound(config, PreboundSockets::none(launch_uid))
 }
 
-fn launch_owner_uid() -> Result<u32> {
+pub fn launch_owner_uid() -> Result<u32> {
 	// SAFETY: `getuid` has no preconditions and only reads process credentials.
 	let real_uid = unsafe { libc::getuid() as u32 };
 	if real_uid != 0 {
@@ -737,7 +737,7 @@ fn bind_control_socket(
 	}
 }
 
-fn bind_agent_socket(
+pub fn bind_agent_socket(
 	agent_sock: Option<PathBuf>,
 	jail: bool,
 	launch_uid: u32,
@@ -786,18 +786,18 @@ fn boot_exec_frames(line: &str) -> Vec<u8> {
 
 /// Streaming matcher that latches once the guest agent's readiness marker is
 /// consumed.
-struct SyncScan {
-	window: [u8; proto::HEADER_LEN],
-	filled: usize,
-	seen:   bool,
+pub struct SyncScan {
+	window:   [u8; proto::HEADER_LEN],
+	filled:   usize,
+	pub seen: bool,
 }
 
 impl SyncScan {
-	const fn new(seen: bool) -> Self {
+	pub const fn new(seen: bool) -> Self {
 		Self { window: [0; proto::HEADER_LEN], filled: 0, seen }
 	}
 
-	fn feed(&mut self, bytes: &[u8]) {
+	pub fn feed(&mut self, bytes: &[u8]) {
 		if self.seen {
 			return;
 		}
@@ -1122,7 +1122,10 @@ fn agent_bridge_loop(
 	}
 }
 
-fn accept_agent_client(listener: &UnixListener, launch_uid: u32) -> io::Result<Option<UnixStream>> {
+pub fn accept_agent_client(
+	listener: &UnixListener,
+	launch_uid: u32,
+) -> io::Result<Option<UnixStream>> {
 	match listener.accept() {
 		Ok((stream, _)) => {
 			if verify_agent_peer_credentials(&stream, launch_uid).is_err() {
@@ -1401,7 +1404,7 @@ fn machine_info(vmm: &Vmm) -> MachineInfo {
 	}
 }
 
-fn snapshot_name_to_path(
+pub fn snapshot_name_to_path(
 	root: Option<&Path>,
 	name: &str,
 ) -> std::result::Result<PathBuf, control::ApiError> {
@@ -1415,7 +1418,7 @@ fn snapshot_name_to_path(
 	Ok(root.join(name))
 }
 
-const fn run_state_name(state: RunState) -> &'static str {
+pub const fn run_state_name(state: RunState) -> &'static str {
 	match state {
 		RunState::Running => "running",
 		RunState::Paused | RunState::Stopping => "paused",
@@ -1430,7 +1433,7 @@ fn unix_now_secs() -> i64 {
 }
 
 /// Convert a monotonic deadline `Instant` to wall-clock unix seconds.
-fn deadline_to_unix(deadline: Instant) -> i64 {
+pub fn deadline_to_unix(deadline: Instant) -> i64 {
 	let now = Instant::now();
 	let now_unix = unix_now_secs();
 	if deadline >= now {
@@ -1442,7 +1445,7 @@ fn deadline_to_unix(deadline: Instant) -> i64 {
 	}
 }
 
-fn checked_deadline(base: Instant, secs: u64, label: &str) -> Result<Instant> {
+pub fn checked_deadline(base: Instant, secs: u64, label: &str) -> Result<Instant> {
 	base
 		.checked_add(Duration::from_secs(secs))
 		.ok_or_else(|| err(format!("{label} is too far in the future")))
@@ -1515,7 +1518,7 @@ fn write_status_json(api_sock: &Path, exit: VmmExit) {
 /// Landlock: DAC is checked at open (so the dropped sandbox uid can still
 /// write) and Landlock path rules do not restrict writes to already-open fds.
 /// Best-effort -- a failure falls back to the path-based writer.
-fn open_status_file(api_sock: Option<&Path>) -> Option<std::fs::File> {
+pub fn open_status_file(api_sock: Option<&Path>) -> Option<std::fs::File> {
 	let dir = api_sock?.parent()?;
 	let path = dir.join("status.json");
 	match std::fs::OpenOptions::new()
@@ -1532,7 +1535,11 @@ fn open_status_file(api_sock: Option<&Path>) -> Option<std::fs::File> {
 	}
 }
 
-fn write_final_status(file: Option<&mut std::fs::File>, api_sock: Option<&Path>, exit: VmmExit) {
+pub fn write_final_status(
+	file: Option<&mut std::fs::File>,
+	api_sock: Option<&Path>,
+	exit: VmmExit,
+) {
 	if let Some(file) = file {
 		write_status_to(file, exit);
 	} else if let Some(api_sock) = api_sock {
@@ -3977,15 +3984,19 @@ fn load_user_net_filter(config: &Config) -> Result<Option<NetFilterHandle>> {
 		return Ok(None);
 	};
 	#[cfg(target_os = "macos")]
-	{
-		use crate::virtio::net::user::filter::{Filter, Policy};
-		let bytes = std::fs::read(path)
-			.map_err(|e| err(format!("reading --user-net-policy {}: {e}", path.display())))?;
-		let policy = Policy::from_json(&bytes)?;
-		Ok(Some(Arc::new(Mutex::new(Filter::new(policy)))))
-	}
+	return load_net_filter(path).map(Some);
 	#[cfg(not(target_os = "macos"))]
 	Err(err(format!("--user-net-policy {} is currently supported only on macOS", path.display())))
+}
+
+/// Read and validate one `--user-net-policy` document.
+#[cfg(target_os = "macos")]
+pub fn load_net_filter(path: &Path) -> Result<NetFilterHandle> {
+	use crate::virtio::net::user::filter::{Filter, Policy};
+	let bytes = std::fs::read(path)
+		.map_err(|e| err(format!("reading --user-net-policy {}: {e}", path.display())))?;
+	let policy = Policy::from_json(&bytes)?;
+	Ok(Arc::new(Mutex::new(Filter::new(policy))))
 }
 
 fn open_net_device(

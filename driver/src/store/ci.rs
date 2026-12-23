@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use vmon_cluster::kv::{Range, Scan};
 use vmon_node::ci_cache::records::CacheScope;
 
-use super::{Logged, Result, Store, Tx, key, now, prefix, seq};
+use super::{Error, Logged, Result, Store, Tx, key, now, prefix, seq};
 use crate::ci::labels::RunnerSpec;
 
 const APPS: &str = "db/ci_app";
@@ -62,6 +62,8 @@ pub const REDELIVERY_TTL: Duration = Duration::from_hours(24);
 pub const ACCEPTED_TTL: Duration = Duration::from_hours(25);
 /// Debug hold of a failed job's sandbox.
 pub const HOLD: Duration = Duration::from_mins(30);
+/// Runners of one macOS job that may go unused before the job fails.
+const MAX_IDLE_RUNNERS: u32 = 3;
 
 /// The configured GitHub App.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -382,6 +384,8 @@ pub struct CiRunnerRow {
 	/// GitHub's runner id once registered.
 	#[serde(default)]
 	pub runner_id:       Option<u64>,
+	/// When the record was made; reset once the sandbox exists, from when the
+	/// runtime limit counts.
 	pub created_at:      DateTime<Utc>,
 	#[serde(default)]
 	pub idle_since:      Option<DateTime<Utc>>,
@@ -862,14 +866,20 @@ impl Store {
 		Ok(jobs)
 	}
 
-	/// Unfinished jobs, oldest first.
+	/// Unfinished jobs, oldest first. A record this driver cannot read (a
+	/// newer driver wrote it) is logged and left out: it must not stop the
+	/// others.
 	pub async fn ci_active_jobs(&self) -> Result<Vec<CiJobRow>> {
 		let r = self.read().await?;
 		let mut jobs = Vec::new();
 		for index in r.keys(&prefix(ACTIVE_JOBS, &[])).await? {
 			let id = super::last_segment(&index);
-			if let Some(job) = r.get::<CiJobRow>(&key(JOBS, &[&id])).await? {
-				jobs.push(job);
+			match r.get::<CiJobRow>(&key(JOBS, &[&id])).await {
+				Ok(job) => jobs.extend(job),
+				Err(error @ Error::Corrupt { .. }) => {
+					tracing::warn!(%error, "skipping an unreadable CI job");
+				},
+				Err(error) => return Err(error),
 			}
 		}
 		Ok(jobs)
@@ -1123,8 +1133,13 @@ impl Store {
 
 	// ------------------------------------------------------------ runners
 
+	/// Every runner this driver can read (see [`Self::ci_active_jobs`]).
 	pub async fn ci_runners(&self) -> Result<Vec<CiRunnerRow>> {
-		self.read().await?.list(&prefix(RUNNERS, &[])).await
+		self
+			.read()
+			.await?
+			.list_readable(&prefix(RUNNERS, &[]))
+			.await
 	}
 
 	pub async fn ci_runner(&self, name: &str) -> Result<Option<CiRunnerRow>> {
@@ -1206,6 +1221,8 @@ impl Store {
 					runner.state = RunnerState::Registering;
 					runner.sandbox_id = Some(sandbox_id.clone());
 					runner.node_id = Some(node_id.clone());
+					// Time spent waiting for capacity is not runtime.
+					runner.created_at = now;
 					runner.reason = None;
 					runner.next_try_at = None;
 				},
@@ -1288,12 +1305,26 @@ impl Store {
 						if job.state == JobState::Held {
 							job.state = JobState::Completed;
 						} else if job.state.awaits_runner() && job.runner.as_deref() == Some(name) {
-							// Provision again.
-							job.runner = None;
 							job.sandbox_id = None;
 							job.node_id = None;
-							job.state = JobState::Queued;
-							job.reason.clone_from(&runner.reason);
+							// A template whose runner never connects would otherwise
+							// hold one of a Mac's few slots forever.
+							if runner.stop == Some(StopReason::Idle)
+								&& !runner.spec.size.guest_os().is_linux()
+								&& job.provisions >= MAX_IDLE_RUNNERS
+							{
+								job.state = JobState::Failed;
+								job.reason = Some(
+									"no runner of this job ever picked it up: check that the runner in the \
+									 template's ~/actions-runner starts"
+										.into(),
+								);
+							} else {
+								// Provision again.
+								job.runner = None;
+								job.state = JobState::Queued;
+								job.reason.clone_from(&runner.reason);
+							}
 						}
 					}
 				},

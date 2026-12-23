@@ -4,7 +4,8 @@
 //!
 //! Lines go to the `vmon.log` virtio-console port once the VMM has announced
 //! it (one VM exit per line), else to `/dev/console`, a UART that costs one
-//! port-IO exit per byte (~400 per envd command).
+//! port-IO exit per byte (~400 per envd command). A macOS guest has neither:
+//! its lines go to stderr, which launchd appends to the agent's log file.
 
 use std::{
 	fs::{self, File, OpenOptions},
@@ -71,7 +72,10 @@ static SINK: LazyLock<Mutex<Sink>> = LazyLock::new(|| {
 	Mutex::new(Sink {
 		port:        None,
 		last_lookup: None,
-		console:     OpenOptions::new().write(true).open("/dev/console").ok(),
+		// macOS `/dev/console` is the framebuffer console, not a log.
+		console:     (!cfg!(target_os = "macos"))
+			.then(|| OpenOptions::new().write(true).open("/dev/console").ok())
+			.flatten(),
 	})
 });
 

@@ -165,6 +165,7 @@ async fn harness(boot_concurrency: usize, template_load: Option<&str>) -> Harnes
 			http:            reqwest::Client::new(),
 			registry_mirror: None,
 			object_store:    None,
+			macos:           vmon_node::macos::MacosBuilds::default(),
 		},
 		vms.clone(),
 	)
@@ -198,7 +199,11 @@ async fn harness(boot_concurrency: usize, template_load: Option<&str>) -> Harnes
 			std::fs::metadata(&rootfs).unwrap().len() >> 20,
 			clone.elapsed()
 		);
-		let build_net = vms.build_network("tpl-e2e").await.unwrap();
+		if cfg!(target_os = "macos") {
+			// Build VMs on user-mode NAT start only with its filter.
+			vms.net().set_egress(egress.clone());
+		}
+		let build_net = vms.build_network("tpl-e2e", &build_dir).await.unwrap();
 		let started = Instant::now();
 		let vm = vms
 			.launch(VmSpec {
@@ -217,7 +222,7 @@ async fn harness(boot_concurrency: usize, template_load: Option<&str>) -> Harnes
 				console_log:   build_dir.join("build.log"),
 				timeout:       Some(Duration::from_mins(10)),
 				ready_timeout: Duration::from_mins(1),
-				extra_args:    Vec::new(),
+				extra_args:    build_net.extra_args.clone(),
 				gpu:           None,
 			})
 			.await
@@ -249,6 +254,7 @@ async fn harness(boot_concurrency: usize, template_load: Option<&str>) -> Harnes
 			build_id: build_id.clone(),
 			node_id: NodeId(7),
 			arch: arch.clone(),
+			guest_os: vmon_node::api::GuestOs::Linux,
 			backend: host::backend().into(),
 			cpu_baseline,
 			has_snapshot: true,
@@ -290,6 +296,8 @@ async fn harness(boot_concurrency: usize, template_load: Option<&str>) -> Harnes
 			lazy_resume: false,
 			s3_mounts_allow_private: false,
 			gpus: Arc::new(vmon_node::gpu::GpuPool::empty()),
+			macos_slots: vmon_node::macos::MacosSlots::new(0),
+			macos_memory_pause: false,
 		},
 		vms,
 		builder,
