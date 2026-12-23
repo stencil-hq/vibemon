@@ -18,6 +18,7 @@ All notable changes to this project are recorded here.
 - Sandboxes with a start and ready command are ready sooner: the ready command is checked at once and then after growing pauses, not every 2 s
 - CI jobs get their full 6 hours from the start of their sandbox. Waiting for capacity no longer counts, and ends after 24 hours
 - Signing `vmon` by hand on macOS now also needs the `com.apple.security.virtualization` entitlement, included in `hvf.entitlements` (`just build` applies it)
+- Releases include `vmon-aarch64-apple-darwin.tar.gz`: a signed `vmon` for Apple Silicon Macs with the macOS guest agent. It needs `brew install libslirp`
 
 ### Added (vmon CI)
 

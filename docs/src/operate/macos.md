@@ -5,7 +5,7 @@ An Apple Silicon node can run macOS guests next to its Linux ones. They use the 
 ## Requirements
 
 - An Apple Silicon Mac whose macOS is at least as new as the guest's.
-- vmon built from source and signed with `hvf.entitlements` (`just release` does both), and the macOS guest agent beside it (`just profile=release agent-macos`).
+- `vmon` with the macOS guest agent `vmon-agent-macos` beside it, from a [release](../get-started/installation.md#macos) or built from source (`just release`, then `just profile=release agent-macos`).
 - The user that runs `vmon serve` must be **logged in on the Mac**, with `vmon serve` started as a LaunchAgent of that session. Apple's framework does not start guests without the login session's keychain.
 - Only if you want to pause sandboxes with their memory: that user's **screen lock must be off**, and the node started with `--macos-memory-pause`. Everything else works with a locked screen. [Screen lock and login](#screen-lock-and-login) compares the setups.
 - 8 GiB of memory for each guest that runs Xcode. macOS needs at least 4 GiB.

@@ -334,7 +334,7 @@ lima-shell: _lima-check
 license-check:
     cargo deny check licenses
 
-# Package release binaries and guest assets for an explicit Linux musl target
-# (builds and smoke-checks; never uploads).
+# Package release binaries, and guest assets for Linux musl targets, for an
+# explicit target (builds and smoke-checks; never uploads).
 local-release target:
     ./scripts/package-local-release.sh --target "{{target}}"
