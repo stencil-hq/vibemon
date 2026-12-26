@@ -7,17 +7,20 @@
 //! control channel.
 
 use std::{
-	collections::HashMap,
+	collections::{HashMap, HashSet},
 	io::{self, Read, Write},
-	net::{Shutdown, TcpStream, ToSocketAddrs},
-	sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc},
+	net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs},
+	sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, mpsc},
 	thread,
 	time::Duration,
 };
 
 use serde_json::{Value, json};
 
-use crate::proto::{self, CloseKind, Frame, StreamFlow};
+use crate::{
+	proto::{self, CloseKind, Frame, StreamFlow},
+	wire,
+};
 
 /// Read chunk for the socket→host pump.
 const CHUNK: usize = 64 * 1024;
@@ -86,6 +89,47 @@ struct Stream {
 	credit: Condvar,
 	socket: TcpStream,
 	queue:  Mutex<Option<mpsc::Sender<Inbound>>>,
+	/// Held while the socket is open (macOS guests only).
+	_dial:  Option<HostDial>,
+}
+
+/// `(client, server)` addresses of the connections open for the host.
+static HOST_DIALS: LazyLock<Mutex<HashSet<(SocketAddr, SocketAddr)>>> =
+	LazyLock::new(Mutex::default);
+
+/// Membership of one tunnel socket in [`HOST_DIALS`].
+struct HostDial(SocketAddr, SocketAddr);
+
+impl HostDial {
+	fn register(socket: &TcpStream) -> Option<Self> {
+		let client = canonical(socket.local_addr().ok()?);
+		let server = canonical(socket.peer_addr().ok()?);
+		lock(&HOST_DIALS).insert((client, server));
+		Some(Self(client, server))
+	}
+}
+
+impl Drop for HostDial {
+	fn drop(&mut self) {
+		lock(&HOST_DIALS).remove(&(self.0, self.1));
+	}
+}
+
+/// An IPv4 address seen through a dual-stack socket is the same address.
+fn canonical(addr: SocketAddr) -> SocketAddr {
+	match addr.ip() {
+		IpAddr::V6(v6) => v6
+			.to_ipv4_mapped()
+			.map_or(addr, |v4| (v4, addr.port()).into()),
+		IpAddr::V4(_) => addr,
+	}
+}
+
+/// Whether the connection from `client` to `server` is one the agent opened
+/// for the host. macOS guests have no socket table to read the owner from, so
+/// this is how envd recognizes the host's tunnel there.
+pub fn is_host_dial(client: SocketAddr, server: SocketAddr) -> bool {
+	lock(&HOST_DIALS).contains(&(canonical(client), canonical(server)))
 }
 
 /// All tunnel streams of the agent's GC4 connection.
@@ -130,7 +174,7 @@ impl Tunnels {
 				} else {
 					format!("connect {}:{}: {err}", request.host, request.port)
 				};
-				let errno = err.raw_os_error().unwrap_or(libc::EIO);
+				let errno = wire::errno(err.raw_os_error().unwrap_or(libc::EIO));
 				self.resp(id, &json!({"ok": false, "error": error, "errno": errno}));
 				return;
 			},
@@ -142,7 +186,7 @@ impl Tunnels {
 		let (reader, writer) = match clones {
 			Ok(pair) => pair,
 			Err(err) => {
-				let errno = err.raw_os_error().unwrap_or(libc::EIO);
+				let errno = wire::errno(err.raw_os_error().unwrap_or(libc::EIO));
 				self.resp(
 					id,
 					&json!({"ok": false, "error": format!("clone socket: {err}"), "errno": errno}),
@@ -154,6 +198,10 @@ impl Tunnels {
 		let stream = Arc::new(Stream {
 			flow: Mutex::new(StreamFlow::new(request.window, proto::TUNNEL_WINDOW)),
 			credit: Condvar::new(),
+			// Registered before the reply, so before the host can send a request.
+			_dial: cfg!(target_os = "macos")
+				.then(|| HostDial::register(&socket))
+				.flatten(),
 			socket,
 			queue: Mutex::new(Some(tx)),
 		});
@@ -444,7 +492,7 @@ mod tests {
 		let frames = recorder.wait_for(|f| resp(f, 9).is_some());
 		let resp = resp(&frames, 9).unwrap();
 		assert_eq!(resp["ok"], false);
-		assert_eq!(resp["errno"], libc::ECONNREFUSED);
+		assert_eq!(resp["errno"], 111);
 		assert_eq!(resp["error"], "port is not open");
 		assert!(tunnels.is_empty());
 	}

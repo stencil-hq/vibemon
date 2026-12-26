@@ -613,19 +613,36 @@ async fn team_problems(
 		));
 	}
 	let template = &state.config.ci_template;
-	let found = match crate::builds::names::parse_name(template) {
-		Ok(name) => crate::builds::find_template(state, team, &name)
-			.await?
-			.is_some(),
-		Err(_) => false,
-	};
-	if !found {
+	if !resolves(state, team, template).await? {
 		problems.push(format!(
 			"team {} cannot resolve the CI template '{template}' (build templates/ci)",
 			team.slug
 		));
 	}
+	// Only a cluster with a Mac runs `vmon-macos` jobs.
+	let has_macs = state
+		.node_members()
+		.iter()
+		.any(|(_, meta)| meta.node.as_ref().is_some_and(|cap| cap.macos_slots > 0));
+	let template = &state.config.ci_macos_template;
+	if has_macs && !resolves(state, team, template).await? {
+		problems.push(format!(
+			"team {} cannot resolve the macOS CI template '{template}' (build it, or set \
+			 --ci-macos-template)",
+			team.slug
+		));
+	}
 	Ok(())
+}
+
+/// Whether `team` can use the template reference `template`.
+async fn resolves(state: &AppState, team: &Team, template: &str) -> ApiResult<bool> {
+	Ok(match crate::builds::names::parse_name(template) {
+		Ok(name) => crate::builds::find_template(state, team, &name)
+			.await?
+			.is_some(),
+		Err(_) => false,
+	})
 }
 
 // -------------------------------------------------------------- overview

@@ -14,7 +14,6 @@
 //!   no shares; runs configure, start/ready, then pause + snapshot.
 
 use std::{
-	collections::BTreeSet,
 	path::{Path, PathBuf},
 	time::{Duration, Instant},
 };
@@ -30,10 +29,10 @@ use super::{
 	cache::{self, CopyPolicy, LayerDef},
 	log::{BuildLog, LineSplitter},
 	provision,
-	steps::{self, BuildContext, CONTEXT_MOUNT, CopySpec, Step},
+	steps::{self, BuildContext, CopySpec, Step},
 };
 use crate::{
-	api::{ArtifactInfo, BuildBase, GuestInit, StartBuild, TemplateVersion},
+	api::{ArtifactInfo, BuildBase, GuestInit, GuestOs, StartBuild, TemplateVersion},
 	artifacts::{
 		ArtifactMeta, ArtifactStore, ROOTFS, SNAPSHOT, base_cmdline,
 		copy::{
@@ -60,7 +59,16 @@ const CONFIGURE_TIMEOUT: Duration = Duration::from_mins(5);
 const COMMAND_TIMEOUT: Duration = Duration::from_hours(1);
 const SCRIPT_TIMEOUT: Duration = Duration::from_mins(5);
 const READY_TIMEOUT: Duration = Duration::from_mins(10);
+/// Every sandbox of a macOS template runs its ready command, and the driver
+/// waits 5 minutes for a create: less than that, so a template that builds can
+/// also start.
+const MACOS_READY_CMD_TIMEOUT: Duration = Duration::from_mins(4);
+/// First pause between two runs of a ready command; it doubles up to
+/// [`READY_INTERVAL`].
+const READY_FIRST_PAUSE: Duration = Duration::from_millis(50);
 const READY_INTERVAL: Duration = Duration::from_secs(2);
+/// How long a macOS guest's VMM gets to stop it before being killed.
+const MACOS_QUIT_GRACE: Duration = Duration::from_secs(30);
 const POWEROFF_GRACE: Duration = Duration::from_mins(1);
 /// Waits (bounded) until the guest init finished starting its boot services,
 /// so the template snapshot captures a settled system rather than one in the
@@ -83,8 +91,8 @@ const CONTEXT_TAG: &str = "context";
 const LAYERS_MOUNT: &str = "/mnt/layers";
 const UNPACK_ROOT: &str = "/mnt/root";
 
-const BASE: &str = "base";
-const FINALIZE: &str = "finalize";
+pub(super) const BASE: &str = "base";
+pub(super) const FINALIZE: &str = "finalize";
 
 /// One template build.
 pub(super) struct Job {
@@ -106,7 +114,7 @@ struct LayerPlan {
 }
 
 #[derive(Clone)]
-enum Action {
+pub(super) enum Action {
 	/// Base materialization (handled separately).
 	Base,
 	/// The template-version-2.1 default user phase.
@@ -147,33 +155,44 @@ const fn outgrows_base(overlay_bytes: u64, base_bytes: u64) -> bool {
 
 /// Kills a build VM (and releases its network) if the build is dropped or
 /// fails.
-struct VmGuard {
-	vm:  Option<Vm>,
-	net: Option<BuildNet>,
+pub(super) struct VmGuard {
+	vm:       Option<Vm>,
+	net:      Option<BuildNet>,
+	guest_os: GuestOs,
+}
+
+/// Ends a build VM at once. A macOS guest is ended through its VMM, which stops
+/// Apple's VM before it exits: after a SIGKILL that VM may still count against
+/// the Mac's limit when its slot is taken again.
+async fn end_vm(vm: &Vm, guest_os: GuestOs) {
+	match guest_os {
+		GuestOs::Linux => vm.kill().await,
+		GuestOs::Macos => vm.shutdown(MACOS_QUIT_GRACE).await,
+	};
 }
 
 impl VmGuard {
-	const fn vm(&self) -> &Vm {
+	pub(super) const fn vm(&self) -> &Vm {
 		self.vm.as_ref().expect("guard holds a vm until finished")
 	}
 
-	/// Kills the VM and waits for it (used once a paused VM has been
-	/// snapshotted: its disk is quiescent and nothing remains to flush).
-	async fn kill(mut self) {
+	/// Ends the VM and waits for it, when nothing on its disk remains to be
+	/// flushed: a paused VM once snapshotted, or a throwaway disk.
+	pub(super) async fn kill(mut self) {
 		if let Some(vm) = self.vm.take() {
-			vm.kill().await;
+			end_vm(&vm, self.guest_os).await;
 		}
 		self.net.take();
 	}
 
 	/// Waits for a guest-initiated power-off, killing the VM after `grace`.
-	async fn wait_poweroff(mut self, grace: Duration) -> Result<()> {
+	pub(super) async fn wait_poweroff(mut self, grace: Duration) -> Result<()> {
 		let Some(vm) = self.vm.take() else {
 			return Ok(());
 		};
 		let result = tokio::time::timeout(grace, vm.wait()).await;
 		if result.is_err() {
-			vm.kill().await;
+			end_vm(&vm, self.guest_os).await;
 			bail!("vm {} did not power off within {grace:?}", vm.name());
 		}
 		self.net.take();
@@ -189,15 +208,16 @@ impl Drop for VmGuard {
 			return;
 		}
 		if let Ok(handle) = tokio::runtime::Handle::try_current() {
+			let guest_os = self.guest_os;
 			handle.spawn(async move {
-				vm.kill().await;
+				end_vm(&vm, guest_os).await;
 				drop(net);
 			});
 		}
 	}
 }
 
-fn fail(step: &str) -> impl FnOnce(anyhow::Error) -> BuildFailure + '_ {
+pub(super) fn fail(step: &str) -> impl FnOnce(anyhow::Error) -> BuildFailure + '_ {
 	move |error| BuildFailure::new(Some(step), &error)
 }
 
@@ -287,6 +307,7 @@ impl Job {
 					format!("[base] FROM TEMPLATE {build_id}"),
 				)
 			},
+			BuildBase::MacosImage { .. } => unreachable!("built by the macOS pipeline"),
 		};
 		let base_key =
 			cache::base_key(&base_identity, req.disk_mb, &provision::fingerprint(), &agent_digest);
@@ -383,6 +404,7 @@ impl Job {
 					env:       meta.info.env.clone(),
 					boot_init: meta.boot_init.clone(),
 					has_bash:  false,
+					guest_os:  GuestOs::Linux,
 				};
 				(ctx, 0)
 			},
@@ -417,6 +439,7 @@ impl Job {
 					env:       resolved.config.env_map(),
 					boot_init: String::new(),
 					has_bash:  false,
+					guest_os:  GuestOs::Linux,
 				};
 				(ctx, 0)
 			},
@@ -429,59 +452,33 @@ impl Job {
 		if needs_provision || refresh_agent || start < last {
 			let steps_started = Instant::now();
 			let to_run: Vec<&LayerPlan> = layers[start + 1..].iter().collect();
-			let copy_hashes: BTreeSet<&str> = to_run
+			let steps: Vec<_> = to_run
 				.iter()
-				.filter_map(|l| match &l.action {
-					Action::Step(Step::Copy(_), Some(hash)) => Some(hash.as_str()),
-					_ => None,
-				})
+				.map(|l| (l.label.as_str(), &l.action))
 				.collect();
-			let context_dir = cfg
-				.data_dir
-				.join("cache")
-				.join("context")
-				.join(&req.template_id);
-			for hash in &copy_hashes {
-				ensure_file_context(&builder, &req, &sources.files, &context_dir, hash)
-					.await
-					.map_err(|e| {
-						let label = to_run
-							.iter()
-							.find(|l| matches!(&l.action, Action::Step(_, Some(h)) if h == hash))
-							.map_or(BASE, |l| l.label.as_str());
-						BuildFailure::new(Some(label), &e)
-					})?;
-			}
-			let shares = if copy_hashes.is_empty() {
-				Vec::new()
-			} else {
-				vec![FsShare::ReadOnly { tag: CONTEXT_TAG.to_owned(), dir: context_dir.clone() }]
-			};
+			let contexts = fetch_contexts(&builder, &req, &sources.files, &steps).await?;
 			let label_on_boot = if needs_provision {
 				BASE
 			} else {
 				to_run.first().map_or(BASE, |l| l.label.as_str())
 			};
 			let size = (req.vcpus.max(HELPER_VCPUS), req.memory_mb.max(HELPER_MEMORY_MB));
-			let guard =
-				boot_helper(&builder, &req.build_id, "steps", size, &rootfs, &build_dir, shares)
-					.await
-					.map_err(fail(label_on_boot))?;
+			// The agent is PID 1.
+			let boot = Boot::Cold {
+				kernel:  cfg.kernel.clone(),
+				initrd:  None,
+				cmdline: kernel_cmdline(&cfg.arch, provision::ENVD_PATH),
+			};
+			let disk = Some(Disk::Direct { path: rootfs.clone(), read_only: false });
+			let guard = boot_steps(&builder, &req.build_id, size, (boot, disk), STEPS_READY, contexts)
+				.await
+				.map_err(fail(label_on_boot))?;
 			let vm = guard.vm().clone();
 			let agent = vm.agent();
-			if !copy_hashes.is_empty() {
-				agent
-					.mount(&MountRequest {
-						source:    CONTEXT_TAG.to_owned(),
-						path:      CONTEXT_MOUNT.to_owned(),
-						fstype:    "virtiofs".to_owned(),
-						read_only: true,
-					})
-					.await
-					.map_err(fail(label_on_boot))?;
-			}
 			if refresh_agent {
-				install_agent(&builder, &agent).await.map_err(fail(BASE))?;
+				install_agent(&agent, &cfg.agent_binary, provision::ENVD_PATH)
+					.await
+					.map_err(fail(BASE))?;
 			}
 			if needs_provision {
 				log.info(Some(BASE), "Provisioning sandbox template");
@@ -614,6 +611,7 @@ impl Job {
 				build_id: req.build_id.clone(),
 				node_id: cfg.node_id,
 				arch: cfg.arch.clone(),
+				guest_os: GuestOs::Linux,
 				backend: cfg.backend.clone(),
 				cpu_baseline: cfg.cpu_baseline.clone(),
 				has_snapshot: true,
@@ -682,7 +680,7 @@ async fn reroot_if_outgrown(
 }
 
 /// Local metadata of a `fromTemplate` parent, fetching it from peers if needed.
-async fn parent_meta(
+pub(super) async fn parent_meta(
 	store: &ArtifactStore,
 	build_id: &str,
 	sources: &[String],
@@ -733,7 +731,7 @@ async fn unpack(
 		gpu:           None,
 	};
 	let vm = inner.vms.launch(spec).await?;
-	let guard = VmGuard { vm: Some(vm), net: None };
+	let guard = VmGuard { vm: Some(vm), net: None, guest_os: GuestOs::Linux };
 	let agent = guard.vm().agent();
 	agent
 		.mount(&MountRequest {
@@ -793,47 +791,90 @@ async fn unpack(
 	guard.wait_poweroff(POWEROFF_GRACE).await
 }
 
-/// Boots the rootfs with the agent as PID 1 and network (steps VM) at
-/// `(vcpus, memory_mb)`.
-async fn boot_helper(
+/// Fetches the file contexts of the COPY steps in `steps` (label and action)
+/// into the template's context directory; that directory, if there are any.
+pub(super) async fn fetch_contexts(
+	builder: &Builder,
+	req: &StartBuild,
+	file_sources: &[String],
+	steps: &[(&str, &Action)],
+) -> Result<Option<PathBuf>, BuildFailure> {
+	let dir = builder
+		.inner
+		.config
+		.data_dir
+		.join("cache")
+		.join("context")
+		.join(&req.template_id);
+	let mut found = false;
+	for (label, action) in steps {
+		if let Action::Step(Step::Copy(_), Some(hash)) = action {
+			ensure_file_context(builder, req, file_sources, &dir, hash)
+				.await
+				.map_err(fail(label))?;
+			found = true;
+		}
+	}
+	Ok(found.then_some(dir))
+}
+
+/// Boots a build's steps VM from `(boot, disk)` at `(vcpus, memory_mb)`, with
+/// network, the host's time and `contexts` mounted for its COPY steps.
+pub(super) async fn boot_steps(
 	builder: &Builder,
 	build_id: &str,
-	phase: &str,
 	(vcpus, memory_mb): (u32, u64),
-	rootfs: &Path,
-	build_dir: &Path,
-	shares: Vec<FsShare>,
+	(boot, disk): (Boot, Option<Disk>),
+	ready_timeout: Duration,
+	contexts: Option<PathBuf>,
 ) -> Result<VmGuard> {
 	let inner = &builder.inner;
-	let name = vm_name(build_id, phase);
-	let net = inner.vms.build_network(&name).await?;
+	let build_dir = inner.store.build_dir(build_id)?;
+	let guest_os = match boot {
+		Boot::Macos(_) => GuestOs::Macos,
+		_ => GuestOs::Linux,
+	};
+	let mounted = contexts.is_some();
+	let name = vm_name(build_id, "steps");
+	let net = inner.vms.build_network(&name, &build_dir).await?;
 	let spec = VmSpec {
 		name,
-		boot: Boot::Cold {
-			kernel:  inner.config.kernel.clone(),
-			initrd:  None,
-			cmdline: kernel_cmdline(&inner.config.arch, provision::ENVD_PATH),
-		},
+		boot,
 		vcpus,
 		memory_mb,
-		disk: Some(Disk::Direct { path: rootfs.to_owned(), read_only: false }),
-		shares,
+		disk,
+		shares: contexts
+			.map(|dir| FsShare::ReadOnly { tag: CONTEXT_TAG.to_owned(), dir })
+			.into_iter()
+			.collect(),
 		net: net.net.clone(),
 		snapshot_root: None,
-		console_log: build_dir.join(format!("console-{phase}.log")),
+		console_log: build_dir.join("console-steps.log"),
 		timeout: Some(VM_DEADLINE),
-		ready_timeout: STEPS_READY,
-		extra_args: Vec::new(),
+		ready_timeout,
+		extra_args: net.extra_args.clone(),
 		gpu: None,
 	};
 	let vm = inner.vms.launch(spec).await?;
-	let guard = VmGuard { vm: Some(vm), net: Some(net) };
+	let guard = VmGuard { vm: Some(vm), net: Some(net), guest_os };
 	if let Some(net) = &guard.net {
 		net.configure(guard.vm())
 			.await
 			.context("configuring guest network")?;
 	}
-	sync_clock(&guard.vm().agent()).await?;
+	let agent = guard.vm().agent();
+	sync_clock(&agent).await?;
+	if mounted {
+		agent
+			.mount(&MountRequest {
+				source:    CONTEXT_TAG.to_owned(),
+				path:      steps::context_mount(guest_os).to_owned(),
+				fstype:    "virtiofs".to_owned(),
+				read_only: true,
+			})
+			.await
+			.context("mounting the uploaded files")?;
+	}
 	Ok(guard)
 }
 
@@ -850,16 +891,16 @@ async fn sync_clock(agent: &AgentClient) -> Result<()> {
 		.map(drop)
 }
 
-/// Replaces `/usr/bin/envd` with this node's agent (fromTemplate parents built
-/// by older agents).
-async fn install_agent(builder: &Builder, agent: &AgentClient) -> Result<()> {
-	let binary = tokio::fs::read(&builder.inner.config.agent_binary).await?;
-	let staged = format!("{}.new", provision::ENVD_PATH);
+/// Replaces the guest's agent at `path` with this node's `binary` (bases with
+/// an older one). The running agent stays until the next boot.
+pub(super) async fn install_agent(agent: &AgentClient, binary: &Path, path: &str) -> Result<()> {
+	let binary = tokio::fs::read(binary).await?;
+	let staged = format!("{path}.new");
 	agent.fs_write(&staged, 0o755, &binary).await?;
-	let script = format!("chmod 0755 {staged} && mv -f {staged} {}", provision::ENVD_PATH);
+	let script = format!("chmod 0755 {staged} && mv -f {staged} {path}");
 	let (_, stderr, code) = agent.exec(&root_script(&script)).await?.output().await?;
 	if code != 0 {
-		bail!("installing envd failed: {}", String::from_utf8_lossy(&stderr).trim());
+		bail!("installing the guest agent failed: {}", String::from_utf8_lossy(&stderr).trim());
 	}
 	Ok(())
 }
@@ -882,7 +923,7 @@ async fn capture_layer(
 }
 
 /// GC4 `poweroff`; the reply may be lost when the guest powers off quickly.
-async fn poweroff(agent: &AgentClient) {
+pub(super) async fn poweroff(agent: &AgentClient) {
 	if let Err(error) = agent
 		.request_timeout(Op::Poweroff, serde_json::Value::Null, Duration::from_secs(30))
 		.await
@@ -903,7 +944,7 @@ fn root_script(script: &str) -> ExecRequest {
 }
 
 /// Runs one non-base layer.
-async fn execute(
+pub(super) async fn execute(
 	agent: &AgentClient,
 	action: &Action,
 	ctx: &mut BuildContext,
@@ -976,7 +1017,7 @@ async fn execute(
 			Ok(())
 		},
 		Action::Step(Step::User { name, sudo }, _) => {
-			run_script(agent, &steps::user_script(name, *sudo), log, label).await?;
+			run_script(agent, &ctx.user_script(name, *sudo), log, label).await?;
 			ctx.user.clone_from(name);
 			Ok(())
 		},
@@ -1163,7 +1204,7 @@ pub(super) async fn snapshot_phase(
 		tokio::fs::remove_dir_all(&snapshot_dir).await?;
 	}
 	let name = vm_name(p.build_id, "template");
-	let net = inner.vms.build_network(&name).await?;
+	let net = inner.vms.build_network(&name, &build_dir).await?;
 	let spec = VmSpec {
 		name,
 		boot: Boot::Cold {
@@ -1180,7 +1221,7 @@ pub(super) async fn snapshot_phase(
 		console_log: build_dir.join("console-template.log"),
 		timeout: Some(VM_DEADLINE),
 		ready_timeout: TEMPLATE_READY,
-		extra_args: Vec::new(),
+		extra_args: net.extra_args.clone(),
 		gpu: None,
 	};
 	let boot_started = Instant::now();
@@ -1189,7 +1230,8 @@ pub(super) async fn snapshot_phase(
 		.launch(spec)
 		.await
 		.context("booting the template VM")?;
-	let guard = VmGuard { vm: Some(vm.clone()), net: Some(net) };
+	let guard =
+		VmGuard { vm: Some(vm.clone()), net: Some(net), guest_os: GuestOs::Linux };
 	if let Some(net) = &guard.net {
 		net.configure(&vm)
 			.await
@@ -1290,11 +1332,12 @@ impl ServiceLog {
 /// Starts a template's service the way its snapshot captured it.
 ///
 /// Runs `start_cmd` in the background (template user, workdir and
-/// environment of `ctx`), then polls `ready_cmd` every [`READY_INTERVAL`]
-/// until it exits 0, failing when the start command exits non-zero or after
-/// [`READY_TIMEOUT`]. A start command without a ready command gets
-/// `sleep 20`. Used by template snapshots and by every sandbox cold boot
-/// (whose fresh kernel runs none of it).
+/// environment of `ctx`), then polls `ready_cmd` until it exits 0, at once and
+/// then after pauses that double up to [`READY_INTERVAL`]. Fails when the start
+/// command exits non-zero, or after [`READY_TIMEOUT`]
+/// ([`MACOS_READY_CMD_TIMEOUT`] on macOS). A start command without a ready
+/// command gets `sleep 20`. Used by template builds and by every sandbox cold
+/// boot (whose fresh kernel runs none of it).
 ///
 /// Returns the task that streams the start command's output to `log`; the
 /// guest process keeps running when the task is dropped or aborted.
@@ -1317,7 +1360,7 @@ pub async fn start_service(
 		tty:  false,
 		user: Some(ctx.user.clone()),
 	};
-	let (exit_tx, mut exit_rx) = tokio::sync::watch::channel(None::<i32>);
+	let (exit_tx, exit_rx) = tokio::sync::watch::channel(None::<i32>);
 	let start_task = match start_cmd {
 		Some(cmd) => {
 			log.info(format!("Running start command: {cmd}"));
@@ -1349,37 +1392,24 @@ pub async fn start_service(
 		None => None,
 	};
 	// Without a ready command there is a start command (see above).
-	let ready = ready_cmd.unwrap_or("sleep 20");
+	let ready = &*ctx.ready_cmd(ready_cmd.unwrap_or("sleep 20"));
 	log.info(format!("Waiting for template to be ready: {ready}"));
-	let ready_started = Instant::now();
-	let result = async {
-		loop {
-			if let Some(code) = *exit_rx.borrow_and_update()
+	let limit = match ctx.guest_os {
+		GuestOs::Linux => READY_TIMEOUT,
+		GuestOs::Macos => MACOS_READY_CMD_TIMEOUT,
+	};
+	let result = wait_ready(limit, || {
+		let (exit_rx, probe) = (&exit_rx, run_as(ready));
+		async move {
+			if let Some(code) = *exit_rx.borrow()
 				&& code != 0
 			{
 				bail!("start command failed with exit code {code}");
 			}
-			let remaining = READY_TIMEOUT.saturating_sub(ready_started.elapsed());
-			if remaining.is_zero() {
-				bail!("ready command timed out after {}", format_duration(READY_TIMEOUT));
-			}
-			let (_, _, code) = match tokio::time::timeout(remaining, async {
-				agent.exec(&run_as(ready)).await?.output().await
-			})
-			.await
-			{
-				Ok(result) => result?,
-				Err(_) => bail!("ready command timed out after {}", format_duration(READY_TIMEOUT)),
-			};
-			if code == 0 {
-				return Ok(());
-			}
-			tokio::time::sleep(
-				READY_INTERVAL.min(READY_TIMEOUT.saturating_sub(ready_started.elapsed())),
-			)
-			.await;
+			let (_, _, code) = agent.exec(&probe).await?.output().await?;
+			Ok(code == 0)
 		}
-	}
+	})
 	.await;
 	match result {
 		Ok(()) => Ok(start_task),
@@ -1390,6 +1420,26 @@ pub async fn start_service(
 			Err(error)
 		},
 	}
+}
+
+/// Runs `probe` until it says the service is ready: at once, then after pauses
+/// that double from [`READY_FIRST_PAUSE`] up to [`READY_INTERVAL`]. Fails once
+/// `limit` has passed, abandoning a probe still running.
+async fn wait_ready<F: Future<Output = Result<bool>>>(
+	limit: Duration,
+	mut probe: impl FnMut() -> F,
+) -> Result<()> {
+	let polling = async {
+		let mut pause = READY_FIRST_PAUSE;
+		while !probe().await? {
+			tokio::time::sleep(pause).await;
+			pause = (pause * 2).min(READY_INTERVAL);
+		}
+		Ok(())
+	};
+	tokio::time::timeout(limit, polling)
+		.await
+		.map_err(|_| anyhow!("ready command timed out after {}", format_duration(limit)))?
 }
 
 /// Recreates the template snapshot of a local artifact on this host
@@ -1445,8 +1495,11 @@ pub(super) async fn regenerate_snapshot(
 	builder.inner.store.commit(&build_id, meta).await
 }
 
+/// Every phase that runs a VM ([`vm_name`]).
+pub(super) const VM_PHASES: [&str; 3] = ["unpack", "steps", "template"];
+
 /// VM instance name for a build phase (`b-<16 hex>-<phase>`).
-fn vm_name(build_id: &str, phase: &str) -> String {
+pub(super) fn vm_name(build_id: &str, phase: &str) -> String {
 	let id: String = build_id
 		.chars()
 		.filter(char::is_ascii_alphanumeric)
@@ -1668,6 +1721,41 @@ mod tests {
 		let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
 		encoder.write_all(&data).unwrap();
 		encoder.finish().unwrap()
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn readiness_is_checked_soon_then_ever_more_rarely_until_the_limit() {
+		let started = tokio::time::Instant::now();
+		let mut at = Vec::new();
+		wait_ready(READY_TIMEOUT, || {
+			at.push(started.elapsed());
+			let ready = at.len() == 9;
+			async move { Ok(ready) }
+		})
+		.await
+		.unwrap();
+		assert!(at[0].is_zero(), "the first check does not wait");
+		for (pause, expected) in at
+			.windows(2)
+			.zip([50, 100, 200, 400, 800, 1600, 2000, 2000])
+		{
+			let (pause, expected) =
+				(pause[1].saturating_sub(pause[0]), Duration::from_millis(expected));
+			// The timer rounds up to its millisecond.
+			assert!(pause >= expected && pause <= expected + Duration::from_millis(2), "{pause:?}");
+		}
+
+		let started = tokio::time::Instant::now();
+		let error = wait_ready(MACOS_READY_CMD_TIMEOUT, || async { Ok(false) })
+			.await
+			.unwrap_err();
+		assert!(started.elapsed() < MACOS_READY_CMD_TIMEOUT + Duration::from_secs(1));
+		assert!(
+			error
+				.to_string()
+				.ends_with(&format_duration(MACOS_READY_CMD_TIMEOUT)),
+			"{error}"
+		);
 	}
 
 	#[test]

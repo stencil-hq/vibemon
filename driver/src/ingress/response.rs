@@ -64,6 +64,11 @@ impl ProxyError {
 		Self::with_message(StatusCode::TOO_MANY_REQUESTS, sandbox_id, message)
 	}
 
+	/// 503: the sandbox cannot be resumed right now (e.g. no free capacity).
+	pub fn unavailable(sandbox_id: &str, message: &str) -> Self {
+		Self::with_message(StatusCode::SERVICE_UNAVAILABLE, sandbox_id, message)
+	}
+
 	/// 403: auto-resume refused for the provided credentials.
 	pub fn resume_denied(sandbox_id: &str) -> Self {
 		Self::with_message(

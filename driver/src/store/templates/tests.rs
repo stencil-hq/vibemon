@@ -60,6 +60,7 @@ fn artifact(build_id: &str) -> ArtifactInfo {
 		build_id:        build_id.into(),
 		node_id:         NodeId(7),
 		arch:            "x86_64".into(),
+		guest_os:        vmon_node::api::GuestOs::Linux,
 		backend:         "kvm".into(),
 		cpu_baseline:    "v3".into(),
 		has_snapshot:    true,

@@ -76,6 +76,49 @@ jobs:
             dist/vmon-assets-${{ matrix.arch }}.tar.gz
             dist/vmon-assets-${{ matrix.arch }}.tar.gz.sha256
 
+  macos:
+    name: Package aarch64-apple-darwin binaries
+    # The build needs Apple's SDK. Nodes on a Mac use the aarch64 guest assets
+    # of the `binaries` job for Linux guests.
+    runs-on: macos-15
+    env:
+      RELEASE_TARGET: aarch64-apple-darwin
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: ./.github/actions/rust-toolchain
+
+      - name: Install macOS native dependencies
+        run: brew install libslirp pkg-config
+
+      - name: Package release binaries
+        run: ./scripts/package-rust-release.sh --target "${RELEASE_TARGET}"
+
+      - name: Smoke archived binaries
+        run: |
+          smoke_dir=$(mktemp -d)
+          trap 'rm -rf "${smoke_dir}"' EXIT
+          (
+            cd dist
+            shasum -a 256 --check "vmon-${RELEASE_TARGET}.tar.gz.sha256"
+          )
+          tar -xzf "dist/vmon-${RELEASE_TARGET}.tar.gz" -C "${smoke_dir}"
+          ./scripts/release-smoke.sh \
+            --target "${RELEASE_TARGET}" \
+            --vmon "${smoke_dir}/vmon-${RELEASE_TARGET}/vmon" \
+            --agent "${smoke_dir}/vmon-${RELEASE_TARGET}/vmon-agent-macos"
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: vmon-aarch64-apple-darwin
+          if-no-files-found: error
+          path: |
+            dist/vmon-aarch64-apple-darwin.tar.gz
+            dist/vmon-aarch64-apple-darwin.tar.gz.sha256
+
   kernel:
     name: Build ${{ matrix.arch }} guest kernel
     # Native runners: same Ubuntu 24.04 toolchain as `just kernel` (its
@@ -130,7 +173,7 @@ jobs:
     name: Publish GitHub release
     # `vmon` is the `ci` template's build size: the sandbox forks its snapshot.
     runs-on: vmon
-    needs: [binaries, kernel]
+    needs: [binaries, macos, kernel]
     if: startsWith(github.ref, 'refs/tags/')
     steps:
       - name: Download artifacts

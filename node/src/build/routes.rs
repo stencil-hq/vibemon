@@ -79,7 +79,7 @@ async fn start_build(
 ) -> Response {
 	let parent = match &req.from {
 		BuildBase::Build { sources, .. } => peers.urls(sources),
-		BuildBase::Image { .. } => Vec::new(),
+		BuildBase::Image { .. } | BuildBase::MacosImage { .. } => Vec::new(),
 	};
 	let sources = Sources { files: peers.urls(&req.file_sources), parent };
 	match builder.start(req, sources) {

@@ -1,10 +1,11 @@
 //! Sandbox placement (ARCHITECTURE.md §9.3).
 //!
 //! Filter alive node members by admin status, features, architecture (plus
-//! backend and CPU baseline when memory must restore), assignable GPUs, and
-//! capacity (vCPUs, memory, disk, free GPUs), drop peers that would copy a
-//! large build while a holder has room, score the survivors, and pick one
-//! with power-of-two-choices. [`prefetch_targets`] picks the peers that get
+//! backend and CPU baseline when memory must restore), assignable GPUs, macOS
+//! support for macOS guests, and capacity (vCPUs, memory, disk, free GPUs,
+//! free macOS slots), drop peers that would copy a large build while a holder
+//! has room, score the survivors, and pick one with power-of-two-choices.
+//! [`prefetch_targets`] picks the peers that get
 //! such builds copied in the background instead.
 //!
 //! The filtering and scoring functions are pure so they can be unit-tested;
@@ -25,7 +26,10 @@ use vmon_cluster::{
 	GpuInfo, MemberMeta, NodeCapacity, NodeId,
 	kv::{Kv, KvError},
 };
-use vmon_node::paused_store::{self, Remote};
+use vmon_node::{
+	api::GuestOs,
+	paused_store::{self, Remote},
+};
 
 /// vCPU overcommit factor: a node accepts sandboxes until the allocated vCPUs
 /// reach this multiple of its physical CPUs.
@@ -154,6 +158,9 @@ pub struct PlacementRequest {
 	pub memory_mb:    u64,
 	/// Guest architecture of the build (`x86_64`/`aarch64`); empty = any.
 	pub arch:         String,
+	/// Guest OS of the build; a macOS guest takes one of the node's macOS
+	/// slots.
+	pub guest_os:     GuestOs,
 	/// Hypervisor backend (`kvm`/`hvf`) a memory snapshot needs; empty = any.
 	pub backend:      String,
 	/// CPU baseline a memory snapshot needs; empty = any.
@@ -202,11 +209,20 @@ const SETTLE: Duration = Duration::from_secs(12);
 pub struct Scheduler {
 	counters:   Mutex<HashMap<NodeId, NodeCounters>>,
 	/// Placements made here that the nodes' gossiped capacity may not show
-	/// yet: when to stop counting each, its node, vCPUs and memory (MiB).
-	holds:      Mutex<Vec<(Instant, NodeId, u32, u64)>>,
+	/// yet.
+	holds:      Mutex<Vec<Hold>>,
 	/// Prefetches asked of nodes: until when not to ask again, per build and
 	/// node.
 	prefetches: Mutex<HashMap<(String, NodeId), Instant>>,
+}
+
+/// What one recent placement counts against its node.
+#[derive(Debug)]
+struct Hold {
+	until:     Instant,
+	node:      NodeId,
+	vcpus:     u32,
+	memory_mb: u64,
 }
 
 /// Create counters for one node.
@@ -251,11 +267,11 @@ impl Scheduler {
 	fn counters_at(&self, now: Instant) -> HashMap<NodeId, NodeCounters> {
 		let mut counters = self.counters.lock().clone();
 		let mut holds = self.holds.lock();
-		holds.retain(|(until, ..)| *until > now);
-		for (_, node, vcpus, memory_mb) in holds.iter() {
-			let entry = counters.entry(*node).or_default();
-			entry.claimed_vcpus += u64::from(*vcpus);
-			entry.claimed_memory_mb += memory_mb;
+		holds.retain(|hold| hold.until > now);
+		for hold in holds.iter() {
+			let entry = counters.entry(hold.node).or_default();
+			entry.claimed_vcpus += u64::from(hold.vcpus);
+			entry.claimed_memory_mb += hold.memory_mb;
 		}
 		counters
 	}
@@ -263,10 +279,12 @@ impl Scheduler {
 	/// Counts `req`'s vCPUs and memory against `node` for [`SETTLE`]: placed
 	/// there, the sandbox is not in the node's gossiped capacity yet.
 	fn hold(&self, node: NodeId, req: &PlacementRequest) {
-		self
-			.holds
-			.lock()
-			.push((Instant::now() + SETTLE, node, req.vcpus, req.memory_mb));
+		self.holds.lock().push(Hold {
+			until: Instant::now() + SETTLE,
+			node,
+			vcpus: req.vcpus,
+			memory_mb: req.memory_mb,
+		});
 	}
 
 	/// Claims asking `node` to prefetch `build_id`: false when it was asked
@@ -291,8 +309,8 @@ impl Scheduler {
 		self.counters().get(&node).copied().unwrap_or_default()
 	}
 
-	/// Registers a create of a sandbox with `gpus` GPUs in flight on `node`;
-	/// called by the lifecycle create path.
+	/// Registers a create with `gpus` GPUs in flight on `node`; called by the
+	/// lifecycle create path.
 	pub fn begin(&self, node: NodeId, gpus: u32) -> InflightGuard<'_> {
 		let mut counters = self.counters.lock();
 		let entry = counters.entry(node).or_default();
@@ -409,7 +427,12 @@ impl Drop for InflightGuard<'_> {
 ///
 /// A GPU request needs a node with at least that many assignable GPUs
 /// (`NoCompatibleNode` otherwise) of which enough are free once this driver's
-/// in-flight GPU creates are subtracted (`NoCapacity` otherwise).
+/// in-flight GPU creates are subtracted (`NoCapacity` otherwise). A macOS
+/// guest needs a node with macOS slots (`NoCompatibleNode` otherwise), one of
+/// them free in the node's capacity (`NoCapacity` otherwise). Nodes publish a
+/// slot as used as soon as it is taken and answer `busy` when none is left.
+/// A Mac without a copy of the build also needs free disk for the copy: a
+/// macOS build is tens of GiB.
 ///
 /// When a holder of the build passes every filter, nodes that would copy
 /// more than [`LARGE_FETCH_BYTES`] of it ([`PlacementRequest::fetch`]) are
@@ -450,7 +473,13 @@ pub fn eligible<S: BuildHasher>(
 		if req.gpus > 0 && count_gpus(cap, |gpu| gpu.problem.is_empty()) < req.gpus {
 			continue;
 		}
+		if !runs_guest(cap, req.guest_os) {
+			continue;
+		}
 		compatible = true;
+		if !req.guest_os.is_linux() && cap.macos_used >= cap.macos_slots {
+			continue;
+		}
 		let counters = inflight(*id);
 		if req.gpus > 0
 			&& count_gpus(cap, GpuInfo::available).saturating_sub(counters.inflight_gpus) < req.gpus
@@ -461,7 +490,15 @@ pub fn eligible<S: BuildHasher>(
 		let mem_cap = cap.memory_mb * MEMORY_OVERCOMMIT;
 		let vcpu_after = u64::from(cap.vcpus_used) + counters.claimed_vcpus + u64::from(req.vcpus);
 		let mem_after = cap.memory_used_mb + counters.claimed_memory_mb + req.memory_mb;
-		if vcpu_after > vcpu_cap || mem_after > mem_cap || cap.disk_free_mb < MIN_FREE_DISK_MB {
+		let copy_mb = if req.guest_os.is_linux() || artifact_nodes.contains(id) {
+			0
+		} else {
+			req.fetch.for_node(*id).div_ceil(1 << 20)
+		};
+		if vcpu_after > vcpu_cap
+			|| mem_after > mem_cap
+			|| cap.disk_free_mb < MIN_FREE_DISK_MB + copy_mb
+		{
 			continue;
 		}
 		// Headroom against what the node advertises, not the overcommitted
@@ -507,13 +544,14 @@ pub fn eligible<S: BuildHasher>(
 /// Nodes to copy a build to ahead of any create, sorted by id.
 ///
 /// Ready, non-draining node members of the build's `arch` (empty = any) that
-/// are not `holders`, would copy more than [`LARGE_FETCH_BYTES`] at create
-/// time, and advertise free disk for the copy plus
-/// [`PREFETCH_DISK_MARGIN_MB`].
+/// run its `guest_os`, are not `holders`, would copy more than
+/// [`LARGE_FETCH_BYTES`] at create time, and advertise free disk for the copy
+/// plus [`PREFETCH_DISK_MARGIN_MB`].
 pub fn prefetch_targets<S: BuildHasher>(
 	members: &[(NodeId, MemberMeta)],
 	statuses: &HashMap<NodeId, NodeStatus, S>,
 	arch: &str,
+	guest_os: GuestOs,
 	holders: &[NodeId],
 	fetch: &FetchCost,
 ) -> Vec<NodeId> {
@@ -529,6 +567,7 @@ pub fn prefetch_targets<S: BuildHasher>(
 				&& !cap.draining
 				&& statuses.get(id).copied().unwrap_or_default() == NodeStatus::Ready
 				&& (arch.is_empty() || cap.arch == arch)
+				&& runs_guest(cap, guest_os)
 				&& bytes > LARGE_FETCH_BYTES
 				&& cap.disk_free_mb.saturating_sub(PREFETCH_DISK_MARGIN_MB) >= bytes.div_ceil(1 << 20)
 		})
@@ -536,6 +575,11 @@ pub fn prefetch_targets<S: BuildHasher>(
 		.collect();
 	out.sort_unstable();
 	out
+}
+
+/// Whether a node can run guests of `guest_os` at all.
+pub const fn runs_guest(cap: &NodeCapacity, guest_os: GuestOs) -> bool {
+	guest_os.is_linux() || cap.macos_slots > 0
 }
 
 /// GPUs of a node matching `filter`.
@@ -665,6 +709,46 @@ mod tests {
 			Unplaceable::NoCapacity,
 			"enough GPUs exist but one is held"
 		);
+	}
+
+	#[test]
+	fn macos_guests_need_a_node_with_a_free_slot() {
+		let linux_only = node(1, |_| {});
+		let full = node(2, |c| (c.macos_slots, c.macos_used) = (2, 2));
+		let free = node(3, |c| (c.macos_slots, c.macos_used) = (2, 1));
+		let mac = PlacementRequest { guest_os: GuestOs::Macos, ..req() };
+		let place = |members: &[(NodeId, MemberMeta)], req: &PlacementRequest| {
+			eligible(members, &HashMap::new(), req, none).map(|c| ids(&c))
+		};
+		let all = [linux_only, full, free];
+		assert_eq!(place(&all, &mac).unwrap(), [3]);
+		assert_eq!(place(&all[..1], &mac), Err(Unplaceable::NoCompatibleNode));
+		assert_eq!(place(&all[..2], &mac), Err(Unplaceable::NoCapacity));
+		assert_eq!(place(&all[1..2], &req()).unwrap(), [2], "Linux guests need no macOS slot");
+	}
+
+	#[test]
+	fn a_mac_without_room_for_the_copy_gets_no_create() {
+		let mac =
+			|id, disk_free_mb| node(id, |c| (c.macos_slots, c.disk_free_mb) = (2, disk_free_mb));
+		let holder = node(1, |c| (c.macos_slots, c.macos_used) = (2, 2));
+		let request = PlacementRequest {
+			guest_os: GuestOs::Macos,
+			artifacts: vec![ArtifactLocation {
+				node_id:      NodeId(1),
+				backend:      "hvf".into(),
+				cpu_baseline: "m4".into(),
+				has_snapshot: false,
+			}],
+			fetch: FetchCost { bytes: 60 << 30, ..FetchCost::default() },
+			..req()
+		};
+		let place = |members: &[(NodeId, MemberMeta)]| {
+			eligible(members, &HashMap::new(), &request, none).map(|c| ids(&c))
+		};
+		// Waits for the holder's slot instead of filling a disk.
+		assert_eq!(place(&[holder.clone(), mac(2, 20_000)]), Err(Unplaceable::NoCapacity));
+		assert_eq!(place(&[holder, mac(2, 20_000), mac(3, 70_000)]).unwrap(), [3]);
 	}
 
 	#[test]
@@ -987,15 +1071,16 @@ mod tests {
 		let holders = [NodeId(1)];
 		let fetch = FetchCost { bytes: 20 << 30, ..FetchCost::default() };
 		// 20 GiB + the 4 GiB margin fit node 7 exactly, not node 5.
-		assert_eq!(prefetch_targets(&members, &statuses, "aarch64", &holders, &fetch), [
-			NodeId(2),
-			NodeId(7)
-		]);
+		let targets = |guest_os: GuestOs, fetch: &FetchCost| {
+			prefetch_targets(&members, &statuses, "aarch64", guest_os, &holders, fetch)
+		};
+		assert_eq!(targets(GuestOs::Linux, &fetch), [NodeId(2), NodeId(7)]);
+		assert_eq!(targets(GuestOs::Macos, &fetch), [], "no node runs macOS guests");
 		let small = FetchCost { bytes: 8 << 30, ..FetchCost::default() };
-		assert_eq!(prefetch_targets(&members, &statuses, "aarch64", &holders, &small), []);
+		assert_eq!(targets(GuestOs::Linux, &small), []);
 		// Holding the base leaves a small overlay: no prefetch needed.
 		let stacked = FetchCost { base_holders: vec![NodeId(2)], overlay_bytes: 1 << 30, ..fetch };
-		assert_eq!(prefetch_targets(&members, &statuses, "aarch64", &holders, &stacked), [NodeId(7)]);
+		assert_eq!(targets(GuestOs::Linux, &stacked), [NodeId(7)]);
 	}
 
 	#[test]

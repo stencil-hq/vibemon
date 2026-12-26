@@ -401,6 +401,10 @@ impl SandboxManager {
 			if state.live.is_some() || state.meta.state != SandboxState::Paused {
 				return Err(ApiError::conflict(format!("sandbox {id} is not paused")));
 			}
+			// Its saved memory and machine identity are good on this Mac only.
+			if !state.meta.guest_os.is_linux() {
+				return Err(ApiError::invalid("a macOS sandbox cannot move to another node"));
+			}
 			state.meta.build_id.clone()
 		};
 		if !entry.paths.paused_resumable() {
@@ -604,6 +608,7 @@ mod tests {
 			tap:               None,
 			ended_at_ms:       None,
 			gpus:              Vec::new(),
+			guest_os:          crate::api::GuestOs::Linux,
 		}
 	}
 

@@ -29,6 +29,15 @@ pub struct ErrorBody {
 /// their filesystem.
 pub const GPU_MEMORY_SNAPSHOT: &str = "gpu_memory_snapshot";
 
+/// [`ErrorBody::code`] of a memory pause of a macOS sandbox on a node without
+/// `--macos-memory-pause` (400). The sandbox keeps running; it can pause its
+/// filesystem.
+pub const MACOS_MEMORY_PAUSE: &str = "macos_memory_pause";
+
+/// [`ErrorBody::code`] of a resume of a macOS sandbox's saved memory that macOS
+/// refused because the Mac's screen is locked (503). The paused state stays.
+pub const MACOS_SCREEN_LOCKED: &str = "macos_screen_locked";
+
 /// [`ErrorBody::code`] of a memory pause or snapshot of a sandbox whose guest
 /// runs VMs (409).
 ///
@@ -417,6 +426,24 @@ pub struct LogQuery {
 	pub search:    Option<String>,
 }
 
+/// Operating system of a guest. Records written before macOS guests existed
+/// have no such field and mean Linux.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GuestOs {
+	#[default]
+	Linux,
+	/// Runs only on nodes with macOS slots, cold-boots a clone of the build's
+	/// disk, and stays on its node: memory snapshots cannot move or fork.
+	Macos,
+}
+
+impl GuestOs {
+	pub const fn is_linux(&self) -> bool {
+		matches!(self, Self::Linux)
+	}
+}
+
 /// `POST /builds`: build a template on this node.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -464,7 +491,26 @@ pub enum BuildBase {
 	Image { image: String, registry: Option<RegistryAuth> },
 	/// Another build's rootfs (`fromTemplate`), held by `sources`.
 	#[serde(rename_all = "camelCase")]
-	Build { build_id: String, sources: Vec<NodeId> },
+	Build {
+		build_id: String,
+		sources:  Vec<NodeId>,
+		#[serde(default, skip_serializing_if = "GuestOs::is_linux")]
+		guest_os: GuestOs,
+	},
+	/// Prepared macOS image on the building node (`fromImage: macos:<name>`).
+	#[serde(rename_all = "camelCase")]
+	MacosImage { name: String },
+}
+
+impl BuildBase {
+	/// Guest OS of the base, and so of the build.
+	pub const fn guest_os(&self) -> GuestOs {
+		match self {
+			Self::Image { .. } => GuestOs::Linux,
+			Self::Build { guest_os, .. } => *guest_os,
+			Self::MacosImage { .. } => GuestOs::Macos,
+		}
+	}
 }
 
 /// Registry credentials (`fromImageRegistry`).
@@ -544,6 +590,8 @@ pub struct ArtifactInfo {
 	pub build_id:        String,
 	pub node_id:         NodeId,
 	pub arch:            String,
+	#[serde(default, skip_serializing_if = "GuestOs::is_linux")]
+	pub guest_os:        GuestOs,
 	pub backend:         String,
 	pub cpu_baseline:    String,
 	pub has_snapshot:    bool,

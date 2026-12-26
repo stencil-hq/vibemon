@@ -114,6 +114,18 @@ export function NodeDetailPage({ id }: { id: string }) {
               </>
             }
           />
+          {n.macosSlots > 0 && (
+            <Stat
+              label="macOS slots used"
+              value={
+                <>
+                  {n.macosUsed}
+                  <small>/ {n.macosSlots}</small>
+                </>
+              }
+              sub={<Meter label="macOS slot allocation" used={n.macosUsed} total={n.macosSlots} />}
+            />
+          )}
           <Stat
             label="Disk free"
             value={fmt.mib(n.diskFreeMB)}

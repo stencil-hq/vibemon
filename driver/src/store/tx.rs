@@ -52,6 +52,22 @@ impl<'s> Read<'s> {
 		self.kv.list(prefix).await?.iter().map(decode).collect()
 	}
 
+	/// [`Read::list`] without the records that do not decode (e.g. ones a newer
+	/// driver wrote), which are logged.
+	pub async fn list_readable<T: DeserializeOwned>(&self, prefix: &str) -> Result<Vec<T>> {
+		Ok(self
+			.kv
+			.list(prefix)
+			.await?
+			.iter()
+			.filter_map(|entry| {
+				decode(entry)
+					.inspect_err(|error| tracing::warn!(%error, "skipping an unreadable record"))
+					.ok()
+			})
+			.collect())
+	}
+
 	/// `(key, record)` pairs of one range page.
 	pub async fn scan<T: DeserializeOwned>(&self, range: &Range) -> Result<Vec<(String, T)>> {
 		self.kv.range(range).await?.into_iter().map(keyed).collect()

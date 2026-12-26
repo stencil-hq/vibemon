@@ -13,15 +13,17 @@ use std::{
 	io::{self, Read, Seek, SeekFrom},
 	os::unix::fs::{DirBuilderExt, PermissionsExt},
 	path::{Path, PathBuf},
+	pin::Pin,
 	process::Stdio,
-	sync::Arc,
+	sync::{Arc, OnceLock},
 	time::Duration,
 };
 
 use anyhow::{Context, anyhow, bail};
 use parking_lot::Mutex;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::{
+	net::UnixStream,
 	sync::{Semaphore, watch},
 	time::Instant,
 };
@@ -29,12 +31,27 @@ use tokio::{
 use self::argv::{VmSockets, vmm_argv};
 pub use self::control::{ControlClient, VmmError};
 use crate::{
+	api::GuestInit,
+	envd::EnvdClient,
 	gc4::{AgentClient, AgentStream, ConnectError},
+	macos::{GuestFiles, MacosSlot},
 	net::{NetLease, NetManager},
 };
 
+/// How long a VMM gets to stop its guest and exit after `quit`, before SIGKILL.
+const STOP_GRACE: Duration = Duration::from_secs(5);
+/// How long adoption waits for a VMM still writing a snapshot the previous node
+/// process asked for.
+const ADOPT_BUDGET: Duration = Duration::from_mins(10);
+
+/// The VMM of a macOS guest exited because the framework refused to restore the
+/// saved state: macOS hands out its key only while the screen is unlocked.
+#[derive(Debug, thiserror::Error)]
+#[error("macOS refused to restore the saved guest; the Mac's screen has to be unlocked")]
+pub struct RestoreRefused;
+
 /// How the VM boots.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum Boot {
 	/// Direct kernel boot.
 	Cold { kernel: PathBuf, initrd: Option<PathBuf>, cmdline: String },
@@ -45,6 +62,20 @@ pub enum Boot {
 	/// an HTTP page source (`--restore` + `--remote-page-url`, Linux only):
 	/// only the snapshot's state file must be local.
 	RemotePages { snapshot: PathBuf, pages: RemotePages },
+	/// macOS guest (`--macos-guest`, macOS hosts only). It takes no
+	/// [`VmSpec::disk`] or GPU.
+	Macos(MacosBoot),
+}
+
+/// Start of a macOS guest.
+#[derive(Clone, Debug)]
+pub struct MacosBoot {
+	/// The guest's own files.
+	pub files:   GuestFiles,
+	/// Saved state to resume instead of booting.
+	pub restore: Option<PathBuf>,
+	/// Held until the VMM process is gone.
+	pub slot:    MacosSlot,
 }
 
 /// HTTP page source of a [`Boot::RemotePages`] restore: `GET <url>/<page>`
@@ -219,8 +250,10 @@ impl std::fmt::Debug for VmRuntime {
 #[derive(Debug)]
 pub struct BuildNet {
 	/// Pass as [`VmSpec::net`].
-	pub net: VmNet,
-	lease:   NetLease,
+	pub net:        VmNet,
+	/// Pass as [`VmSpec::extra_args`].
+	pub extra_args: Vec<String>,
+	lease:          NetLease,
 }
 
 impl BuildNet {
@@ -297,6 +330,29 @@ fn signal(pid: u32, sig: libc::c_int) {
 	}
 }
 
+/// Whether the VMM log, from byte `from` on, says macOS refused a restore.
+fn restore_refused(vmm_log: &Path, from: u64) -> bool {
+	let mut text = String::new();
+	let read = fs::File::open(vmm_log).and_then(|mut file| {
+		file.seek(SeekFrom::Start(from))?;
+		file.read_to_string(&mut text)
+	});
+	read.is_ok()
+		&& text.contains("restoring the macOS guest failed")
+		&& text.contains("permission denied")
+}
+
+/// The process serving the control socket at `api_sock`, which is that
+/// instance's VMM, booted or still booting; `None` when nothing listens.
+async fn listener_pid(api_sock: &Path) -> Option<u32> {
+	let stream = UnixStream::connect(api_sock).await.ok()?;
+	// The peer is certain once it has written (the banner of a booted VMM).
+	let _ = tokio::time::timeout(Duration::from_millis(100), stream.readable()).await;
+	let pid = u32::try_from(stream.peer_cred().ok()?.pid()?).ok()?;
+	// 0 would signal our own process group.
+	(pid != 0).then_some(pid)
+}
+
 /// SIGKILLs a spawned VMM on drop unless disarmed: a launch abandoned by its
 /// caller (a cancelled build drops the future) leaves no [`Vm`] to stop it.
 struct KillOnDrop(Option<u32>);
@@ -333,11 +389,15 @@ impl VmRuntime {
 		self.inner.config.run_dir.join(name)
 	}
 
-	/// Allocates networking for a template-build VM (unrestricted egress).
-	pub async fn build_network(&self, name: &str) -> anyhow::Result<BuildNet> {
+	/// Allocates networking for a template-build VM: unrestricted egress on a
+	/// TAP, all but the always-denied ranges on user-mode NAT. `dir` is the
+	/// build's directory.
+	pub async fn build_network(&self, name: &str, dir: &Path) -> anyhow::Result<BuildNet> {
 		validate_name(name)?;
-		let lease = self.inner.config.net.acquire_unfiltered().await?;
-		Ok(BuildNet { net: lease.vm_net(), lease })
+		let net = &self.inner.config.net;
+		let extra_args = net.build_filter(&dir.join("net-policy.json"))?;
+		let lease = net.acquire_unfiltered().await?;
+		Ok(BuildNet { net: lease.vm_net(), extra_args, lease })
 	}
 
 	/// Spawns `vmon vmm` for `spec` and waits until both the control socket
@@ -345,6 +405,10 @@ impl VmRuntime {
 	/// error carries the console and VMM log tails.
 	pub async fn launch(&self, spec: VmSpec) -> anyhow::Result<Vm> {
 		validate_name(&spec.name)?;
+		let macos_slot = match &spec.boot {
+			Boot::Macos(boot) => Some(boot.slot.clone()),
+			_ => None,
+		};
 		let _permit = self
 			.inner
 			.boot
@@ -396,6 +460,10 @@ impl VmRuntime {
 			.create(true)
 			.append(true)
 			.open(&vmm_log_path)?;
+		// The log is appended across launches: only this one's part counts.
+		let vmm_log_from = vmm_log.metadata()?.len();
+		let macos = macos_slot.is_some();
+		let restores = matches!(&spec.boot, Boot::Macos(boot) if boot.restore.is_some());
 		let started = Instant::now();
 		let mut command = tokio::process::Command::new(&self.inner.config.vmon_bin);
 		if let Boot::RemotePages { pages, .. } = &spec.boot {
@@ -419,6 +487,7 @@ impl VmRuntime {
 		let status_dir = run_dir.clone();
 		tokio::spawn(async move {
 			let status = child.wait().await;
+			drop(macos_slot);
 			let exit =
 				VmExit { code: status.ok().and_then(|s| s.code()), reason: read_status(&status_dir) };
 			let _ = exit_tx.send(Some(exit));
@@ -426,9 +495,9 @@ impl VmRuntime {
 		let mut abandoned = KillOnDrop(Some(pid));
 		let control = ControlClient::new(api_sock);
 		let ready = wait_ready(&control, &agent_sock, &exit_rx, spec.ready_timeout).await;
-		abandoned.0 = None;
 		match ready {
 			Ok(agent) => {
+				abandoned.0 = None;
 				tracing::debug!(vm = %spec.name, pid, elapsed_ms = started.elapsed().as_millis() as u64, "vm ready");
 				Ok(Vm::new(
 					spec.name,
@@ -442,10 +511,26 @@ impl VmRuntime {
 				))
 			},
 			Err(error) => {
-				signal(pid, libc::SIGKILL);
 				let mut exit_rx = exit_rx;
-				let _ = tokio::time::timeout(Duration::from_secs(5), exit_rx.wait_for(Option::is_some))
-					.await;
+				// A macOS VMM that got as far as serving stops its guest itself
+				// (see [`Vm::stop_macos`]).
+				if macos
+					&& exit_rx.borrow().is_none()
+					&& control.call("quit", json!({}), STOP_GRACE).await.is_ok()
+				{
+					let _ = tokio::time::timeout(STOP_GRACE, exit_rx.wait_for(Option::is_some)).await;
+				}
+				if exit_rx.borrow().is_none() {
+					signal(pid, libc::SIGKILL);
+					let _ =
+						tokio::time::timeout(Duration::from_secs(5), exit_rx.wait_for(Option::is_some))
+							.await;
+				}
+				abandoned.0 = None;
+				if restores && restore_refused(&vmm_log_path, vmm_log_from) {
+					tracing::warn!(vm = %spec.name, "macOS refused to restore the saved guest");
+					return Err(RestoreRefused.into());
+				}
 				let console = log_tail(&spec.console_log, 20);
 				let vmm = log_tail(&vmm_log_path, 10);
 				Err(error.context(format!(
@@ -457,16 +542,37 @@ impl VmRuntime {
 	}
 
 	/// Re-attaches to a live VMM left by a previous node process (restart
-	/// recovery): verifies the pid, pings the control socket, and reconnects
-	/// the agent with a fresh epoch.
-	pub async fn adopt(&self, name: &str, pid: u32, console_log: PathBuf) -> anyhow::Result<Vm> {
+	/// recovery): verifies that `pid` still serves the control socket, resumes
+	/// the guest, and reconnects the agent with a fresh epoch. `macos_slot` is
+	/// held until it is gone.
+	pub async fn adopt(
+		&self,
+		name: &str,
+		pid: u32,
+		console_log: PathBuf,
+		macos_slot: Option<MacosSlot>,
+	) -> anyhow::Result<Vm> {
 		validate_name(name)?;
-		if !pid_alive(pid) {
+		let run_dir = self.instance_dir(name);
+		let api_sock = run_dir.join("api.sock");
+		// The recorded PID is ours only while it serves this instance's socket:
+		// after a host reboot it may be any process's.
+		if listener_pid(&api_sock).await != Some(pid) {
 			bail!("vmm pid {pid} is gone");
 		}
-		let run_dir = self.instance_dir(name);
-		let control = ControlClient::new(run_dir.join("api.sock"));
-		control.ping().await?;
+		let control = ControlClient::new(api_sock);
+		// A node that died mid-pause or mid-snapshot left the vCPUs paused, and
+		// the agent of a paused guest never answers: resume (idempotent). A VMM
+		// still writing the snapshot answers `busy` until it is done.
+		let deadline = Instant::now() + ADOPT_BUDGET;
+		while let Err(error) = control
+			.call("resume", json!({}), deadline.saturating_duration_since(Instant::now()))
+			.await
+		{
+			if !VmmError::has_code(&error, "busy") || Instant::now() >= deadline {
+				return Err(error);
+			}
+		}
 		let agent_sock = run_dir.join("agent.sock");
 		let agent = AgentClient::connect(&agent_sock, Duration::from_secs(10)).await?;
 		let (exit_tx, exit_rx) = watch::channel(None);
@@ -475,9 +581,38 @@ impl VmRuntime {
 			while pid_alive(pid) {
 				tokio::time::sleep(Duration::from_millis(500)).await;
 			}
+			drop(macos_slot);
 			let _ = exit_tx.send(Some(VmExit { code: None, reason: read_status(&status_dir) }));
 		});
 		Ok(Vm::new(name.to_owned(), pid, run_dir, control, agent, agent_sock, exit_rx, console_log))
+	}
+
+	/// Ends the VMM of instance `name` that a previous node process left
+	/// running, if one still serves its control socket, and returns once it no
+	/// longer does.
+	pub async fn end_orphan(&self, name: &str) {
+		let api_sock = self.instance_dir(name).join("api.sock");
+		let Some(pid) = listener_pid(&api_sock).await else {
+			return;
+		};
+		let gone = async || {
+			while listener_pid(&api_sock).await == Some(pid) {
+				tokio::time::sleep(Duration::from_millis(50)).await;
+			}
+		};
+		// A booted VMM stops its guest on `quit`; one still booting does not
+		// serve it in time.
+		let quit = async {
+			ControlClient::new(api_sock.clone()).quit().await?;
+			gone().await;
+			anyhow::Ok(())
+		};
+		let quit = tokio::time::timeout(STOP_GRACE, quit).await;
+		if !matches!(quit, Ok(Ok(()))) && listener_pid(&api_sock).await == Some(pid) {
+			signal(pid, libc::SIGKILL);
+			gone().await;
+		}
+		tracing::info!(vm = name, pid, "ended the VM of a previous node process");
 	}
 }
 
@@ -517,6 +652,10 @@ struct VmInner {
 	run_dir:     PathBuf,
 	control:     ControlClient,
 	agent:       Mutex<AgentClient>,
+	/// Held while a dropped agent connection is replaced.
+	replacing:   tokio::sync::Mutex<()>,
+	/// Sent over a replacement before it is used ([`Vm::init_on_reconnect`]).
+	init:        OnceLock<GuestInit>,
 	agent_sock:  PathBuf,
 	exit:        watch::Receiver<Option<VmExit>>,
 	console_log: PathBuf,
@@ -525,7 +664,10 @@ struct VmInner {
 /// Handle to one running VMM. Cheap to clone; dropping it does not stop the VM.
 #[derive(Clone)]
 pub struct Vm {
-	inner: Arc<VmInner>,
+	inner:       Arc<VmInner>,
+	/// Set on the handle `/init` goes through: the replacement connection that
+	/// no other handle sees yet.
+	unpublished: Option<AgentClient>,
 }
 
 impl std::fmt::Debug for Vm {
@@ -549,16 +691,19 @@ impl Vm {
 		console_log: PathBuf,
 	) -> Self {
 		Self {
-			inner: Arc::new(VmInner {
+			inner:       Arc::new(VmInner {
 				name,
 				pid,
 				run_dir,
 				control,
 				agent: Mutex::new(agent),
+				replacing: tokio::sync::Mutex::default(),
+				init: OnceLock::new(),
 				agent_sock,
 				exit,
 				console_log,
 			}),
+			unpublished: None,
 		}
 	}
 
@@ -594,18 +739,50 @@ impl Vm {
 
 	/// The current GC4 connection, reconnecting (new epoch) if it dropped.
 	pub async fn agent_connected(&self) -> anyhow::Result<AgentClient> {
+		if let Some(agent) = &self.unpublished {
+			return Ok(agent.clone());
+		}
 		let current = self.agent();
 		if !current.is_closed() {
 			return Ok(current);
 		}
-		self.reconnect_agent().await
-	}
-
-	/// Replaces the GC4 connection with a fresh one (new epoch).
-	pub async fn reconnect_agent(&self) -> anyhow::Result<AgentClient> {
+		let _replacing = self.inner.replacing.lock().await;
+		// Another caller may have replaced it while this one waited.
+		let current = self.agent();
+		if !current.is_closed() {
+			return Ok(current);
+		}
 		let agent = AgentClient::connect(&self.inner.agent_sock, Duration::from_secs(10)).await?;
+		if let Some(init) = self.inner.init.get() {
+			self.init_over(agent.clone(), init).await?;
+		}
 		*self.inner.agent.lock() = agent.clone();
 		Ok(agent)
+	}
+
+	/// Sends envd `/init` over `agent`. Boxed: it tunnels through
+	/// [`Self::agent_connected`].
+	fn init_over<'a>(
+		&self,
+		agent: AgentClient,
+		init: &'a GuestInit,
+	) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+		let vm = Self { inner: Arc::clone(&self.inner), unpublished: Some(agent) };
+		Box::pin(async move {
+			EnvdClient::with_token(vm, &init.envd_access_token)
+				.init(init)
+				.await
+				.context("sending /init over a new agent connection")?;
+			Ok(())
+		})
+	}
+
+	/// Makes every later replacement of the agent connection send `init` before
+	/// anything else uses it, and fail if that fails. For macOS guests, which
+	/// outlive their agent (guest reboot, agent restart); the new agent has
+	/// nothing an earlier `/init` gave.
+	pub fn init_on_reconnect(&self, init: GuestInit) {
+		let _ = self.inner.init.set(init);
 	}
 
 	/// Whether the VMM process has exited.
@@ -682,11 +859,35 @@ impl Vm {
 		self.terminate();
 		self.wait().await
 	}
+
+	/// Ends a macOS VM. The VMM stops its guest before it exits, so that Apple's
+	/// VM process, which holds the guest, is gone once the VMM is reaped and its
+	/// slot free. SIGKILL if that takes longer than a few seconds.
+	pub async fn stop_macos(&self) -> VmExit {
+		match tokio::time::timeout(STOP_GRACE, self.shutdown(STOP_GRACE)).await {
+			Ok(exit) => exit,
+			Err(_) => self.kill().await,
+		}
+	}
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// Only what this launch logged counts: the file is appended across them.
+	#[test]
+	fn a_refused_restore_is_read_from_this_launchs_log() {
+		let dir = tempfile::tempdir().unwrap();
+		let log = dir.path().join("console.vmm.log");
+		let refused = "vmon: error: restoring the macOS guest failed: The virtual machine failed to \
+		               restore with error \"permission denied\" (VZErrorDomain 12)\n";
+		fs::write(&log, refused).unwrap();
+		assert!(restore_refused(&log, 0));
+		let earlier = refused.len() as u64;
+		fs::write(&log, format!("{refused}vmon: error: starting the macOS guest failed\n")).unwrap();
+		assert!(!restore_refused(&log, earlier));
+	}
 
 	#[test]
 	fn names_are_restricted_to_short_path_safe_tokens() {

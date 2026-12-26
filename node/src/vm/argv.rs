@@ -3,12 +3,54 @@
 
 use std::{ffi::OsString, path::Path};
 
-use super::{Boot, Disk, FsShare, VmGpu, VmNet, VmSpec, VmmIsolation};
+use super::{Boot, Disk, FsShare, MacosBoot, VmGpu, VmNet, VmSpec, VmmIsolation};
 
 /// Socket paths of one VM instance.
 pub(super) struct VmSockets<'a> {
 	pub api:   &'a Path,
 	pub agent: &'a Path,
+}
+
+/// `--volume` value sharing `dir` under `tag`.
+fn volume(tag: &str, dir: &Path, read_only: bool) -> OsString {
+	let mut value = OsString::from(format!("{tag}:"));
+	value.push(dir);
+	if read_only {
+		value.push(":ro");
+	}
+	value
+}
+
+/// Arguments of a macOS guest. Its network is always the user-mode NAT.
+fn macos_argv(spec: &VmSpec, guest: &MacosBoot, sockets: &VmSockets<'_>) -> Vec<OsString> {
+	let mut args: Vec<OsString> = vec!["--macos-guest".into()];
+	let mut flag = |name: &str, value: OsString| args.extend([name.into(), value]);
+	flag("--cpus", spec.vcpus.to_string().into());
+	flag("--mem", spec.memory_mb.to_string().into());
+	flag("--disk", guest.files.disk.clone().into());
+	flag("--aux", guest.files.aux.clone().into());
+	flag("--identity", guest.files.identity.clone().into());
+	flag("--api-sock", sockets.api.into());
+	flag("--agent-sock", sockets.agent.into());
+	if let Some(root) = &spec.snapshot_root {
+		flag("--snapshot-root", root.into());
+	}
+	for share in &spec.shares {
+		let (tag, dir, read_only) = match share {
+			FsShare::ReadOnly { tag, dir } => (tag, dir, true),
+			FsShare::Volume { tag, dir, read_only } => (tag, dir, *read_only),
+		};
+		flag("--volume", volume(tag, dir, read_only));
+	}
+	if let Some(state) = &guest.restore {
+		flag("--restore", state.into());
+	}
+	if let Some(timeout) = spec.timeout {
+		flag("--timeout-secs", timeout.as_secs().clamp(1, 86_400).to_string().into());
+	}
+	flag("--log-format", "json".into());
+	args.extend(spec.extra_args.iter().map(OsString::from));
+	args
 }
 
 /// Builds the arguments that follow `vmon vmm`.
@@ -41,6 +83,7 @@ pub(super) fn vmm_argv(
 			flag("--restore", Some(snapshot.into()));
 			flag("--remote-page-url", Some(pages.url.clone().into()));
 		},
+		Boot::Macos(guest) => return macos_argv(spec, guest, sockets),
 	}
 	match &spec.disk {
 		Some(Disk::Direct { path, read_only }) => {
@@ -76,12 +119,7 @@ pub(super) fn vmm_argv(
 				flag("--fs-dir", Some(dir.into()));
 			},
 			FsShare::Volume { tag, dir, read_only } => {
-				let mut value = OsString::from(format!("{tag}:"));
-				value.push(dir);
-				if *read_only {
-					value.push(":ro");
-				}
-				flag("--volume", Some(value));
+				flag("--volume", Some(volume(tag, dir, *read_only)));
 			},
 		}
 	}

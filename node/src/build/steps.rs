@@ -4,20 +4,36 @@
 //! implements each step with upstream semantics. Rendering is pure so it is
 //! unit-tested on the host; the pipeline runs the scripts through GC4 `exec`.
 
-use std::{collections::BTreeMap, fmt::Write as _};
+use std::{borrow::Cow, collections::BTreeMap, fmt::Write as _};
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::api::BuildStep;
+use crate::api::{BuildStep, GuestOs};
 
-/// Directory (in the steps VM) where the file-context share is mounted.
-pub const CONTEXT_MOUNT: &str = "/run/vmon-context";
+/// Directory (in the steps VM) where the file-context share is mounted. A
+/// macOS guest's root directory is read-only.
+pub const fn context_mount(guest_os: GuestOs) -> &'static str {
+	match guest_os {
+		GuestOs::Linux => "/run/vmon-context",
+		GuestOs::Macos => "/var/run/vmon-context",
+	}
+}
+
 /// Admin-group record written by provisioning (sourced by user scripts).
 const DISTRO_ENV: &str = "/usr/local/share/e2b/distro.env";
 /// Directories upstream appends to an existing `PATH` for RUN steps.
 const PATH_SUFFIX: &str = ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// The same for macOS guests, where Homebrew comes first.
+const MACOS_DEFAULT_PATH: &str =
+	"/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+/// Where Homebrew installs, which a macOS login shell would search last.
+const MACOS_BREW_PATH: &str = "/opt/homebrew/bin:/opt/homebrew/sbin";
+/// Copies the entries of a source directory into the existing directory
+/// `$dest` on macOS. Copying the directory itself would give `$dest` its owner
+/// and mode, such as those of `/tmp`.
+const MACOS_COPY_ENTRIES: &str = r#"(cd "$src" && D=$dest find . -mindepth 1 -maxdepth 1 -exec sh -c 'cp -R -P -p "$@" "$D/"' sh {} +)"#;
 
 /// Mutable build state carried across layers (and stored with cached layers).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +49,8 @@ pub struct BuildContext {
 	pub boot_init: String,
 	/// Whether `/bin/bash` exists (RUN uses `bash -l -c`, else `sh -c`).
 	pub has_bash:  bool,
+	#[serde(default)]
+	pub guest_os:  GuestOs,
 }
 
 impl BuildContext {
@@ -45,6 +63,23 @@ impl BuildContext {
 			env:       meta.info.env.clone(),
 			boot_init: meta.boot_init.clone(),
 			has_bash:  true,
+			guest_os:  meta.info.guest_os,
+		}
+	}
+
+	/// Ready command `cmd` for this guest.
+	pub fn ready_cmd<'a>(&self, cmd: &'a str) -> Cow<'a, str> {
+		match self.guest_os {
+			GuestOs::Linux => cmd.into(),
+			GuestOs::Macos => macos_ready_cmd(cmd),
+		}
+	}
+
+	/// Guest script for `USER name [true]`.
+	pub fn user_script(&self, name: &str, sudo: bool) -> String {
+		match self.guest_os {
+			GuestOs::Linux => user_script(name, sudo),
+			GuestOs::Macos => macos_user_script(name, sudo),
 		}
 	}
 
@@ -52,9 +87,11 @@ impl BuildContext {
 	/// rule.
 	pub fn command_env(&self) -> BTreeMap<String, String> {
 		let mut env = self.env.clone();
-		let path = match env.get("PATH") {
-			Some(path) if !path.is_empty() => format!("{path}{PATH_SUFFIX}"),
-			_ => DEFAULT_PATH.to_owned(),
+		let path = match (env.get("PATH"), self.guest_os) {
+			(Some(path), GuestOs::Linux) if !path.is_empty() => format!("{path}{PATH_SUFFIX}"),
+			(Some(path), GuestOs::Macos) if !path.is_empty() => format!("{path}:{MACOS_DEFAULT_PATH}"),
+			(_, GuestOs::Linux) => DEFAULT_PATH.to_owned(),
+			(_, GuestOs::Macos) => MACOS_DEFAULT_PATH.to_owned(),
 		};
 		env.insert("PATH".to_owned(), path);
 		env
@@ -63,6 +100,19 @@ impl BuildContext {
 	/// argv running `script` through the template shell, starting in the
 	/// workdir (or `$HOME` when none is set).
 	pub fn shell_argv(&self, script: &str) -> Vec<String> {
+		let script = match self.guest_os {
+			GuestOs::Linux => script.to_owned(),
+			// macOS's `/etc/profile` runs `path_helper`, which moves the system
+			// directories ahead of what the shell inherited: put `ENV PATH` and
+			// Homebrew back in front of them.
+			GuestOs::Macos => {
+				let first = match self.env.get("PATH") {
+					Some(path) if !path.is_empty() => format!("{path}:{MACOS_BREW_PATH}"),
+					_ => MACOS_BREW_PATH.to_owned(),
+				};
+				format!("PATH={}:$PATH\n{script}", sh_quote(&first))
+			},
+		};
 		let shell = if self.has_bash {
 			"/bin/bash -l -c"
 		} else {
@@ -72,12 +122,7 @@ impl BuildContext {
 			Some(dir) => format!("cd {} || exit 1", sh_quote(dir)),
 			None => "cd \"$HOME\" 2>/dev/null || cd /".to_owned(),
 		};
-		vec![
-			"/bin/sh".to_owned(),
-			"-c".to_owned(),
-			format!("{cd}; exec {shell} \"$0\""),
-			script.to_owned(),
-		]
+		vec!["/bin/sh".to_owned(), "-c".to_owned(), format!("{cd}; exec {shell} \"$0\""), script]
 	}
 }
 
@@ -203,13 +248,37 @@ impl CopySpec {
 		}
 	}
 
+	/// Shell word for the owner of copied entries on macOS, where accounts have
+	/// no group of their own name: without a group, the account's primary one.
+	fn macos_owner(&self, current_user: &str) -> String {
+		match &self.owner {
+			Some(owner) if owner.contains(':') => sh_quote(owner),
+			owner => {
+				let user = sh_quote(owner.as_deref().unwrap_or(current_user));
+				format!("{user}:\"$(id -gn {user})\"")
+			},
+		}
+	}
+
 	/// Guest script (run as root) copying `<context>/<hash>/<source>` to the
 	/// destination with owner/mode applied to every copied entry only.
 	pub fn script(&self, files_hash: &str, ctx: &BuildContext) -> String {
+		let mount = context_mount(ctx.guest_os);
 		let source = if self.source.is_empty() {
-			format!("{CONTEXT_MOUNT}/{files_hash}")
+			format!("{mount}/{files_hash}")
 		} else {
-			format!("{CONTEXT_MOUNT}/{files_hash}/{}", self.source)
+			format!("{mount}/{files_hash}/{}", self.source)
+		};
+		// The account's home, a file's octal mode, and the owner to set.
+		let (home, stat, owner) = match ctx.guest_os {
+			GuestOs::Linux => (
+				r#"h=$(awk -F: -v u="$1" '$1==u {print $6}' /etc/passwd); echo "${h:-/root}";"#,
+				"stat -c %a",
+				sh_quote(&self.chown_spec(&ctx.user)),
+			),
+			GuestOs::Macos => {
+				(r#"id -P "$1" | cut -d: -f9;"#, "stat -f %Mp%Lp", self.macos_owner(&ctx.user))
+			},
 		};
 		let dest = match (&ctx.workdir, self.dest.starts_with('/')) {
 			(_, true) => sh_quote(&self.dest),
@@ -221,9 +290,20 @@ impl CopySpec {
 			},
 		};
 		let mode = self.mode.map(|m| format!("{m:o}")).unwrap_or_default();
+		let copy_tree = r#"cp -R -P -p "$src/." "$dest/""#;
+		// Whether a file is copied into `dest` rather than to it. On Linux a
+		// link to a directory is replaced, as upstream does; macOS has `/tmp`,
+		// `/etc` and `/var` as such links, on a read-only volume.
+		let (copy_tree, into_dir) = match ctx.guest_os {
+			GuestOs::Linux => (copy_tree.to_owned(), r#"[ -d "$dest" ] && [ ! -L "$dest" ]"#),
+			GuestOs::Macos => (
+				format!("if [ \"$created\" = 1 ]; then {copy_tree}; else {MACOS_COPY_ENTRIES}; fi"),
+				r#"[ -d "$dest" ]"#,
+			),
+		};
 		format!(
 			r#"set -eu
-user_home() {{ h=$(awk -F: -v u="$1" '$1==u {{print $6}}' /etc/passwd); echo "${{h:-/root}}"; }}
+user_home() {{ {home} }}
 src={src}
 dest={dest}
 O={owner}
@@ -237,28 +317,27 @@ if [ -d "$src" ] && [ ! -L "$src" ]; then
 	created=0
 	[ -e "$dest" ] || created=1
 	mkdir -p "$dest"
-	cp -R -P -p "$src/." "$dest/"
+	{copy_tree}
 	D=$dest
 	export D
 	cd "$src"
-	find . -mindepth 1 -exec sh -c 'for p; do t="$D/${{p#./}}"; [ -L "$p" ] || m=${{M:-$(stat -c %a "$p")}}; chown -h "$O" "$t"; [ -L "$t" ] || chmod "$m" "$t"; done' sh {{}} +
+	find . -mindepth 1 -exec sh -c 'for p; do t="$D/${{p#./}}"; [ -L "$p" ] || m=${{M:-$({stat} "$p")}}; chown -h "$O" "$t"; [ -L "$t" ] || chmod "$m" "$t"; done' sh {{}} +
 	if [ "$created" = 1 ]; then chown -h "$O" "$dest"; fi
 else
 	case "$dest" in
 	*/) target="$dest$(basename "$src")" ;;
-	*) if [ -d "$dest" ] && [ ! -L "$dest" ]; then target="$dest/$(basename "$src")"; else target="$dest"; fi ;;
+	*) if {into_dir}; then target="$dest/$(basename "$src")"; else target="$dest"; fi ;;
 	esac
 	mkdir -p "$(dirname "$target")"
 	rm -f "$target"
 	cp -P -p "$src" "$target"
-	[ -L "$src" ] || m=${{M:-$(stat -c %a "$src")}}
+	[ -L "$src" ] || m=${{M:-$({stat} "$src")}}
 	chown -h "$O" "$target"
 	# chown clears setuid/setgid, so the mode is (re)applied afterwards.
 	[ -L "$target" ] || chmod "$m" "$target"
 fi
 "#,
 			src = sh_quote(&source),
-			owner = sh_quote(&self.chown_spec(&ctx.user)),
 			mode = sh_quote(&mode),
 		)
 	}
@@ -374,6 +453,45 @@ if ! grep -q "^$u ALL=(ALL:ALL) NOPASSWD: ALL" /etc/sudoers; then
 	echo "$u ALL=(ALL:ALL) NOPASSWD: ALL" >>/etc/sudoers
 fi
 "#
+		);
+	}
+	script
+}
+
+/// The E2B SDKs' `wait_for_port` asks Linux's `ss` whether anything listens on
+/// a port. macOS has no `ss`: the same question for its `netstat`.
+fn macos_ready_cmd(cmd: &str) -> Cow<'_, str> {
+	let Some((before, rest)) = cmd.split_once("ss -Htuln sport = :") else {
+		return cmd.into();
+	};
+	let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+	let (port, after) = rest.split_at(digits);
+	format!(
+		"{before}netstat -an | awk '$4 ~ /[.]{port}$/ && ($6 == \"LISTEN\" || $1 ~ /^udp/)'{after}"
+	)
+	.into()
+}
+
+/// [`user_script`] for macOS guests: accounts come from Directory Services.
+fn macos_user_script(name: &str, sudo: bool) -> String {
+	let mut script = format!(
+		r#"set -eu
+u={name}
+if ! id -u "$u" >/dev/null 2>&1; then
+	sysadminctl -addUser "$u" -home "/Users/$u" -shell /bin/zsh 2>&1
+	id -u "$u" >/dev/null
+	createhomedir -c -u "$u" >/dev/null
+fi
+"#,
+		name = sh_quote(name)
+	);
+	if sudo {
+		// Named by uid: sudo skips files whose name has a dot.
+		script.push_str(
+			r#"f=/etc/sudoers.d/vmon-$(id -u "$u")
+printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$u" >"$f"
+chmod 0440 "$f"
+"#,
 		);
 	}
 	script
@@ -562,6 +680,97 @@ mod tests {
 		assert_eq!(argv[3], "echo $0");
 		let ctx = BuildContext::default();
 		assert!(ctx.shell_argv("x")[2].ends_with("exec /bin/sh -c \"$0\""));
+	}
+
+	/// Runs the macOS script of `COPY [source, dest, user, 700]` on this host,
+	/// whose `cp`, `find` and `chown` take the same arguments.
+	fn run_macos_copy(context: &std::path::Path, source: &str, dest: &std::path::Path) {
+		let user = std::process::Command::new("id")
+			.arg("-un")
+			.output()
+			.unwrap();
+		let user = String::from_utf8(user.stdout).unwrap().trim().to_owned();
+		let ctx = BuildContext { user, guest_os: GuestOs::Macos, ..BuildContext::default() };
+		let script = CopySpec::parse(&sv(&[source, dest.to_str().unwrap(), "", "700"]))
+			.unwrap()
+			.script("h", &ctx)
+			.replace(context_mount(GuestOs::Macos), context.to_str().unwrap());
+		let status = std::process::Command::new("sh")
+			.arg("-c")
+			.arg(&script)
+			.status()
+			.unwrap();
+		assert!(status.success(), "{script}");
+	}
+
+	#[test]
+	fn macos_copy_into_a_linked_directory_keeps_the_link_and_the_directory() {
+		use std::os::unix::fs::PermissionsExt;
+		let dir = tempfile::tempdir().unwrap();
+		let context = dir.path().join("context");
+		std::fs::create_dir_all(context.join("h/app/sub")).unwrap();
+		std::fs::write(context.join("h/run.sh"), "run").unwrap();
+		std::fs::write(context.join("h/app/sub/data"), "data").unwrap();
+		// Like macOS's `/tmp`, a link to a sticky directory.
+		let (real, link) = (dir.path().join("private"), dir.path().join("tmp"));
+		std::fs::create_dir(&real).unwrap();
+		std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o1777)).unwrap();
+		std::os::unix::fs::symlink(&real, &link).unwrap();
+
+		run_macos_copy(&context, "run.sh", &link);
+		run_macos_copy(&context, "app", &link);
+		assert!(link.is_symlink(), "the link was replaced");
+		assert_eq!(std::fs::read(real.join("run.sh")).unwrap(), b"run");
+		assert_eq!(std::fs::read(real.join("sub/data")).unwrap(), b"data");
+		let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode();
+		assert_eq!(mode(&real) & 0o7777, 0o1777, "the directory copied into is not a copy");
+		assert_eq!(mode(&real.join("sub")) & 0o7777, 0o700);
+
+		let new = dir.path().join("new");
+		run_macos_copy(&context, "app", &new);
+		assert_eq!(std::fs::read(new.join("sub/data")).unwrap(), b"data");
+	}
+
+	#[test]
+	fn macos_commands_keep_env_path_and_homebrew_first_in_a_login_shell() {
+		let mut ctx =
+			BuildContext { guest_os: GuestOs::Macos, has_bash: true, ..BuildContext::default() };
+		ctx.env.insert("PATH".into(), "/my/bin".into());
+		let script = ctx.shell_argv("echo \"$PATH\"").pop().unwrap();
+		// The order a login shell leaves: `path_helper` put the system first.
+		let output = std::process::Command::new("sh")
+			.arg("-c")
+			.arg(script)
+			.env("PATH", "/usr/bin:/bin:/opt/homebrew/bin")
+			.output()
+			.unwrap();
+		assert_eq!(
+			String::from_utf8(output.stdout).unwrap().trim(),
+			"/my/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/opt/homebrew/bin"
+		);
+	}
+
+	#[test]
+	fn wait_for_port_works_with_macos_netstat() {
+		// `netstat -an` as macOS prints it.
+		let table = "Proto Recv-Q Send-Q  Local Address  Foreign Address  (state)\ntcp4  0  0  \
+		             *.8000  *.*  LISTEN\ntcp4  0  0  10.0.2.15.9000  1.2.3.4.443  \
+		             ESTABLISHED\nudp4  0  0  *.5353  *.*\n";
+		let ready = |port: u16| {
+			// What the SDK sends for `wait_for_port(port)`.
+			let cmd =
+				macos_ready_cmd(&format!("[ -n \"$(ss -Htuln sport = :{port})\" ]")).into_owned();
+			std::process::Command::new("sh")
+				.arg("-c")
+				.arg(format!("netstat() {{ printf '%s' \"$TABLE\"; }}\n{cmd}"))
+				.env("TABLE", table)
+				.status()
+				.unwrap()
+				.success()
+		};
+		assert!(ready(8000) && ready(5353));
+		assert!(!ready(800) && !ready(9000), "a longer port and a connection do not count");
+		assert_eq!(macos_ready_cmd("curl -f localhost"), "curl -f localhost");
 	}
 
 	#[test]

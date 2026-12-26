@@ -27,6 +27,7 @@ use vmon_cluster::NodeId;
 use super::{BuildConfig, Builder, Sources};
 use crate::{
 	api::{ArtifactInfo, BuildBase, BuildState, BuildStep, GuestInit, StartBuild, TemplateVersion},
+	egress::{Egress, EgressConfig, policy::DEFAULT_NAMESERVER},
 	envd::{ENVD_PORT, EnvdClient},
 	gc4::ExecRequest,
 	net::{NetManager, NetMode},
@@ -80,8 +81,20 @@ async fn setup() -> Env {
 /// runtime (one TAP network per network namespace).
 async fn setup_node(data: PathBuf, cpu_baseline: Option<&str>, vms: Option<&VmRuntime>) -> Env {
 	std::fs::create_dir_all(&data).unwrap();
-	let vms = vms.cloned().unwrap_or_else(|| {
+	let vms = if let Some(vms) = vms {
+		vms.clone()
+	} else {
 		let net = NetManager::new(NetMode::Auto, "172.20.0.0/16", None, &[]).unwrap();
+		if cfg!(target_os = "macos") {
+			// Build VMs on user-mode NAT start only with its filter.
+			let egress = Egress::start(EgressConfig {
+				data_dir:       data.clone(),
+				internal_allow: Vec::new(),
+				nameservers:    vec![DEFAULT_NAMESERVER],
+				proxy_port:     0,
+			});
+			net.set_egress(egress.await.unwrap());
+		}
 		VmRuntime::new(VmRuntimeConfig {
 			vmon_bin: path_var("VMON_BIN"),
 			run_dir: PathBuf::from(format!("/tmp/vbe-{}", std::process::id())),
@@ -90,7 +103,7 @@ async fn setup_node(data: PathBuf, cpu_baseline: Option<&str>, vms: Option<&VmRu
 			net,
 		})
 		.unwrap()
-	});
+	};
 	let baseline = std::process::Command::new(path_var("VMON_BIN"))
 		.args(["vmm", "--print-cpu-baseline"])
 		.output()
@@ -123,6 +136,7 @@ async fn setup_node(data: PathBuf, cpu_baseline: Option<&str>, vms: Option<&VmRu
 			http:            reqwest::Client::new(),
 			registry_mirror: std::env::var("VMON_REGISTRY_MIRROR").ok(),
 			object_store:    None,
+			macos:           crate::macos::MacosBuilds::default(),
 		},
 		vms.clone(),
 	)
@@ -240,7 +254,7 @@ async fn fork(env: &Env, build_id: &str, info: &ArtifactInfo) -> (Vm, crate::vm:
 	let _ = std::fs::remove_file(&overlay);
 	let store = env.builder.artifacts();
 	let name = format!("fork-{}", &build_id[..8]);
-	let net = env.vms.build_network(&name).await.unwrap();
+	let net = env.vms.build_network(&name, &env.data).await.unwrap();
 	let vm = env
 		.vms
 		.launch(VmSpec {
@@ -528,7 +542,11 @@ async fn stacked_templates_share_the_root_image() {
 	}
 	let env = setup().await;
 	let store = env.builder.artifacts();
-	let from = |id: &str| BuildBase::Build { build_id: id.to_owned(), sources: Vec::new() };
+	let from = |id: &str| BuildBase::Build {
+		build_id: id.to_owned(),
+		sources:  Vec::new(),
+		guest_os: crate::api::GuestOs::Linux,
+	};
 	let image = BuildBase::Image { image: "alpine:3.20".into(), registry: None };
 	// `VMON_BUILD_E2E_STACK_ROOT=<buildId>`: a raw build already in the data
 	// directory serves as the root (no image pull or provisioning: offline).
@@ -701,7 +719,11 @@ async fn templates_build_snapshot_and_fork() {
 		let (child, child_id) = build(
 			&env,
 			"alpine-child",
-			BuildBase::Build { build_id: build_id.clone(), sources: Vec::new() },
+			BuildBase::Build {
+				build_id: build_id.clone(),
+				sources:  Vec::new(),
+				guest_os: crate::api::GuestOs::Linux,
+			},
 			vec![step("RUN", &["touch ~/child-was-here"])],
 			None,
 			None,

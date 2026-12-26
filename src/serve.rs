@@ -142,7 +142,8 @@ pub struct ServeArgs {
 	/// Concurrent VM boots (0 = 4 × host CPUs).
 	#[arg(long, env = "VMON_BOOT_CONCURRENCY", default_value_t = 0)]
 	boot_concurrency:        usize,
-	/// Concurrent template builds on this node (0 = 2).
+	/// Concurrent template builds on this node (0 = 2). macOS builds are
+	/// limited by `--macos-slots` instead.
 	#[arg(long, env = "VMON_MAX_BUILDS", default_value_t = 0)]
 	max_builds:              usize,
 	/// Disk the build step cache may occupy in MiB; least recently used
@@ -213,15 +214,36 @@ pub struct ServeArgs {
 	/// Memory offered to sandboxes in MiB (default: host memory).
 	#[arg(long, env = "VMON_MAX_MEMORY_MB")]
 	max_memory_mb:           Option<u64>,
+	/// Node role on Apple Silicon: macOS sandboxes and builds to run at once
+	/// (0-2, Apple's limit per Mac). Counts only vmon's own guests: leave room
+	/// for macOS VMs of other tools.
+	#[arg(long, env = "VMON_MACOS_SLOTS", default_value_t = 0)]
+	macos_slots:             u32,
+	/// Directory of macOS images made by `vmon macos-image`; templates start
+	/// from one with `fromImage: macos:<name>`. Keep it on the data directory's
+	/// volume.
+	#[arg(long, env = "VMON_MACOS_IMAGES", default_value = vmon_node::macos::image::DEFAULT_DIR)]
+	macos_images:            PathBuf,
+	/// Node role on Apple Silicon: let macOS sandboxes pause with memory, which
+	/// needs the Mac's screen lock off.
+	#[arg(long, env = "VMON_MACOS_MEMORY_PAUSE")]
+	macos_memory_pause:      bool,
+	/// macOS guest agent (default: `vmon-agent-macos` next to vmon, if any).
+	#[arg(long, env = "VMON_MACOS_AGENT")]
+	macos_agent:             Option<PathBuf>,
 	/// Node role on Linux: reserve this many MiB of 2 MiB hugetlb pages
 	/// (`vm.nr_hugepages`) at startup for sandbox RAM restored from snapshots
 	/// (create, resume, fork). 0 leaves the host setting alone.
 	#[arg(long, env = "VMON_HUGEPAGE_POOL_MB", default_value_t = 0)]
 	hugepage_pool_mb:        u64,
 	/// Driver role: default template of vmon CI runner sandboxes (`runs-on:
-	/// vmon…` jobs without `from=`).
+	/// vmon…` jobs without `from=`, except `vmon-macos`).
 	#[arg(long, env = "VMON_CI_TEMPLATE", default_value = "ci")]
 	ci_template:             String,
+	/// Driver role: default template of macOS vmon CI runner sandboxes
+	/// (`runs-on: vmon-macos` jobs without `from=`).
+	#[arg(long, env = "VMON_CI_MACOS_TEMPLATE", default_value = "ci-macos")]
+	ci_macos_template:       String,
 	/// Driver role: GitHub REST API base URL of vmon CI (tests point it at a
 	/// fake).
 	#[arg(long, env = "VMON_CI_GITHUB_API", default_value = "https://api.github.com", hide = true)]
@@ -341,6 +363,10 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
 				cpus:      args.max_vcpus,
 				memory_mb: args.max_memory_mb,
 			},
+			macos_slots:             args.macos_slots,
+			macos_images:            args.macos_images.clone(),
+			macos_memory_pause:      args.macos_memory_pause,
+			macos_agent:             args.macos_agent.clone(),
 			cluster_secret:          secret.clone(),
 			vmm_user:                args.vmm_user,
 			egress_internal_allow:   args.egress_internal_allow.clone(),
@@ -370,6 +396,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
 			shared_volumes: args.shared_volumes,
 			object_store,
 			ci_template: args.ci_template.clone(),
+			ci_macos_template: args.ci_macos_template.clone(),
 			ci_github_api: args.ci_github_api.clone(),
 		};
 		Some(Driver::start(config, cluster.clone()))

@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+	LaunchDaemon of the Vibemon guest agent. Install as
+	/Library/LaunchDaemons/dev.vibemon.agent.plist, owned by root:wheel, mode 0644,
+	with the binary at /usr/local/libexec/vmon-agent.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>dev.vibemon.agent</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/libexec/vmon-agent</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<!-- Restart after a crash or a non-zero exit. -->
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>1</integer>
+	<!-- No background throttling: the agent serves interactive requests. -->
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<!-- The default of 256 descriptors is too low for envd; children inherit this. -->
+	<key>SoftResourceLimits</key>
+	<dict>
+		<key>NumberOfFiles</key>
+		<integer>10240</integer>
+	</dict>
+	<key>HardResourceLimits</key>
+	<dict>
+		<key>NumberOfFiles</key>
+		<integer>10240</integer>
+	</dict>
+	<key>StandardOutPath</key>
+	<string>/var/log/vmon-agent.log</string>
+	<key>StandardErrorPath</key>
+	<string>/var/log/vmon-agent.log</string>
+</dict>
+</plist>

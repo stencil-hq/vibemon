@@ -67,6 +67,26 @@ impl ApiError {
 		)
 	}
 
+	/// 400 [`crate::api::MACOS_MEMORY_PAUSE`]: memory pause of a macOS sandbox
+	/// this node does not allow.
+	pub fn macos_memory_pause(id: &str) -> Self {
+		Self::new(
+			StatusCode::BAD_REQUEST,
+			crate::api::MACOS_MEMORY_PAUSE,
+			format!("sandbox {id} is a macOS guest and this node does not pause their memory"),
+		)
+	}
+
+	/// 503 [`crate::api::MACOS_SCREEN_LOCKED`]: macOS would not restore a
+	/// sandbox's saved memory.
+	pub fn macos_screen_locked(id: &str) -> Self {
+		Self::new(
+			StatusCode::SERVICE_UNAVAILABLE,
+			crate::api::MACOS_SCREEN_LOCKED,
+			format!("sandbox {id} cannot resume until the Mac's screen is unlocked"),
+		)
+	}
+
 	/// 409 [`crate::api::NESTED_VIRTUALIZATION_ACTIVE`]: memory capture of a
 	/// sandbox whose guest runs VMs.
 	pub fn nested_virtualization_active(id: &str) -> Self {
@@ -205,10 +225,11 @@ async fn create(
 	Ok((StatusCode::CREATED, Json(info)))
 }
 
-/// Runs a VM-starting operation to completion even when its request is
-/// dropped (driver timeout or restart): cancelled mid-boot, it would leave a
-/// VMM the manager does not track. A finished but unwanted sandbox is listed,
-/// so the driver's reconciler kills it.
+/// Runs a VM operation to completion even when its request is dropped (driver
+/// timeout or restart): cancelled mid-boot it would leave a VMM the manager
+/// does not track, mid-pause or mid-snapshot a sandbox neither running nor
+/// paused. A finished but unwanted sandbox is listed, so the driver's
+/// reconciler kills it.
 async fn detached<T: Send + 'static>(
 	operation: impl Future<Output = Result<T, ApiError>> + Send + 'static,
 ) -> Result<T, ApiError> {
@@ -236,7 +257,7 @@ async fn pause(
 	Path(id): Path<String>,
 	Json(req): Json<PauseSandbox>,
 ) -> Result<Json<SandboxInfo>, ApiError> {
-	Ok(Json(manager.pause(&id, &req).await?))
+	Ok(Json(detached(async move { manager.pause(&id, &req).await }).await?))
 }
 
 async fn resume(
@@ -316,7 +337,7 @@ async fn snapshot(
 	Path(id): Path<String>,
 	Json(req): Json<SnapshotSandbox>,
 ) -> Result<Json<ArtifactInfo>, ApiError> {
-	Ok(Json(manager.snapshot(&id, req).await?))
+	Ok(Json(detached(async move { manager.snapshot(&id, req).await }).await?))
 }
 
 /// `?start&end` of the metrics route (unix ms).

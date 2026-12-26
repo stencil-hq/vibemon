@@ -165,9 +165,12 @@ pub async fn resolve_template(
 		.build(&build_id)
 		.await?
 		.ok_or_else(|| template_not_found(template_ref))?;
-	let (BuildStatus::Ready, Some(artifact)) = (build.status(), build.artifact) else {
+	let guest_os = build.guest_os();
+	let (BuildStatus::Ready, Some(mut artifact)) = (build.status(), build.artifact) else {
 		return Err(ApiError::not_found(format!("template '{}' has no ready build", template.id)));
 	};
+	// An older driver that recorded the build dropped it from the artifact.
+	artifact.guest_os = guest_os;
 	let sources = artifact_sources(state, &build_id).await?;
 	let alias = match alias_used {
 		Some(alias) => Some(alias),

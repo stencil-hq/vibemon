@@ -30,7 +30,7 @@ use serde_json::json;
 use vmon_cluster::NodeId;
 use vmon_node::{
 	api::{
-		ArtifactInfo, CreateSandbox, GuestInit, NetworkPolicy, PauseSandbox, ResumeSandbox,
+		ArtifactInfo, CreateSandbox, GuestInit, GuestOs, NetworkPolicy, PauseSandbox, ResumeSandbox,
 		RouteState, SandboxInfo, SandboxRoute, SandboxState as NodeSandboxState, SnapshotSandbox,
 		VolumeMount,
 	},
@@ -119,6 +119,9 @@ pub struct CreateSpec {
 	/// Size override (driver-internal, e.g. CI runners; not on the E2B API).
 	/// A size other than the build's cold-boots the template disk at it.
 	pub resources:             Option<Resources>,
+	/// Guest system the template's build must have (driver-internal, e.g. CI
+	/// runners); `None` takes either.
+	pub guest_os:              Option<GuestOs>,
 }
 
 /// vCPUs and memory of a sandbox other than its template build's.
@@ -126,6 +129,10 @@ pub struct CreateSpec {
 pub struct Resources {
 	pub vcpus:     u32,
 	pub memory_mb: u64,
+	/// Give the sandbox every core of the node it is placed on, at least
+	/// `vcpus` and at most the team's limit (macOS CI runners: a Mac runs one
+	/// or two guests, whose idle cores serve nothing else).
+	pub all_cores: bool,
 }
 
 /// Result of `connect`.
@@ -162,6 +169,8 @@ struct Plan {
 	gpus:                  u32,
 	/// Boot the template disk fresh: `artifact` carries a size override.
 	cold_boot:             bool,
+	/// [`Resources::all_cores`].
+	all_cores:             bool,
 }
 
 /// Current unix time in ms.
@@ -186,12 +195,33 @@ pub fn unix_ms(at: DateTime<Utc>) -> u64 {
 pub async fn create(state: &AppState, team: &Team, spec: CreateSpec) -> ApiResult<SandboxRef> {
 	let resolved = builds::resolve_template(state, team, &spec.template_ref).await?;
 	let mut artifact = resolved.artifact;
+	if let Some(wanted) = spec.guest_os
+		&& wanted != artifact.guest_os
+	{
+		return Err(ApiError::bad_request(format!(
+			"template '{}' is a {} build, but the sandbox needs a {} guest",
+			spec.template_ref,
+			guest_name(artifact.guest_os),
+			guest_name(wanted)
+		)));
+	}
 	let cold_boot = resize(&mut artifact, spec.resources)?;
 	check_resources(team, &artifact)?;
 	let gpus = limits::requested_gpus(&spec.metadata, &artifact.env)?;
 	let policy = egress_policy(&spec.network.egress(spec.allow_internet_access))?;
 	let ingress = spec.network.ingress()?;
 	let (volume_mounts, volume_node) = resolve_mounts(state, team, &spec.volume_mounts).await?;
+	if !artifact.guest_os.is_linux() {
+		let unsupported = [
+			(volume_mounts.iter().any(|m| !m.object_store), "node-local volumes"),
+			(volume_mounts.iter().any(|m| m.object_store), "object-store volumes"),
+			(!spec.s3_mounts.is_empty(), "vmonS3Mounts"),
+			(gpus > 0, "GPUs"),
+		];
+		if let Some((_, feature)) = unsupported.iter().find(|(used, _)| *used) {
+			return Err(ApiError::bad_request(format!("macOS sandboxes do not support {feature}")));
+		}
+	}
 	s3mounts::check_budget(spec.s3_mounts.len(), &volume_mounts)?;
 	let s3 = s3mounts::resolve(state, &team.id, &spec.s3_mounts).await?;
 	let timeout_s = spec.timeout_ms / 1000;
@@ -217,8 +247,16 @@ pub async fn create(state: &AppState, team: &Team, spec: CreateSpec) -> ApiResul
 		s3,
 		gpus,
 		cold_boot,
+		all_cores: spec.resources.is_some_and(|r| r.all_cores),
 	};
 	launch(state, plan).await
+}
+
+const fn guest_name(guest_os: GuestOs) -> &'static str {
+	match guest_os {
+		GuestOs::Linux => "Linux",
+		GuestOs::Macos => "macOS",
+	}
 }
 
 /// Applies a size override to `artifact` (so placement, admission, the route,
@@ -226,7 +264,7 @@ pub async fn create(state: &AppState, team: &Team, spec: CreateSpec) -> ApiResul
 /// the sandbox must cold-boot. vCPUs follow the build rules (1 or even, ≤ 32),
 /// memory is ≥ 128 MiB.
 fn resize(artifact: &mut ArtifactInfo, resources: Option<Resources>) -> ApiResult<bool> {
-	let Some(Resources { vcpus, memory_mb }) = resources else {
+	let Some(Resources { vcpus, memory_mb, .. }) = resources else {
 		return Ok(false);
 	};
 	if (vcpus, memory_mb) == (artifact.vcpus, artifact.memory_mb) {
@@ -239,6 +277,12 @@ fn resize(artifact: &mut ArtifactInfo, resources: Option<Resources>) -> ApiResul
 	artifact.vcpus = vcpus;
 	artifact.memory_mb = memory_mb;
 	Ok(true)
+}
+
+/// The cores of a node with `cores`, as a vCPU count (even, at most 32 and
+/// the team's `limit`), but never under `floor`.
+fn all_cores(cores: u32, floor: u32, limit: u32) -> u32 {
+	(cores.min(limit).min(32) & !1).max(floor)
 }
 
 fn check_resources(team: &Team, artifact: &ArtifactInfo) -> ApiResult<()> {
@@ -352,7 +396,10 @@ fn detached<T: Send + 'static>(
 
 /// Admits, places, and starts one sandbox; records it in the store.
 async fn launch(state: &AppState, plan: Plan) -> ApiResult<SandboxRef> {
-	if plan.sources.is_empty() && !builds::published(state, &plan.build_id).await {
+	if plan.sources.is_empty()
+		&& builds::cached_holders(&state.node_members(), &plan.build_id).is_empty()
+		&& !builds::published(state, &plan.build_id).await
+	{
 		return Err(
 			ApiError::unavailable(
 				"Failed to place sandbox: the template's build artifacts are not available on any \
@@ -420,6 +467,7 @@ async fn launch_locked(state: &AppState, plan: &Plan) -> ApiResult<SandboxRef> {
 		vcpus: plan.artifact.vcpus,
 		memory_mb: plan.artifact.memory_mb,
 		arch: plan.artifact.arch.clone(),
+		guest_os: plan.artifact.guest_os,
 		features: sandbox_features(&plan.policy, &plan.volume_mounts),
 		pinned: plan.pinned,
 		artifacts,
@@ -427,12 +475,12 @@ async fn launch_locked(state: &AppState, plan: &Plan) -> ApiResult<SandboxRef> {
 		gpus: plan.gpus,
 		..PlacementRequest::default()
 	};
-	let request = CreateSandbox {
+	let mut request = CreateSandbox {
 		sandbox_id:       id.clone(),
 		team_id:          plan.team.id.clone(),
 		template_id:      plan.template_id.clone(),
 		build_id:         plan.build_id.clone(),
-		artifact_sources: plan.sources.iter().map(|s| s.node_id).collect(),
+		artifact_sources: placement.artifacts.iter().map(|a| a.node_id).collect(),
 		vcpus:            plan.artifact.vcpus,
 		memory_mb:        plan.artifact.memory_mb,
 		disk_mb:          plan.artifact.disk_mb,
@@ -458,15 +506,23 @@ async fn launch_locked(state: &AppState, plan: &Plan) -> ApiResult<SandboxRef> {
 	let mut started = None;
 	for _ in 0..scheduler::MAX_ATTEMPTS {
 		let statuses = scheduler::load_statuses(kv).await?;
-		let candidate = match state
-			.scheduler
-			.place(&state.node_members(), &statuses, &placement)
-		{
+		let members = state.node_members();
+		let candidate = match state.scheduler.place(&members, &statuses, &placement) {
 			Ok(candidate) => candidate,
 			Err(reason) if !admitted => return Err(unplaceable(reason)),
 			Err(_) => break,
 		};
 		route.node_id = candidate.node_id;
+		if plan.all_cores {
+			let cores = members
+				.iter()
+				.find(|(node, _)| *node == candidate.node_id)
+				.and_then(|(_, meta)| meta.node.as_ref())
+				.map_or(0, |cap| cap.cpus);
+			let vcpus = all_cores(cores, plan.artifact.vcpus, plan.team.limits.max_vcpus);
+			route.vcpus = vcpus;
+			request.vcpus = vcpus;
+		}
 		if admitted {
 			if let Err(error) = put_route(kv, id, &route).await {
 				remove_route(kv, id, &plan.team.id).await.ok();
@@ -513,9 +569,9 @@ async fn launch_locked(state: &AppState, plan: &Plan) -> ApiResult<SandboxRef> {
 		return Err(unplaceable(Unplaceable::NoCapacity));
 	};
 	if !plan.sources.iter().any(|s| s.node_id == route.node_id) {
-		// The node fetched the build from a peer: record it as a holder so
-		// placement still finds a copy once the builder is gone. Off the
-		// create path: its first manifest request hashes the files.
+		// The node has a copy from a peer (fetched or prefetched): record it
+		// as a holder so placement still finds one once the builder is gone. Off
+		// the create path: its first manifest request hashes the files.
 		let (state, node, build_id) = (state.clone(), route.node_id, plan.build_id.clone());
 		tokio::spawn(async move {
 			if let Err(error) = crate::builds::record_holder(&state, node, &build_id).await {
@@ -807,7 +863,18 @@ fn paused_meta(
 		tap: None,
 		ended_at_ms: None,
 		gpus: Vec::new(),
+		// Only for state in the object store, which macOS pauses never enter.
+		guest_os: GuestOs::Linux,
 	}
+}
+
+/// Guest OS of a sandbox's build; Linux when the build record is gone.
+async fn build_guest_os(state: &AppState, build_id: &str) -> ApiResult<GuestOs> {
+	Ok(state
+		.store
+		.build(build_id)
+		.await?
+		.map_or_else(GuestOs::default, |build| build.guest_os()))
 }
 
 fn parse_node(raw: &str) -> ApiResult<NodeId> {
@@ -1040,7 +1107,7 @@ pub async fn pause(
 		let lock = SandboxLock::acquire(&state, &id, routes::LOCK_WAIT).await?;
 		let result = async {
 			let current = current(&state, team_id.as_deref(), &id).await?;
-			pause_locked(&state, &id, current, memory).await
+			pause_locked(&state, &id, current, memory, false).await
 		}
 		.await;
 		lock.release().await;
@@ -1049,7 +1116,42 @@ pub async fn pause(
 	.await
 }
 
-async fn pause_locked(state: &AppState, id: &str, current: Current, memory: bool) -> ApiResult<()> {
+/// Pauses a sandbox on its node, saving memory if `memory`.
+///
+/// With `automatic` (nobody asked for this pause), memory that cannot be saved
+/// while the disk is fine keeps the files only: a Mac without
+/// `--macos-memory-pause`, or one with a locked screen.
+async fn node_pause(
+	client: &NodeClient,
+	id: &str,
+	memory: bool,
+	automatic: bool,
+) -> Result<(), NodeError> {
+	let mut paused = client
+		.pause_sandbox(id, &PauseSandbox { memory, handover: false })
+		.await;
+	if memory
+		&& automatic
+		&& let Err(error) = &paused
+	{
+		// Refusing is that Mac's normal answer to every memory pause.
+		if error.code() != vmon_node::api::MACOS_MEMORY_PAUSE {
+			tracing::warn!(%error, sandbox = id, "pausing could not save memory; pausing without it");
+		}
+		paused = client
+			.pause_sandbox(id, &PauseSandbox { memory: false, handover: false })
+			.await;
+	}
+	paused.map(drop)
+}
+
+async fn pause_locked(
+	state: &AppState,
+	id: &str,
+	current: Current,
+	memory: bool,
+	automatic: bool,
+) -> ApiResult<()> {
 	let kv = &state.cluster.kv;
 	let Some(route) = current.route else {
 		return match current.row {
@@ -1077,10 +1179,7 @@ async fn pause_locked(state: &AppState, id: &str, current: Current, memory: bool
 	let mut pausing = route.clone();
 	pausing.state = RouteState::Pausing;
 	put_route(kv, id, &pausing).await?;
-	if let Err(error) = client
-		.pause_sandbox(id, &PauseSandbox { memory, handover: false })
-		.await
-	{
+	if let Err(error) = node_pause(&client, id, memory, automatic).await {
 		put_route(kv, id, &route).await?;
 		if error.code() == "busy" {
 			return Err(ApiError::unavailable(format!(
@@ -1683,7 +1782,8 @@ async fn capture(
 /// The snapshot goes into a hidden build and the children start on the same
 /// node; each succeeds or fails independently. Afterwards the hidden template
 /// is retired: its build's artifacts stay while any running or paused sandbox
-/// uses them, then artifact GC reclaims them.
+/// uses them, then artifact GC reclaims them. A macOS sandbox cannot be
+/// forked: its snapshots hold no memory.
 pub async fn fork(
 	state: &AppState,
 	team: &Team,
@@ -1696,6 +1796,12 @@ pub async fn fork(
 		let (lock, route, row) = running_locked(&state, &team, &id).await?;
 		let captured = async {
 			let row = row.ok_or_else(|| ApiError::sandbox_not_found(&id))?;
+			if !build_guest_os(&state, &row.build_id).await?.is_linux() {
+				return Err(ApiError::bad_request(format!(
+					"Sandbox \"{id}\" runs macOS, so a fork cannot copy its memory; snapshot it as a \
+					 template (POST /sandboxes/{id}/snapshots) and create sandboxes from that"
+				)));
+			}
 			let (target, artifact) =
 				snapshot_locked(&state, &team, &route, &row, None, SnapshotKind::Fork, true).await?;
 			Ok::<_, ApiError>(ForkSource { row, target, artifact })
@@ -1772,6 +1878,7 @@ async fn launch_forks(
 			gpus: row.gpus,
 			// The fork snapshot carries the source's size.
 			cold_boot: false,
+			all_cores: false,
 		};
 		// Type-erased: keeps the fork handler's future type shallow enough
 		// for axum's `Handler: Send` check.
@@ -1870,8 +1977,11 @@ pub(crate) async fn expire(state: &AppState, id: &str) -> ApiResult<()> {
 			return kill_locked(state, id, current, KillReason::Timeout).await;
 		}
 		if route.auto_pause {
-			let memory = current.row.as_ref().is_none_or(|row| row.auto_pause_memory);
-			match pause_locked(state, id, current, memory).await {
+			let memory = current
+				.row
+				.as_ref()
+				.is_none_or(|row| limits::captures_memory(row.auto_pause_memory, row.gpus));
+			match pause_locked(state, id, current, memory, true).await {
 				Ok(()) => Ok(()),
 				Err(error) => {
 					tracing::warn!(error = %error.message, sandbox = id, "auto-pause failed; killing");

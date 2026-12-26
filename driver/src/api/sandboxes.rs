@@ -259,6 +259,7 @@ fn create_spec(team: &Team, body: NewSandboxBody, default_timeout_s: i64) -> Api
 			.collect(),
 		s3_mounts,
 		resources: None,
+		guest_os: None,
 	})
 }
 

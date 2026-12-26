@@ -12,6 +12,7 @@ pub mod cache;
 #[cfg(test)]
 mod e2e;
 pub mod log;
+mod macos;
 mod pipeline;
 pub mod provision;
 pub mod routes;
@@ -20,11 +21,12 @@ pub mod steps;
 use std::{
 	collections::HashMap,
 	path::PathBuf,
+	pin::Pin,
 	sync::{
 		Arc,
 		atomic::{AtomicU32, Ordering},
 	},
-	time::Instant,
+	time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -39,10 +41,11 @@ pub use self::{
 	routes::routes,
 };
 use crate::{
-	api::{ArtifactInfo, BuildReason, BuildState, BuildStatus, StartBuild},
+	api::{ArtifactInfo, BuildReason, BuildState, BuildStatus, GuestOs, StartBuild},
 	artifacts::{ArtifactStore, BUILD_LOG, HostIdentity},
+	macos::MacosBuilds,
 	oci::OciClient,
-	vm::VmRuntime,
+	vm::{ControlClient, VmRuntime},
 };
 
 /// Static configuration of the node's builder.
@@ -63,7 +66,8 @@ pub struct BuildConfig {
 	pub kernel:          PathBuf,
 	/// Static Linux `vmon-agent` for the guest arch.
 	pub agent_binary:    PathBuf,
-	/// Concurrent builds on this node.
+	/// Concurrent Linux builds on this node; macOS builds are limited by the
+	/// VM slots instead.
 	pub max_parallel:    usize,
 	/// Disk the step cache may occupy, in MiB.
 	pub step_cache_mb:   u64,
@@ -75,6 +79,8 @@ pub struct BuildConfig {
 	/// Operator object store: committed builds are published there and
 	/// fetched from there when no peer holds them.
 	pub object_store:    Option<vmon_cloud::s3::S3Client>,
+	/// Builds of macOS guests.
+	pub macos:           MacosBuilds,
 }
 
 /// Builds templates and provides artifacts. Cheap to clone.
@@ -102,6 +108,15 @@ struct Inner {
 	running:      AtomicU32,
 	agent_digest: OnceCell<String>,
 	initramfs:    OnceCell<PathBuf>,
+}
+
+/// A build in the `building` state ([`Builder::building`]).
+struct Building<'a>(&'a AtomicU32);
+
+impl Drop for Building<'_> {
+	fn drop(&mut self) {
+		self.0.fetch_sub(1, Ordering::Relaxed);
+	}
 }
 
 /// Peers a build fetches from, as cluster URLs: the API handler resolves the
@@ -193,6 +208,52 @@ impl Builder {
 		})
 	}
 
+	/// Ends the VMs of builds a previous process of this node was running. The
+	/// builds died with it, but VMMs outlive the node: they would hold memory,
+	/// and a Mac's guest slots, until their deadline. Only builds in this data
+	/// directory: other nodes may share the run directory. Call once, before
+	/// any build starts.
+	pub async fn end_orphaned_vms(&self) {
+		let Ok(builds) = std::fs::read_dir(self.inner.config.data_dir.join("builds")) else {
+			return;
+		};
+		for build in builds.filter_map(Result::ok) {
+			let Ok(id) = build.file_name().into_string() else {
+				continue;
+			};
+			for phase in pipeline::VM_PHASES {
+				let name = pipeline::vm_name(&id, phase);
+				let socket = self.inner.vms.instance_dir(&name).join("api.sock");
+				if socket.exists()
+					&& ControlClient::new(socket.clone())
+						.call("quit", serde_json::Value::Null, Duration::from_secs(10))
+						.await
+						.is_ok()
+				{
+					// The VMM answers first, and removes its socket once the guest
+					// has stopped. Until then a macOS guest still counts against
+					// Apple's limit, so its slot must not be given away.
+					let gone = async {
+						while socket.exists() {
+							tokio::time::sleep(Duration::from_millis(50)).await;
+						}
+					};
+					if tokio::time::timeout(Duration::from_secs(10), gone)
+						.await
+						.is_ok()
+					{
+						tracing::info!(vm = name, "ended a build VM of the previous node process");
+					} else {
+						tracing::warn!(
+							vm = name,
+							"a build VM of the previous node process is still ending"
+						);
+					}
+				}
+			}
+		}
+	}
+
 	/// The local artifact store.
 	pub fn artifacts(&self) -> &ArtifactStore {
 		&self.inner.store
@@ -201,6 +262,14 @@ impl Builder {
 	/// Builds currently in the `building` state (for `NodeCapacity.builds`).
 	pub fn running(&self) -> u32 {
 		self.inner.running.load(Ordering::Relaxed)
+	}
+
+	/// Moves a build into the `building` state, counted by [`Self::running`]
+	/// until the returned guard is dropped.
+	fn building(&self, handle: &BuildHandle) -> Building<'_> {
+		handle.state.lock().status = BuildState::Building;
+		self.inner.running.fetch_add(1, Ordering::Relaxed);
+		Building(&self.inner.running)
 	}
 
 	/// Accepts a build and runs it in the background (`POST /builds`),
@@ -240,23 +309,31 @@ impl Builder {
 		let _finished = handle.finished.clone().drop_guard();
 		let inner = &self.inner;
 		let started = Instant::now();
-		let permit = tokio::select! {
-			permit = inner.permits.acquire() => permit.ok(),
-			() = handle.cancel.cancelled() => None,
-		};
-		let outcome = match permit {
-			None => Err(None),
-			Some(_permit) => {
-				handle.state.lock().status = BuildState::Building;
-				inner.running.fetch_add(1, Ordering::Relaxed);
-				let job = pipeline::Job::new(self.clone(), req.clone(), sources, handle.log.clone());
-				let result = tokio::select! {
-					result = job.run() => result.map_err(Some),
-					() = handle.cancel.cancelled() => Err(None),
-				};
-				inner.running.fetch_sub(1, Ordering::Relaxed);
-				result
-			},
+		let (builder, log) = (self.clone(), handle.log.clone());
+		// Type-erased: the build futures are deep enough to overflow `Send`
+		// inference.
+		let build: Pin<Box<dyn Future<Output = Result<ArtifactInfo, BuildFailure>> + Send + '_>> =
+			match req.from.guest_os() {
+				GuestOs::Linux => Box::pin(async {
+					let _permit = inner
+						.permits
+						.acquire()
+						.await
+						.map_err(|e| BuildFailure::new(None, &e.into()))?;
+					let _building = self.building(&handle);
+					pipeline::Job::new(builder, req.clone(), sources, log)
+						.run()
+						.await
+				}),
+				// Only the node's VM slots limit macOS builds: each takes one just
+				// before its VM boots, and is `building` from then on.
+				GuestOs::Macos => {
+					Box::pin(macos::run(builder, req.clone(), sources, log, Arc::clone(&handle)))
+				},
+			};
+		let outcome = tokio::select! {
+			result = build => result.map_err(Some),
+			() = handle.cancel.cancelled() => Err(None),
 		};
 		let elapsed = started.elapsed();
 		let mut state = handle.state.lock();
@@ -372,7 +449,8 @@ impl Builder {
 	/// hit returns immediately; otherwise artifacts are fetched from
 	/// `sources`. When no compatible snapshot is available (different
 	/// arch/backend/cpu baseline, or filesystem-only build) the template
-	/// snapshot is regenerated locally from the rootfs. Single-flight per build.
+	/// snapshot is regenerated locally from the rootfs; macOS builds have none
+	/// and always cold-boot. Single-flight per build.
 	pub async fn ensure(&self, build_id: &str, sources: &[String]) -> Result<ArtifactInfo> {
 		let store = &self.inner.store;
 		let lock = store.lock(build_id);
@@ -388,7 +466,7 @@ impl Builder {
 			}
 			store.fetch(build_id, sources).await?
 		};
-		if store.host().snapshot_compatible(&meta.info) {
+		if !meta.info.guest_os.is_linux() || store.host().snapshot_compatible(&meta.info) {
 			return Ok(meta.info);
 		}
 		let log = BuildLog::create(&store.build_dir(build_id)?.join("regenerate.log"));
@@ -455,7 +533,9 @@ fn validate(req: &StartBuild) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-	use std::{path::Path, time::Duration};
+	use std::path::Path;
+
+	use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 	use super::*;
 	use crate::{
@@ -491,6 +571,7 @@ mod tests {
 				http:            reqwest::Client::new(),
 				registry_mirror: None,
 				object_store:    None,
+				macos:           MacosBuilds::default(),
 			},
 			vms,
 		)
@@ -503,7 +584,11 @@ mod tests {
 			build_id:         build_id.into(),
 			template_id:      "t".into(),
 			team_id:          "team".into(),
-			from:             BuildBase::Build { build_id: "parent".into(), sources: Vec::new() },
+			from:             BuildBase::Build {
+				build_id: "parent".into(),
+				sources:  Vec::new(),
+				guest_os: GuestOs::Linux,
+			},
 			steps:            Vec::new(),
 			start_cmd:        None,
 			ready_cmd:        None,
@@ -514,6 +599,57 @@ mod tests {
 			force:            false,
 			template_version: crate::api::TemplateVersion::V2_1,
 		}
+	}
+
+	/// A live VMM named `name` in the run directory of [`builder`]; resolves to
+	/// the first method it is asked. Like the real one it answers first, and
+	/// removes its socket only a while later, once its guest has stopped.
+	fn fake_vmm(dir: &Path, name: &str) -> tokio::task::JoinHandle<String> {
+		let socket = dir.join("run").join(name).join("api.sock");
+		std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+		let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+		tokio::spawn(async move {
+			let (mut stream, _) = listener.accept().await.unwrap();
+			stream
+				.write_all(b"{\"vmm\":\"t\",\"api\":1}\n")
+				.await
+				.unwrap();
+			let mut stream = BufReader::new(stream);
+			let mut line = String::new();
+			stream.read_line(&mut line).await.unwrap();
+			let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+			stream
+				.write_all(b"{\"ok\":true,\"result\":{}}\n")
+				.await
+				.unwrap();
+			tokio::time::sleep(Duration::from_millis(200)).await;
+			std::fs::remove_file(socket).unwrap();
+			request["method"].as_str().unwrap().to_owned()
+		})
+	}
+
+	#[tokio::test]
+	async fn a_restarted_node_ends_its_own_build_vms_and_no_other_nodes() {
+		let dir = tempfile::tempdir().unwrap();
+		let builder = builder(dir.path());
+		let (ours, theirs) =
+			("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+		std::fs::create_dir_all(dir.path().join("data/builds").join(ours)).unwrap();
+		// Another node of this user, with its own data directory, is building.
+		let orphan = fake_vmm(dir.path(), &pipeline::vm_name(ours, "steps"));
+		let live = fake_vmm(dir.path(), &pipeline::vm_name(theirs, "steps"));
+
+		builder.end_orphaned_vms().await;
+		let socket = dir
+			.path()
+			.join("run")
+			.join(pipeline::vm_name(ours, "steps"))
+			.join("api.sock");
+		assert!(!socket.exists(), "returned while the VM was still stopping");
+		let asked = tokio::time::timeout(Duration::from_secs(10), orphan).await;
+		assert_eq!(asked.unwrap().unwrap(), "quit");
+		assert!(!live.is_finished(), "a build of another node was touched");
+		live.abort();
 	}
 
 	/// Sources that fetch the parent build from `url`.

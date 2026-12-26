@@ -84,6 +84,26 @@ pub fn cached_holders(members: &[(NodeId, MemberMeta)], build_id: &str) -> Vec<N
 		.collect()
 }
 
+/// Alive node members holding a copy of `build_id`: the recorded holders, then
+/// the nodes that only gossip one (prefetched).
+pub async fn holder_nodes(
+	state: &AppState,
+	build_id: &str,
+	members: &[(NodeId, MemberMeta)],
+) -> ApiResult<Vec<NodeId>> {
+	let records = artifact_records(state, build_id).await?;
+	let mut holders: Vec<NodeId> = join_alive(records, members)
+		.into_iter()
+		.map(|source| source.node_id)
+		.collect();
+	for node in cached_holders(members, build_id) {
+		if !holders.contains(&node) {
+			holders.push(node);
+		}
+	}
+	Ok(holders)
+}
+
 /// What a node lacking the build described by `info` copies.
 ///
 /// Everything, or only the overlay on nodes that hold its raw base image (the
@@ -141,7 +161,7 @@ pub fn request_prefetches<S: BuildHasher>(
 		return;
 	}
 	let targets: Vec<NodeId> =
-		scheduler::prefetch_targets(members, statuses, &info.arch, holders, fetch)
+		scheduler::prefetch_targets(members, statuses, &info.arch, info.guest_os, holders, fetch)
 			.into_iter()
 			.filter(|node| state.scheduler.claim_prefetch(&info.build_id, *node))
 			.collect();
@@ -191,16 +211,7 @@ pub(super) fn spawn_prefetch_new_build(state: &AppState, info: &ArtifactInfo) {
 /// Its recorded and gossiped holders are the sources.
 async fn prefetch_new_build(state: &AppState, info: &ArtifactInfo) -> ApiResult<()> {
 	let members = state.node_members();
-	let records = artifact_records(state, &info.build_id).await?;
-	let mut holders: Vec<NodeId> = join_alive(records, &members)
-		.into_iter()
-		.map(|source| source.node_id)
-		.collect();
-	for node in cached_holders(&members, &info.build_id) {
-		if !holders.contains(&node) {
-			holders.push(node);
-		}
-	}
+	let holders = holder_nodes(state, &info.build_id, &members).await?;
 	let fetch = fetch_cost(state, info, &members).await?;
 	let statuses = scheduler::load_statuses(&state.cluster.kv).await?;
 	request_prefetches(state, info, &holders, &fetch, &members, &statuses);
@@ -305,13 +316,14 @@ pub(super) async fn collect_garbage(state: &AppState) -> anyhow::Result<()> {
 			.map(|route| route.build_id),
 	);
 	in_use.extend(state.store.builds_of_paused_sandboxes().await?);
-	let members: HashMap<NodeId, (MemberState, String)> = state
-		.cluster
-		.members()
-		.into_iter()
-		.filter(|(_, meta)| meta.roles.node)
-		.map(|(member, meta)| (member.id, (member.state, meta.cluster_url(&member))))
-		.collect();
+	let mut members: HashMap<NodeId, (MemberState, String)> = HashMap::new();
+	let mut metas = Vec::new();
+	for (member, meta) in state.cluster.members() {
+		if meta.roles.node {
+			members.insert(member.id, (member.state, meta.cluster_url(&member)));
+			metas.push((member.id, meta));
+		}
+	}
 	for build in candidates {
 		if in_use.contains(&build.id) {
 			continue;
@@ -330,10 +342,12 @@ pub(super) async fn collect_garbage(state: &AppState) -> anyhow::Result<()> {
 			});
 		let base = base.as_deref();
 		let mut holders: Vec<NodeId> = records.into_iter().map(|info| info.node_id).collect();
-		if let Some(builder) = build.node_id.as_deref().and_then(|id| id.parse().ok())
-			&& !holders.contains(&builder)
-		{
-			holders.push(builder);
+		// The builder, and copies that were prefetched but never recorded.
+		let builder = build.node_id.as_deref().and_then(|id| id.parse().ok());
+		for node in builder.into_iter().chain(cached_holders(&metas, &build.id)) {
+			if !holders.contains(&node) {
+				holders.push(node);
+			}
 		}
 		let mut complete = true;
 		for node_id in holders {
@@ -387,6 +401,7 @@ mod tests {
 			build_id:        build.into(),
 			node_id:         NodeId(node),
 			arch:            "aarch64".into(),
+			guest_os:        vmon_node::api::GuestOs::Linux,
 			backend:         "hvf".into(),
 			cpu_baseline:    "b".into(),
 			has_snapshot:    true,

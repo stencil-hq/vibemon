@@ -29,6 +29,7 @@ use vmon_cluster::NodeId;
 use crate::{
 	api::{ArtifactFile, ArtifactInfo, ArtifactManifest},
 	client::NodeClient,
+	macos::{AUX, GuestFiles, IDENTITY},
 };
 
 /// Root filesystem image of a build.
@@ -41,6 +42,8 @@ pub const META: &str = "meta.json";
 pub const MANIFEST: &str = "manifest.json";
 /// Build log (JSON lines of `BuildLogEntry`).
 pub const BUILD_LOG: &str = "build.log";
+/// Throwaway disk a running macOS build checks its start command on.
+pub const CHECK: &str = "check";
 
 /// Free disk a prefetch leaves at least, beyond the bytes it transfers.
 const PREFETCH_HEADROOM: u64 = 10 << 30;
@@ -257,7 +260,19 @@ impl ArtifactStore {
 	/// Writes `meta.json` and a freshly hashed `manifest.json`, making the
 	/// artifact complete. Returns the recorded info (with `bytes` and
 	/// `base_bytes` filled in).
-	pub async fn commit(&self, build_id: &str, mut meta: ArtifactMeta) -> Result<ArtifactInfo> {
+	pub async fn commit(&self, build_id: &str, meta: ArtifactMeta) -> Result<ArtifactInfo> {
+		self.commit_files(build_id, meta, None).await
+	}
+
+	/// [`Self::commit`]. `verified` are the manifest entries of the files of a
+	/// build just fetched: its manifest is written from them, so that only
+	/// `meta.json`, which this node rewrites, is hashed again.
+	async fn commit_files(
+		&self,
+		build_id: &str,
+		mut meta: ArtifactMeta,
+		verified: Option<Vec<ArtifactFile>>,
+	) -> Result<ArtifactInfo> {
 		let dir = self.build_dir(build_id)?;
 		(meta.info.bytes, meta.info.base_bytes) = tokio::task::spawn_blocking({
 			let dir = dir.clone();
@@ -270,6 +285,23 @@ impl ArtifactStore {
 		.await??;
 		let _ = tokio::fs::remove_file(dir.join(MANIFEST)).await;
 		write_json_atomic(&dir.join(META), &meta).await?;
+		if let Some(mut files) = verified {
+			let described = tokio::task::spawn_blocking({
+				let dir = dir.clone();
+				move || sparse::describe(&dir, META)
+			})
+			.await??;
+			files.retain(|file| file.path != META);
+			files.push(described);
+			files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+			let manifest = ArtifactManifest { info: meta.info.clone(), files };
+			write_json_atomic(&dir.join(MANIFEST), &manifest).await?;
+		}
+		if !meta.info.guest_os.is_linux() {
+			// Tens of GiB, and most clusters have one Mac: hashed only when a
+			// peer asks, and never published to the object store.
+			return Ok(meta.info);
+		}
 		// Hash in the background so the build finishes without waiting; the
 		// first manifest request joins the same computation.
 		let store = self.clone();
@@ -379,16 +411,18 @@ impl ArtifactStore {
 	}
 
 	/// Removes the outputs of a build that did not complete: rootfs (with
-	/// its overlay base), snapshot, meta, and manifest. Logs stay.
+	/// its overlay base or macOS files), snapshot, meta, manifest, and a
+	/// macOS build's throwaway disk. Logs stay.
 	pub fn discard_outputs(&self, build_id: &str) {
 		let Ok(dir) = self.build_dir(build_id) else {
 			return;
 		};
-		let _ = copy::remove_disk(&dir.join(ROOTFS));
+		let _ = GuestFiles::new(&dir, dir.join(ROOTFS)).remove();
 		for file in [META, MANIFEST] {
 			let _ = std::fs::remove_file(dir.join(file));
 		}
 		let _ = std::fs::remove_dir_all(dir.join(SNAPSHOT));
+		let _ = std::fs::remove_dir_all(dir.join(CHECK));
 	}
 
 	/// Reclaims what a previous process left unfinished. Call once at
@@ -423,7 +457,7 @@ impl ArtifactStore {
 	}
 
 	/// Installs a snapshot-as-template build captured from a running sandbox:
-	/// moves `snapshot_dir` and `rootfs` (same filesystem) into
+	/// moves `snapshot_dir` and `files` (same filesystem) into
 	/// `builds/<build_id>/` and commits `meta` (node identity fields are set
 	/// from this host, `has_snapshot` follows whether a snapshot was given,
 	/// `created_at_ms` is now).
@@ -431,7 +465,7 @@ impl ArtifactStore {
 		&self,
 		build_id: &str,
 		snapshot_dir: Option<&Path>,
-		rootfs: &Path,
+		files: GuestFiles,
 		meta: ArtifactMeta,
 	) -> Result<ArtifactInfo> {
 		let lock = self.lock(build_id);
@@ -444,10 +478,14 @@ impl ArtifactStore {
 			bail!("build {build_id} already has artifacts");
 		}
 		tokio::fs::create_dir_all(&dir).await?;
-		let (src, dst) = (rootfs.to_owned(), dir.join(ROOTFS));
-		tokio::task::spawn_blocking(move || copy::move_disk(&src, &dst))
-			.await?
-			.with_context(|| format!("moving {} into {build_id}", rootfs.display()))?;
+		let to = GuestFiles::new(&dir, dir.join(ROOTFS));
+		tokio::task::spawn_blocking(move || {
+			files
+				.move_to(&to)
+				.with_context(|| format!("moving {}", files.disk.display()))
+		})
+		.await?
+		.with_context(|| format!("installing {build_id}"))?;
 		if let Some(snapshot) = snapshot_dir {
 			tokio::fs::rename(snapshot, dir.join(SNAPSHOT))
 				.await
@@ -802,19 +840,26 @@ impl ArtifactStore {
 			let _ = tokio::fs::remove_dir_all(&staging).await;
 		}
 		let meta = result?;
-		self.commit(build_id, meta.clone()).await?;
+		self
+			.commit_files(build_id, meta.clone(), Some(wanted))
+			.await?;
 		Ok(meta)
 	}
 }
 
-/// Files to fetch from a peer manifest: the rootfs and meta always, the
-/// snapshot only when reusable here. Rejects manifests missing either.
+/// Files to fetch from a peer manifest: the rootfs, its macOS files and meta
+/// always, the snapshot only when reusable here. Rejects manifests missing any.
 fn select_fetch_files(
 	manifest: &ArtifactManifest,
 	with_snapshot: bool,
 ) -> Result<Vec<ArtifactFile>> {
-	for required in [ROOTFS, META] {
-		if !manifest.files.iter().any(|f| f.path == required) {
+	let macos: &[&str] = if manifest.info.guest_os.is_linux() {
+		&[]
+	} else {
+		&[AUX, IDENTITY]
+	};
+	for required in [ROOTFS, META].iter().chain(macos) {
+		if !manifest.files.iter().any(|f| f.path == *required) {
 			bail!("peer manifest lacks {required}");
 		}
 	}
@@ -864,16 +909,19 @@ fn validate_id(id: &str) -> Result<()> {
 }
 
 /// Hashes every served file of a build directory: `rootfs.ext4` (plus its
-/// raw base `rootfs.ext4.base` when it is a block overlay), `meta.json`, and
-/// everything below `snapshot/`, sorted by path.
+/// raw base `rootfs.ext4.base` when it is a block overlay, or the files beside
+/// a macOS disk), `meta.json`, and everything below `snapshot/`, sorted by
+/// path.
 fn hash_tree(dir: &Path) -> Result<Vec<ArtifactFile>> {
 	let mut files = Vec::new();
 	for name in [ROOTFS, META] {
 		files.push(sparse::describe(dir, name)?);
 	}
 	let base = copy::disk_base(Path::new(ROOTFS));
-	if dir.join(&base).is_file() {
-		files.push(sparse::describe(dir, &base.to_string_lossy())?);
+	for name in [base.to_string_lossy().as_ref(), AUX, IDENTITY] {
+		if dir.join(name).is_file() {
+			files.push(sparse::describe(dir, name)?);
+		}
 	}
 	let snapshot = dir.join(SNAPSHOT);
 	if snapshot.is_dir() {
@@ -973,6 +1021,7 @@ mod tests {
 			build_id:        id.into(),
 			node_id:         NodeId(1),
 			arch:            "aarch64".into(),
+			guest_os:        crate::api::GuestOs::Linux,
 			backend:         "hvf".into(),
 			cpu_baseline:    "m4".into(),
 			has_snapshot:    true,
@@ -1123,6 +1172,30 @@ mod tests {
 		assert!(store.delete("b1").await.unwrap());
 		assert!(!dir.exists());
 		assert!(!store.delete("b1").await.unwrap());
+	}
+
+	#[tokio::test]
+	async fn a_macos_build_is_served_and_fetched_with_all_its_files() {
+		let data = tempfile::tempdir().unwrap();
+		let store =
+			ArtifactStore::new(data.path(), host(), "s".into(), reqwest::Client::new()).unwrap();
+		let dir = store.build_dir("m1").unwrap();
+		std::fs::create_dir_all(&dir).unwrap();
+		for file in [ROOTFS, AUX, IDENTITY] {
+			std::fs::write(dir.join(file), file).unwrap();
+		}
+		let mut macos = meta("m1");
+		macos.info.guest_os = crate::api::GuestOs::Macos;
+		macos.info.has_snapshot = false;
+		store.commit("m1", macos).await.unwrap();
+
+		let mut manifest = store.manifest("m1").await.unwrap().unwrap();
+		let fetched = select_fetch_files(&manifest, false).unwrap();
+		let paths: Vec<&str> = fetched.iter().map(|f| f.path.as_str()).collect();
+		assert_eq!(paths, [AUX, IDENTITY, META, ROOTFS]);
+		// Without its boot storage the disk cannot start: not a copy.
+		manifest.files.retain(|f| f.path != AUX);
+		select_fetch_files(&manifest, false).unwrap_err();
 	}
 
 	#[tokio::test]
@@ -1304,6 +1377,50 @@ mod tests {
 			.filter(|name| name.starts_with('.'))
 			.collect();
 		assert!(hidden.is_empty(), "staging dirs cleaned up: {hidden:?}");
+	}
+
+	/// A macOS disk is hashed only on request, so the manifest a fetch leaves
+	/// behind is what spares the next peer request a full pass over it. The next
+	/// peer must be able to fetch the build with it.
+	#[tokio::test]
+	async fn a_fetched_build_has_its_manifest_without_being_hashed_again() {
+		let data = tempfile::tempdir().unwrap();
+		let peer = ArtifactStore::new(
+			data.path(),
+			HostIdentity { node_id: NodeId(1), ..host() },
+			"s".into(),
+			reqwest::Client::new(),
+		)
+		.unwrap();
+		let dir = peer.build_dir("m1").unwrap();
+		std::fs::create_dir_all(&dir).unwrap();
+		// A disk with holes around its data.
+		let disk = std::fs::File::create(dir.join(ROOTFS)).unwrap();
+		disk.set_len(16 << 20).unwrap();
+		std::os::unix::fs::FileExt::write_all_at(&disk, &[7; 4096], 8 << 20).unwrap();
+		for file in [AUX, IDENTITY] {
+			std::fs::write(dir.join(file), file).unwrap();
+		}
+		let mut macos = meta("m1");
+		macos.info.guest_os = crate::api::GuestOs::Macos;
+		macos.info.has_snapshot = false;
+		peer.commit("m1", macos).await.unwrap();
+		let url = serve_peer(peer, Peer::Current).await.url;
+
+		let (_local_dir, local) = empty_store();
+		local.fetch("m1", &[url]).await.unwrap();
+		let cached = local.build_dir("m1").unwrap().join(MANIFEST);
+		let written: ArtifactManifest =
+			serde_json::from_slice(&std::fs::read(&cached).expect("written by the fetch")).unwrap();
+		assert_eq!(written.info.node_id, NodeId(7), "describes this node's copy");
+
+		// The next peer verifies every file it fetches from this copy against it.
+		let url = serve_peer(local, Peer::Current).await.url;
+		let (_next_dir, next) = empty_store();
+		next.fetch("m1", &[url]).await.unwrap();
+		let disk = std::fs::read(next.build_dir("m1").unwrap().join(ROOTFS)).unwrap();
+		assert_eq!(disk.len(), 16 << 20);
+		assert!(disk[8 << 20..][..4096].iter().all(|&byte| byte == 7));
 	}
 
 	#[tokio::test]

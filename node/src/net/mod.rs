@@ -13,18 +13,20 @@ mod tap;
 
 use std::{
 	net::{IpAddr, Ipv4Addr},
+	path::Path,
 	sync::{
 		Arc, OnceLock, Weak,
 		atomic::{AtomicBool, AtomicUsize, Ordering},
 	},
 };
 
-use anyhow::{anyhow, bail, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 pub use self::lease::{Block, LEASE_PREFIX, LeaseAllocator};
 use crate::{
+	api::NetworkPolicy,
 	egress::{
 		Egress,
 		policy::{self, Cidr},
@@ -98,7 +100,10 @@ impl TapLease {
 /// How this node networks its VMs, resolved at start.
 #[derive(Debug)]
 enum Backend {
-	User,
+	User {
+		/// Compiles the filter of build VMs ([`NetManager::set_egress`]).
+		egress: OnceLock<Egress>,
+	},
 	Tap {
 		/// This network namespace's TAPs, held for the node's lifetime
 		/// ([`tap::claim`]).
@@ -198,7 +203,7 @@ impl NetManager {
 			(NetMode::User, true) => {
 				bail!("--net user is not supported on Linux (the VMM needs a TAP); use --net tap")
 			},
-			(NetMode::User | NetMode::Auto, false) => Backend::User,
+			(NetMode::User | NetMode::Auto, false) => Backend::User { egress: OnceLock::new() },
 			(NetMode::Tap, false) => bail!("--net tap is only supported on Linux; use --net user"),
 			(NetMode::Tap | NetMode::Auto, true) => {
 				let pool = LeaseAllocator::new(pool)?;
@@ -233,7 +238,7 @@ impl NetManager {
 	/// Capacity features advertised in gossip (`net-user` / `net-tap`).
 	pub fn features(&self) -> Vec<String> {
 		match self.backend {
-			Backend::User => vec!["net-user".into()],
+			Backend::User { .. } => vec!["net-user".into()],
 			Backend::Tap { .. } => vec!["net-tap".into()],
 			Backend::Unavailable(_) => Vec::new(),
 		}
@@ -241,18 +246,33 @@ impl NetManager {
 
 	/// Hands over the node's egress enforcement: TAPs set up from now on get
 	/// its hooks with closed policy chains ([`Egress::prepare_tap`]), and TAP
-	/// teardown removes them. Call once, right after egress started.
+	/// teardown removes them; build VMs on user-mode NAT get its filter
+	/// ([`Self::build_filter`]). Call once, right after egress started.
 	pub fn set_egress(&self, egress: Egress) {
-		if let Backend::Tap { egress: slot, .. } = &self.backend {
+		if let Backend::Tap { egress: slot, .. } | Backend::User { egress: slot } = &self.backend {
 			let _ = slot.set(egress);
 		}
 	}
 
 	fn egress(&self) -> Option<&Egress> {
 		match &self.backend {
-			Backend::Tap { egress, .. } => egress.get(),
-			_ => None,
+			Backend::Tap { egress, .. } | Backend::User { egress } => egress.get(),
+			Backend::Unavailable(_) => None,
 		}
+	}
+
+	/// VMM arguments that keep a build VM on user-mode NAT off the always-denied
+	/// ranges, written to `policy_path`; none with TAPs. That NAT opens its
+	/// connections as this process: without the filter a build would reach the
+	/// host's own loopback services, past any firewall.
+	pub fn build_filter(&self, policy_path: &Path) -> anyhow::Result<Vec<String>> {
+		let Backend::User { egress } = &self.backend else {
+			return Ok(Vec::new());
+		};
+		egress
+			.get()
+			.context("egress enforcement has not started")?
+			.user_net_args(policy_path, &NetworkPolicy::default())
 	}
 
 	/// Allocates and plumbs a network attachment for a sandbox VM; on Linux a
@@ -260,7 +280,7 @@ impl NetManager {
 	/// [`Egress::attach`].
 	pub async fn acquire(self: &Arc<Self>) -> anyhow::Result<NetLease> {
 		match &self.backend {
-			Backend::User => Ok(self.lease(None, false)),
+			Backend::User { .. } => Ok(self.lease(None, false)),
 			Backend::Unavailable(reason) => bail!("{reason}"),
 			Backend::Tap { ready, .. } => {
 				let slot = ready.lock().pop();
@@ -277,11 +297,12 @@ impl NetManager {
 		}
 	}
 
-	/// Allocates a fresh network attachment without egress hooks (template
-	/// build VMs have unrestricted egress); it never enters the ready pool.
+	/// Allocates a fresh network attachment without egress hooks, for template
+	/// build VMs; it never enters the ready pool. TAPs then have unrestricted
+	/// egress, user-mode NAT still needs [`Self::build_filter`].
 	pub async fn acquire_unfiltered(self: &Arc<Self>) -> anyhow::Result<NetLease> {
 		match &self.backend {
-			Backend::User => Ok(self.lease(None, false)),
+			Backend::User { .. } => Ok(self.lease(None, false)),
 			Backend::Unavailable(reason) => bail!("{reason}"),
 			Backend::Tap { .. } => {
 				let lease = self.lease(Some(self.allocate()?), false);
@@ -458,7 +479,7 @@ impl NetManager {
 					bail!("recovered TAP lease {} is already in use", lease.index);
 				}
 			},
-			(Backend::User, None) => {},
+			(Backend::User { .. }, None) => {},
 			_ => bail!("recovered network attachment does not match this node's networking mode"),
 		}
 		Ok(self.lease(tap, false))
@@ -631,7 +652,8 @@ mod tests {
 
 	#[test]
 	fn guest_config_matches_lease_or_slirp() {
-		let manager = Arc::new(NetManager { backend: Backend::User, dns: resolvers(&[]) });
+		let backend = Backend::User { egress: OnceLock::new() };
+		let manager = Arc::new(NetManager { backend, dns: resolvers(&[]) });
 		let user = manager.lease(None, false);
 		assert_eq!(user.guest_config().ip, "10.0.2.15");
 		assert_eq!(user.vm_net(), VmNet::User);

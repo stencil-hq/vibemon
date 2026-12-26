@@ -21,6 +21,7 @@ pub mod host;
 pub mod initramfs;
 pub mod lazy_resume;
 pub mod logs;
+pub mod macos;
 pub mod metrics;
 pub mod net;
 pub mod oci;
@@ -124,6 +125,18 @@ impl Node {
 		} else {
 			config.boot_concurrency
 		};
+		anyhow::ensure!(
+			config.macos_slots == 0 || cfg!(all(target_os = "macos", target_arch = "aarch64")),
+			"--macos-slots requires an Apple Silicon Mac"
+		);
+		anyhow::ensure!(
+			config.macos_slots <= macos::MAX_SLOTS,
+			"--macos-slots is at most {}: Apple allows no more macOS guests per Mac",
+			macos::MAX_SLOTS
+		);
+		let macos_slots = macos::MacosSlots::new(config.macos_slots);
+		let macos_images = config.macos_images.clone();
+		let macos_memory_pause = config.macos_memory_pause;
 		let vms = VmRuntime::new(VmRuntimeConfig {
 			vmon_bin: config.vmon_bin.clone(),
 			run_dir: config.run_dir.clone(),
@@ -165,9 +178,18 @@ impl Node {
 				http,
 				registry_mirror: config.registry_mirror.clone(),
 				object_store: config.object_store.clone(),
+				macos: macos::MacosBuilds {
+					slots:  macos_slots.clone(),
+					images: macos_images.clone(),
+					agent:  assets::resolve_macos_agent(
+						config.macos_agent.as_deref(),
+						&config.vmon_bin,
+					)?,
+				},
 			},
 			vms.clone(),
 		)?;
+		builder.end_orphaned_vms().await;
 		let volumes = VolumeStore::new(config.volumes_root()).context("opening volume root")?;
 		let sandboxes = SandboxManager::new(
 			ManagerConfig {
@@ -180,6 +202,8 @@ impl Node {
 				lazy_resume: config.lazy_resume,
 				s3_mounts_allow_private: config.s3_mounts_allow_private,
 				gpus,
+				macos_slots: macos_slots.clone(),
+				macos_memory_pause,
 			},
 			vms,
 			builder.clone(),
@@ -254,7 +278,10 @@ impl Node {
 			tokio::spawn(async move {
 				let mut ticker = tokio::time::interval(CAPACITY_INTERVAL);
 				loop {
-					ticker.tick().await;
+					tokio::select! {
+						_ = ticker.tick() => {},
+						() = macos_slots.changed() => {},
+					}
 					let usage = sandboxes.usage();
 					// Sysfs reads (GPU discovery) stay off the async workers.
 					let host_gpus = {
@@ -263,23 +290,35 @@ impl Node {
 							.await
 							.unwrap_or_default()
 					};
+					let mut features = features.clone();
+					if macos_slots.total() > 0 {
+						// Read every time: images are prepared while the node runs.
+						let images = macos::image::list(&macos_images);
+						features.extend(
+							images
+								.iter()
+								.map(|name| format!("{}{name}", macos::image::FEATURE_PREFIX)),
+						);
+					}
 					let capacity = NodeCapacity {
-						arch:           arch.clone(),
-						backend:        host::backend().to_owned(),
-						os:             host::os().to_owned(),
-						cpu_model:      cpu_model.clone(),
-						cpu_baseline:   cpu_baseline.clone(),
-						cpus:           overrides.cpus.unwrap_or_else(host::cpus),
-						memory_mb:      overrides.memory_mb.unwrap_or_else(host::memory_mb),
-						disk_free_mb:   host::disk_free_mb(&data_dir),
-						vcpus_used:     usage.vcpus,
+						arch: arch.clone(),
+						backend: host::backend().to_owned(),
+						os: host::os().to_owned(),
+						cpu_model: cpu_model.clone(),
+						cpu_baseline: cpu_baseline.clone(),
+						cpus: overrides.cpus.unwrap_or_else(host::cpus),
+						memory_mb: overrides.memory_mb.unwrap_or_else(host::memory_mb),
+						disk_free_mb: host::disk_free_mb(&data_dir),
+						vcpus_used: usage.vcpus,
 						memory_used_mb: usage.memory_mb,
-						sandboxes:      usage.sandboxes,
-						builds:         builder.running(),
-						draining:       false,
-						features:       features.clone(),
-						cached_builds:  builder.artifacts().cached_builds(),
-						gpus:           host_gpus,
+						sandboxes: usage.sandboxes,
+						builds: builder.running(),
+						draining: false,
+						features,
+						cached_builds: builder.artifacts().cached_builds(),
+						gpus: host_gpus,
+						macos_slots: macos_slots.total(),
+						macos_used: macos_slots.used(),
 					};
 					cluster.update_meta(|meta| {
 						let draining = meta.node.as_ref().is_some_and(|node| node.draining);

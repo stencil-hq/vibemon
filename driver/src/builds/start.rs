@@ -2,16 +2,20 @@
 //! (`POST /v2/templates/{id}/builds/{buildID}`), cancellation, and template
 //! deletion (ARCHITECTURE.md §8.6, §9.1).
 
-use std::collections::{BTreeSet, HashMap};
+use std::{
+	cmp::Reverse,
+	collections::{BTreeSet, HashMap},
+};
 
 use serde::Deserialize;
 use vmon_cluster::{MemberMeta, NodeId};
-use vmon_node::api::{
-	BuildBase, BuildReason, BuildStep, RegistryAuth, StartBuild, TemplateVersion,
+use vmon_node::{
+	api::{BuildBase, BuildReason, BuildStep, GuestOs, RegistryAuth, StartBuild, TemplateVersion},
+	macos::image,
 };
 
 use super::{
-	artifact_sources,
+	artifacts::holder_nodes,
 	files::file_location,
 	names::{
 		StepInput, build_tags, lower_steps, new_template_id, parse_name,
@@ -21,6 +25,7 @@ use super::{
 };
 use crate::{
 	error::{ApiError, ApiResult},
+	scheduler,
 	state::AppState,
 	store::{
 		Team,
@@ -208,7 +213,15 @@ pub async fn start_build(
 	let steps = lower_steps(&req.steps).map_err(ApiError::bad_request)?;
 	let file_sources = file_sources(state, &template.id, &steps).await?;
 
+	let macos_image = from_image.and_then(|image| image.strip_prefix(image::PREFIX));
+	if macos_image.is_some_and(|name| !image::is_valid_name(name)) {
+		return Err(ApiError::bad_request("invalid macOS image name in fromImage"));
+	}
 	let (base, required_arch, start_cmd, ready_cmd) = match (from_image, from_template) {
+		(Some(_), _) if let Some(name) = macos_image => {
+			let base = BuildBase::MacosImage { name: name.to_owned() };
+			(base, None, req.start_cmd.clone(), req.ready_cmd.clone())
+		},
 		(Some(image), _) => {
 			let base = BuildBase::Image {
 				image:    image.to_owned(),
@@ -219,7 +232,7 @@ pub async fn start_build(
 		(None, Some(parent_ref)) => {
 			let parent = parent_build(state, team, parent_ref).await?;
 			let arch = parent.arch.clone();
-			let sources = artifact_sources(state, &parent.id).await?;
+			let sources = holder_nodes(state, &parent.id, &state.node_members()).await?;
 			if sources.is_empty() {
 				return Err(ApiError::unavailable(format!(
 					"no node holding template '{parent_ref}' is available right now"
@@ -231,14 +244,13 @@ pub async fn start_build(
 			} else {
 				(req.start_cmd.clone(), req.ready_cmd.clone())
 			};
-			let base = BuildBase::Build {
-				build_id: parent.id.clone(),
-				sources:  sources.into_iter().map(|s| s.node_id).collect(),
-			};
+			let base =
+				BuildBase::Build { build_id: parent.id.clone(), sources, guest_os: parent.guest_os() };
 			(base, arch, start_cmd, ready_cmd)
 		},
 		(None, None) => unreachable!("validated above"),
 	};
+	let guest_os = base.guest_os();
 
 	for other in state
 		.store
@@ -255,14 +267,40 @@ pub async fn start_build(
 		"fromImageRegistry": req.from_image_registry.as_ref().map(registry_kind),
 		"force": req.force,
 		"steps": steps,
+		// Kept verbatim by older drivers, unlike `artifact.guestOs`.
+		"guestOs": guest_os,
 	});
 	let statuses = node_statuses(state).await?;
-	let candidates = builder_candidates(&state.node_members(), required_arch.as_deref(), &statuses);
+	let parent_holders = match &base {
+		BuildBase::Build { sources, .. } => sources.as_slice(),
+		_ => &[],
+	};
+	let mut candidates = builder_candidates(
+		&state.node_members(),
+		required_arch.as_deref(),
+		guest_os,
+		parent_holders,
+		&statuses,
+	);
+	if let Some(name) = macos_image {
+		candidates.retain(|(_, meta)| has_macos_image(meta, name));
+		if candidates.is_empty() {
+			return Err(
+				ApiError::unavailable(format!("no available node has the macOS image '{name}'"))
+					.with_code("sandbox_no_compatible_node"),
+			);
+		}
+	}
 	if candidates.is_empty() {
 		return Err(
-			ApiError::unavailable(match required_arch {
-				Some(arch) => format!("no {arch} node is available to build this template"),
-				None => "no node is available to build templates".into(),
+			ApiError::unavailable(match (guest_os, required_arch) {
+				(GuestOs::Macos, _) => {
+					"no node that runs macOS guests is available to build this template".into()
+				},
+				(GuestOs::Linux, Some(arch)) => {
+					format!("no {arch} node is available to build this template")
+				},
+				(GuestOs::Linux, None) => "no node is available to build templates".into(),
 			})
 			.with_code("sandbox_no_compatible_node"),
 		);
@@ -455,17 +493,25 @@ async fn node_statuses(state: &AppState) -> ApiResult<HashMap<NodeId, String>> {
 }
 
 /// Builder candidates in preference order: alive nodes with capacity info,
-/// not draining (by gossip or admin status), of `required_arch` — else of
-/// the most common architecture (ties prefer `x86_64`) — by free capacity.
+/// not draining (by gossip or admin status), running `guest_os` guests, of
+/// `required_arch` — else of the most common architecture (ties prefer
+/// `x86_64`) — by free capacity. A macOS build waits on its node for a slot
+/// and copies a parent it lacks as a whole image, so nodes with a free slot
+/// come first, then those among `parent_holders`.
 pub(super) fn builder_candidates(
 	members: &[(NodeId, MemberMeta)],
 	required_arch: Option<&str>,
+	guest_os: GuestOs,
+	parent_holders: &[NodeId],
 	statuses: &HashMap<NodeId, String>,
 ) -> Vec<(NodeId, MemberMeta)> {
 	let eligible: Vec<&(NodeId, MemberMeta)> = members
 		.iter()
 		.filter(|(id, meta)| {
-			meta.node.as_ref().is_some_and(|cap| !cap.draining)
+			meta
+				.node
+				.as_ref()
+				.is_some_and(|cap| !cap.draining && scheduler::runs_guest(cap, guest_os))
 				&& statuses.get(id).is_none_or(|status| status == "ready")
 		})
 		.collect();
@@ -491,8 +537,30 @@ pub(super) fn builder_candidates(
 		.filter(|(_, meta)| meta.node.as_ref().is_some_and(|cap| cap.arch == arch))
 		.cloned()
 		.collect();
-	out.sort_by_key(|(id, meta)| (std::cmp::Reverse(free_score(meta)), *id));
+	out.sort_by_key(|(id, meta)| {
+		let macos = !guest_os.is_linux();
+		let free_slot = macos
+			&& meta
+				.node
+				.as_ref()
+				.is_some_and(|cap| cap.macos_used < cap.macos_slots);
+		(
+			Reverse(free_slot),
+			Reverse(macos && parent_holders.contains(id)),
+			Reverse(free_score(meta)),
+			*id,
+		)
+	});
 	out
+}
+
+/// Whether a node advertises the prepared macOS image `name`.
+fn has_macos_image(meta: &MemberMeta, name: &str) -> bool {
+	meta.node.as_ref().is_some_and(|cap| {
+		cap.features
+			.iter()
+			.any(|feature| feature.strip_prefix(image::FEATURE_PREFIX) == Some(name))
+	})
 }
 
 /// Free capacity score: memory headroom plus 1 GiB per free vCPU, minus
@@ -552,6 +620,8 @@ mod tests {
 			features: vec![],
 			cached_builds: vec![],
 			gpus: vec![],
+			macos_slots: 0,
+			macos_used: 0,
 		};
 		let meta = MemberMeta {
 			roles:         Roles { node: true, driver: false },
@@ -578,16 +648,58 @@ mod tests {
 			node(3, "aarch64", 4000, 0, false),
 			node(4, "aarch64", 9000, 3, false),
 		];
-		assert_eq!(ids(&builder_candidates(&members, None, &HashMap::new())), [3, 4, 1]);
+		assert_eq!(ids(&builder_candidates(&members, None, GuestOs::Linux, &[], &HashMap::new())), [
+			3, 4, 1
+		]);
 	}
 
 	#[test]
 	fn arch_tie_prefers_x86_64_and_required_arch_is_a_hard_filter() {
 		let members = vec![node(1, "aarch64", 9000, 0, false), node(2, "x86_64", 1000, 0, false)];
-		assert_eq!(ids(&builder_candidates(&members, None, &HashMap::new())), [2]);
-		assert_eq!(ids(&builder_candidates(&members, Some("aarch64"), &HashMap::new())), [1]);
-		let candidates = builder_candidates(&members, Some("riscv64"), &HashMap::new());
+		assert_eq!(ids(&builder_candidates(&members, None, GuestOs::Linux, &[], &HashMap::new())), [
+			2
+		]);
+		let of_arch =
+			|arch| builder_candidates(&members, Some(arch), GuestOs::Linux, &[], &HashMap::new());
+		assert_eq!(ids(&of_arch("aarch64")), [1]);
+		let candidates = of_arch("riscv64");
 		assert!(candidates.is_empty(), "unexpected candidates: {candidates:?}");
+	}
+
+	#[test]
+	fn macos_bases_build_only_where_macos_guests_run() {
+		let mut members =
+			vec![node(1, "aarch64", 9000, 0, false), node(2, "aarch64", 1000, 0, false)];
+		let of_macos = |members: &[(NodeId, MemberMeta)]| {
+			ids(&builder_candidates(members, Some("aarch64"), GuestOs::Macos, &[], &HashMap::new()))
+		};
+		assert!(of_macos(&members).is_empty(), "ARM alone does not run macOS");
+		let cap = members[1].1.node.as_mut().unwrap();
+		cap.macos_slots = 1;
+		cap.features = vec!["net-user".into(), "macos-image:xcode-27".into()];
+		assert_eq!(of_macos(&members), [2]);
+
+		assert!(has_macos_image(&members[1].1, "xcode-27"));
+		assert!(!has_macos_image(&members[1].1, "xcode"), "a prefix is not the image");
+		assert!(!has_macos_image(&members[0].1, "xcode-27"));
+	}
+
+	#[test]
+	fn macos_builds_prefer_a_free_slot_then_the_parents_holders() {
+		let mac = |id, free_mem, used| {
+			let mut member = node(id, "aarch64", free_mem, 0, false);
+			let cap = member.1.node.as_mut().unwrap();
+			(cap.macos_slots, cap.macos_used) = (2, used);
+			member
+		};
+		let members = vec![mac(1, 9000, 2), mac(2, 1000, 1), mac(3, 500, 0)];
+		let order = |guest_os, holders: &[NodeId]| {
+			ids(&builder_candidates(&members, None, guest_os, holders, &HashMap::new()))
+		};
+		assert_eq!(order(GuestOs::Macos, &[]), [2, 3, 1], "a full Mac comes last");
+		assert_eq!(order(GuestOs::Macos, &[NodeId(1)]), [2, 3, 1], "a full holder waits too");
+		assert_eq!(order(GuestOs::Macos, &[NodeId(3)]), [3, 2, 1]);
+		assert_eq!(order(GuestOs::Linux, &[NodeId(3)]), [1, 2, 3], "Linux ranks by capacity");
 	}
 
 	#[test]
@@ -599,6 +711,6 @@ mod tests {
 		];
 		let statuses =
 			HashMap::from([(NodeId(2), "unhealthy".to_owned()), (NodeId(3), "ready".to_owned())]);
-		assert_eq!(ids(&builder_candidates(&members, None, &statuses)), [3]);
+		assert_eq!(ids(&builder_candidates(&members, None, GuestOs::Linux, &[], &statuses)), [3]);
 	}
 }

@@ -47,6 +47,20 @@ pub fn host_arch() -> &'static str {
 	}
 }
 
+/// The macOS guest agent: `explicit` (must exist), else `vmon-agent-macos`
+/// next to the `vmon` binary when there is one.
+pub fn resolve_macos_agent(
+	explicit: Option<&Path>,
+	vmon_bin: &Path,
+) -> anyhow::Result<Option<PathBuf>> {
+	if let Some(path) = explicit {
+		ensure!(path.is_file(), "macOS guest agent {} does not exist", path.display());
+		return Ok(Some(path.to_owned()));
+	}
+	let bundled = vmon_bin.with_file_name("vmon-agent-macos");
+	Ok(bundled.is_file().then_some(bundled))
+}
+
 fn sha256_file(path: &Path) -> anyhow::Result<String> {
 	let mut file = fs::File::open(path)?;
 	let mut hasher = Sha256::new();

@@ -34,16 +34,17 @@ impl TestApp {
 	async fn start() -> Self {
 		let db = TestStore::start().await;
 		let config = DriverConfig {
-			domain:         "vmon.test".into(),
-			public_url:     "http://api.vmon.test".into(),
-			admin_token:    Some(ADMIN_TOKEN.into()),
-			cluster_secret: crate::store::testing::SECRET.into(),
-			data_dir:       PathBuf::from("/nonexistent"),
-			default_limits: TeamLimits::default(),
-			shared_volumes: false,
-			object_store:   None,
-			ci_template:    "ci".into(),
-			ci_github_api:  "https://api.github.com".into(),
+			domain:            "vmon.test".into(),
+			public_url:        "http://api.vmon.test".into(),
+			admin_token:       Some(ADMIN_TOKEN.into()),
+			cluster_secret:    crate::store::testing::SECRET.into(),
+			data_dir:          PathBuf::from("/nonexistent"),
+			default_limits:    TeamLimits::default(),
+			shared_volumes:    false,
+			object_store:      None,
+			ci_template:       "ci".into(),
+			ci_macos_template: "ci-macos".into(),
+			ci_github_api:     "https://api.github.com".into(),
 		};
 		let keys = crypto::Keys::derive(config.cluster_secret.as_bytes());
 		let state = AppState::new(config, db.store.clone(), db.cluster.clone(), keys);

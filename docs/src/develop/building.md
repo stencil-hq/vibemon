@@ -69,7 +69,7 @@ Host recipes pick the platform implementation automatically: KVM on Linux, HVF o
 | `gpu-driver *args` | Build the guest kernels plus the NVIDIA GPU driver bundle `target/kernel/vmon-nvidia-<arch>/` (`kernel/build.sh --nvidia`). See [Guest kernel](../operate/kernel.md#nvidia-gpu-driver-bundle). |
 | `clean` | `cargo clean`. |
 | `license-check` | `cargo deny check licenses`. |
-| `local-release target` | Package release binaries and guest assets for `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl` without uploading (`scripts/package-local-release.sh`). |
+| `local-release target` | Package release binaries for `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` or, on an Apple Silicon Mac, `aarch64-apple-darwin`, and the guest assets for the Linux targets, without uploading (`scripts/package-local-release.sh`). |
 | `lima-build`, `lima-run`, `lima-test`, `lima-integration`, `lima-smoke`, `lima-soak`, `lima-seccomp-audit`, `lima-shell` | Linux tasks inside a Lima VM with nested KVM, from macOS. `lima-build` always builds release; `lima-run` runs `vmon vmm`; `lima-smoke` does not build the musl agent. |
 
 The Lima recipes use the instance `kvm` (`VMON_LIMA_VM`) and expect this checkout at the same path inside the guest (`LIMA_REPO`). Create the instance with:

@@ -59,7 +59,18 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked --target aarch64-unknown-linux-gnu -- -D warnings
 
       - name: Test
-        run: cargo test --locked
+        run: cargo test --workspace --exclude vmon-agent --locked
+
+      - name: Test guest agent
+        run: |
+          cargo test -p vmon-agent --locked -- --skip provision:: --skip unpack::
+
+      # Changing file owners and creating device nodes needs root.
+      - name: Test guest agent provisioning and unpacking as root
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
+        run: |
+          cargo test -p vmon-agent --lib --locked -- provision:: unpack::
 
       # The musl targets come with the toolchain (rust-toolchain.toml).
       - name: Install Zig linker
@@ -109,8 +120,12 @@ jobs:
       - name: Codesign HVF binary
         run: just codesign
 
-      - name: Compile tests
-        run: cargo test --locked --no-run
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Tests that boot VMs skip themselves without VMON_E2E=1.
+      - name: Test
+        run: cargo test --workspace --locked
 
   windows:
     name: Windows x86_64 WHP

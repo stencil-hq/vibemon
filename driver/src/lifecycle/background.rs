@@ -16,7 +16,7 @@ use std::{
 use chrono::Utc;
 use parking_lot::Mutex;
 use vmon_cluster::{NodeId, gossip::MemberState};
-use vmon_node::api::{PauseSandbox, RouteState, SandboxInfo, SandboxState as NodeSandboxState};
+use vmon_node::api::{RouteState, SandboxInfo, SandboxState as NodeSandboxState};
 
 use super::{
 	KillReason, now_ms, parse_node,
@@ -343,10 +343,7 @@ async fn reconcile_listed(
 		tracing::warn!(sandbox = id, node = %node, "re-pausing a sandbox resumed without a route");
 		let gpus = state.store.sandbox(id).await?.map_or(0, |row| row.gpus);
 		let memory = super::limits::captures_memory(true, gpus);
-		if let Err(error) = client
-			.pause_sandbox(id, &PauseSandbox { memory, handover: false })
-			.await
-		{
+		if let Err(error) = super::node_pause(&client, id, memory, true).await {
 			tracing::warn!(%error, sandbox = id, "re-pausing failed");
 		}
 		return Ok(());

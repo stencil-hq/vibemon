@@ -32,6 +32,10 @@ use std::{
 /// `/sys/class/virtio-ports/<dev>/name` for the `/dev/<dev>` character device.
 pub const AGENT_PORT_NAME: &str = "vmon.gc4";
 
+/// vsock port a macOS guest agent serves the same channel on. The agent
+/// listens and the VMM connects, so either side can restart.
+pub const AGENT_VSOCK_PORT: u32 = 4904;
+
 /// Name of the virtio-console port for structured guest log lines
 /// (`vmon-log:{json}`).
 ///
@@ -118,6 +122,7 @@ ops! {
 	/// `{}` → `{ok, version, arch}`.
 	Ping = "ping",
 	/// `{}` → `{ok, cpu_ticks, disk_sectors, network_bytes}` (cumulative).
+	/// Linux guests only.
 	Activity = "activity",
 	/// `{cmd:[..], cwd?, env?:{K:V}, tty?, user?:name|uid}` → no RESP on
 	/// success; `STDOUT`/`STDERR` frames then `EXIT {code, signal}`. The host

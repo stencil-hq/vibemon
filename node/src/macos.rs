@@ -1,0 +1,347 @@
+//! macOS guests on this node: the slots they run in and the files they run
+//! from.
+//!
+//! Apple allows two running macOS guests per Mac and its framework refuses a
+//! third, so every boot of one, sandbox or build, first takes a slot here. The
+//! node is the authority: a driver only sees slots through gossip.
+
+pub mod image;
+
+use std::{
+	fs, io,
+	path::{Path, PathBuf},
+	sync::Arc,
+	time::Duration,
+};
+
+use parking_lot::Mutex;
+use tokio::{
+	sync::{Notify, OwnedSemaphorePermit, Semaphore},
+	time::Instant,
+};
+
+use crate::{
+	artifacts::copy::{clone_disk, move_disk, remove_disk},
+	server::ApiError,
+};
+
+/// Most macOS guests Apple lets one Mac run at once.
+pub const MAX_SLOTS: u32 = 2;
+/// How long a slot a build freed is left to sandboxes: longer than the driver
+/// takes to learn of it and retry a queued CI job (every 15 s).
+const SANDBOX_TURN: Duration = Duration::from_secs(20);
+
+/// Auxiliary storage of a guest or template, beside its disk.
+pub const AUX: &str = "aux.img";
+/// Platform identity of a guest or template, beside its disk.
+pub const IDENTITY: &str = "identity.json";
+/// Marks a complete saved state (written last by the VMM's `snapshot`).
+const SAVED_STATE: &str = "state.vzvmsave";
+
+/// Whether `dir` holds a saved macOS guest that can be resumed.
+pub fn is_saved_state(dir: &Path) -> bool {
+	dir.join(SAVED_STATE).is_file()
+}
+
+/// The files one macOS guest or template consists of. A Linux guest has only
+/// the disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestFiles {
+	pub disk:     PathBuf,
+	pub aux:      PathBuf,
+	pub identity: PathBuf,
+}
+
+impl GuestFiles {
+	/// The files kept in `dir` beside the disk image `disk`.
+	pub fn new(dir: &Path, disk: PathBuf) -> Self {
+		Self { disk, aux: dir.join(AUX), identity: dir.join(IDENTITY) }
+	}
+
+	/// Copies these quiescent files to `to`, replacing what is there. The disk
+	/// is an APFS clone. With `new_guest` the copy drops the machine ID, so its
+	/// first boot creates its own: two running guests must not share one, and
+	/// a saved guest resumes only with the one it had.
+	pub fn clone_to(&self, to: &Self, new_guest: bool) -> io::Result<()> {
+		let mut identity: serde_json::Map<String, serde_json::Value> =
+			serde_json::from_slice(&fs::read(&self.identity)?)?;
+		if new_guest {
+			identity.remove("machineId");
+		}
+		to.remove()?;
+		clone_disk(&self.disk, &to.disk)?;
+		fs::copy(&self.aux, &to.aux)?;
+		fs::write(&to.identity, serde_json::to_vec(&identity)?)
+	}
+
+	/// Renames the files that exist to `to`.
+	pub fn move_to(&self, to: &Self) -> io::Result<()> {
+		move_disk(&self.disk, &to.disk)?;
+		for (from, to) in [(&self.aux, &to.aux), (&self.identity, &to.identity)] {
+			match fs::rename(from, to) {
+				Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+				_ => {},
+			}
+		}
+		Ok(())
+	}
+
+	/// Deletes the files; missing ones are fine.
+	pub fn remove(&self) -> io::Result<()> {
+		remove_disk(&self.disk)?;
+		for file in [&self.aux, &self.identity] {
+			match fs::remove_file(file) {
+				Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+				_ => {},
+			}
+		}
+		Ok(())
+	}
+}
+
+/// One running macOS guest's slot; free again once every clone is dropped.
+/// Whoever watches the VMM process keeps one, so a slot is never free while its
+/// guest runs.
+#[derive(Clone, Debug)]
+pub struct MacosSlot {
+	_held: Arc<HeldSlot>,
+}
+
+#[derive(Debug)]
+struct HeldSlot {
+	/// `None` only while dropping.
+	permit: Option<OwnedSemaphorePermit>,
+	slots:  MacosSlots,
+	build:  bool,
+}
+
+impl Drop for HeldSlot {
+	fn drop(&mut self) {
+		// Set before the slot is free, so no build can take it in between.
+		if self.build {
+			*self.slots.builds_from.lock() = Instant::now() + SANDBOX_TURN;
+		}
+		// Freed first: whoever is notified must see the slot free.
+		self.permit.take();
+		self.slots.changed.notify_one();
+		self.slots.freed.notify_one();
+	}
+}
+
+/// The macOS guest slots of this node.
+///
+/// A template build waits here for a slot; a sandbox is turned away when none
+/// is free and asks again later. So they take turns, and neither starves the
+/// other: a slot a sandbox frees goes to the build waiting longest at once, and
+/// one a build frees is left to sandboxes for [`SANDBOX_TURN`] before the next
+/// build may take it.
+#[derive(Clone, Debug)]
+pub struct MacosSlots {
+	total:       u32,
+	free:        Arc<Semaphore>,
+	changed:     Arc<Notify>,
+	/// Wakes the build that waits for a slot.
+	freed:       Arc<Notify>,
+	/// Until then, a free slot is for sandboxes only.
+	builds_from: Arc<Mutex<Instant>>,
+	/// Held by the one build waiting for a slot; the others queue behind it.
+	next_build:  Arc<tokio::sync::Mutex<()>>,
+}
+
+impl MacosSlots {
+	/// `total` slots; 0 (the default) = this node runs no macOS guests.
+	pub fn new(total: u32) -> Self {
+		Self {
+			total,
+			free: Arc::new(Semaphore::new(total as usize)),
+			changed: Arc::default(),
+			freed: Arc::default(),
+			builds_from: Arc::new(Mutex::new(Instant::now())),
+			next_build: Arc::default(),
+		}
+	}
+
+	/// Waits until a slot was taken or freed since the last call. With so few
+	/// slots, drivers must learn of a change at once, not with the next periodic
+	/// report. For one waiting task.
+	pub async fn changed(&self) {
+		self.changed.notified().await;
+	}
+
+	fn slot(&self, permit: OwnedSemaphorePermit, build: bool) -> MacosSlot {
+		self.changed.notify_one();
+		let held = HeldSlot { permit: Some(permit), slots: self.clone(), build };
+		MacosSlot { _held: Arc::new(held) }
+	}
+
+	pub const fn total(&self) -> u32 {
+		self.total
+	}
+
+	pub fn used(&self) -> u32 {
+		let free = u32::try_from(self.free.available_permits()).unwrap_or(u32::MAX);
+		self.total.saturating_sub(free)
+	}
+
+	/// A slot for a sandbox: `busy` when none is free, so the driver tries
+	/// another node or queues the job.
+	pub fn try_take(&self) -> Result<MacosSlot, ApiError> {
+		let permit = Arc::clone(&self.free).try_acquire_owned().map_err(|_| {
+			ApiError::busy(if self.total == 0 {
+				"this node runs no macOS guests".to_owned()
+			} else {
+				format!("all {} macOS guest slots of this node are taken", self.total)
+			})
+		})?;
+		Ok(self.slot(permit, false))
+	}
+
+	/// A slot for a template build, which waits for its turn.
+	pub async fn take(&self) -> anyhow::Result<MacosSlot> {
+		anyhow::ensure!(self.total > 0, "this node runs no macOS guests");
+		let _next = self.next_build.lock().await;
+		loop {
+			let from = *self.builds_from.lock();
+			tokio::time::sleep_until(from).await;
+			match Arc::clone(&self.free).try_acquire_owned() {
+				// Read again: a build may have freed this slot just now.
+				Ok(permit) if *self.builds_from.lock() <= Instant::now() => {
+					return Ok(self.slot(permit, true));
+				},
+				Ok(_) => {},
+				Err(_) => self.freed.notified().await,
+			}
+		}
+	}
+}
+
+impl Default for MacosSlots {
+	fn default() -> Self {
+		Self::new(0)
+	}
+}
+
+/// What template builds of macOS guests need; the default builds none.
+#[derive(Clone, Debug, Default)]
+pub struct MacosBuilds {
+	/// Shared with the sandbox manager.
+	pub slots:  MacosSlots,
+	/// Directory of prepared images ([`image`]).
+	pub images: PathBuf,
+	/// macOS guest agent, installed over an older one in a base.
+	pub agent:  Option<PathBuf>,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_slot_is_taken_until_its_guest_is_gone() {
+		let slots = MacosSlots::new(2);
+		let first = slots.try_take().unwrap();
+		let _second = slots.try_take().unwrap();
+		assert_eq!(slots.used(), 2);
+		assert_eq!(slots.try_take().unwrap_err().code, "busy");
+		drop(first);
+		assert_eq!(slots.used(), 1);
+		let _third = slots.try_take().expect("the freed slot is available");
+	}
+
+	#[test]
+	fn a_new_guest_gets_its_own_machine_id_and_a_paused_one_keeps_it() {
+		let root = std::env::temp_dir().join(format!("vmon-macos-{}", std::process::id()));
+		let files = |name: &str| {
+			let dir = root.join(name);
+			fs::create_dir_all(&dir).unwrap();
+			GuestFiles::new(&dir, dir.join("rootfs.img"))
+		};
+		let (paused, resumed, created) = (files("paused"), files("resumed"), files("created"));
+		fs::write(&paused.disk, vec![7u8; 8192]).unwrap();
+		fs::write(&paused.aux, b"aux").unwrap();
+		fs::write(&paused.identity, br#"{"hardwareModel":"aGk=","machineId":"aWQ="}"#).unwrap();
+		fs::write(&created.aux, b"left over").unwrap();
+
+		paused.clone_to(&resumed, false).unwrap();
+		paused.clone_to(&created, true).unwrap();
+		let machine_id = |files: &GuestFiles| {
+			let identity: serde_json::Value =
+				serde_json::from_slice(&fs::read(&files.identity).unwrap()).unwrap();
+			assert_eq!(identity["hardwareModel"], "aGk=", "the disk boots on this model only");
+			identity.get("machineId").cloned()
+		};
+		assert_eq!(machine_id(&resumed), Some("aWQ=".into()));
+		assert_eq!(machine_id(&created), None);
+		assert_eq!(fs::read(&created.disk).unwrap(), vec![7u8; 8192]);
+		assert_eq!(fs::read(&created.aux).unwrap(), b"aux");
+		created.remove().unwrap();
+		created.remove().expect("removing nothing is fine");
+		fs::remove_dir_all(&root).unwrap();
+	}
+
+	#[tokio::test]
+	async fn taking_and_freeing_a_slot_are_reported_at_once() {
+		let slots = MacosSlots::new(1);
+		let within = std::time::Duration::from_secs(5);
+		let slot = slots.try_take().unwrap();
+		tokio::time::timeout(within, slots.changed())
+			.await
+			.expect("taking a slot is a change");
+		let waiting = tokio::spawn({
+			let slots = slots.clone();
+			async move {
+				slots.changed().await;
+				slots.used()
+			}
+		});
+		drop(slot);
+		let used = tokio::time::timeout(within, waiting)
+			.await
+			.expect("freeing a slot is a change")
+			.unwrap();
+		assert_eq!(used, 0, "the report must already count the slot as free");
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn queued_builds_and_sandboxes_take_turns() {
+		let slots = MacosSlots::new(1);
+		let queue = || {
+			let slots = slots.clone();
+			tokio::spawn(async move { slots.take().await.unwrap() })
+		};
+		let second = Duration::from_secs(1);
+		let running = slots.take().await.unwrap();
+		let (next, last) = (queue(), queue());
+		tokio::time::sleep(second).await;
+
+		// The build ends: a queued CI job, retried 15 s later, comes first.
+		drop(running);
+		tokio::time::sleep(Duration::from_secs(15)).await;
+		let sandbox = slots
+			.try_take()
+			.expect("the freed slot is left to sandboxes");
+		tokio::time::sleep(SANDBOX_TURN).await;
+		assert!(!next.is_finished() && !last.is_finished());
+
+		// The sandbox ends: now a build's turn, without a pause.
+		drop(sandbox);
+		let running = tokio::time::timeout(second, next)
+			.await
+			.expect("a slot a sandbox freed goes to the waiting build at once")
+			.unwrap();
+
+		// No sandbox wants it: the next build gets it after their turn.
+		drop(running);
+		tokio::time::timeout(SANDBOX_TURN + second, last)
+			.await
+			.expect("an unwanted slot goes to the next build")
+			.unwrap();
+	}
+
+	#[tokio::test]
+	async fn a_node_without_slots_refuses_instead_of_waiting() {
+		let slots = MacosSlots::new(0);
+		assert_eq!(slots.try_take().unwrap_err().code, "busy");
+		slots.take().await.unwrap_err();
+	}
+}

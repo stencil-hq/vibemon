@@ -62,7 +62,7 @@ A failed create deletes the record, so the key can be retried. The SDKs do not s
 | Allowed timeout on create, resume, v2 connect, fork | `> 0` and ≤ the team's `max_length_hours` (400 otherwise) |
 | Maximum lifetime | `max_length_hours` per execution, counted from the create or the latest resume |
 
-When the timeout expires, the raft leader's reaper (every 1 s) pauses the sandbox if it has `autoPause`, otherwise kills it. If an auto-pause fails, the sandbox is killed.
+When the timeout expires, the raft leader's reaper (every 1 s) pauses the sandbox if it has `autoPause`, otherwise kills it. If its memory cannot be saved, the auto-pause keeps the filesystem only; if that fails too, the sandbox is killed.
 
 | Call | Semantics |
 |---|---|
@@ -83,7 +83,7 @@ sbx.pause()                      # memory + filesystem
 
 - **Memory pause** (`memory` true, the default): the VMM snapshots the guest. When a fork base is available, RAM is written as a delta against it, so the RAM capture scales with pages written since the fork; otherwise it is a full snapshot. Resume restores guest processes and memory, but GC4 tunnel connections are reset.
 - **Filesystem pause** (`memory: false`, SDK `mode="filesystem"`): the guest agent requests a guest page-cache flush, the VM stops, and only the disk is kept. Resume cold-boots from the disk: processes and in-memory state are lost.
-- **Sandboxes running VMs** (x86_64 nodes with nested virtualization give every sandbox `/dev/kvm`; see [Nested virtualization](../operate/kernel.md#nested-virtualization-devkvm)): while VMs run inside the sandbox (Intel: while any VM exists; AMD: while one is executing at that moment), a memory pause answers 409 with `error_code` `nested_virtualization_active` and the sandbox keeps running. Memory snapshots and forks answer the same. Stop the VMs and retry, or pause filesystem-only. A timeout with `autoPause` kills such a sandbox, because a failed auto-pause kills.
+- **Sandboxes running VMs** (x86_64 nodes with nested virtualization give every sandbox `/dev/kvm`; see [Nested virtualization](../operate/kernel.md#nested-virtualization-devkvm)): while VMs run inside the sandbox (Intel: while any VM exists; AMD: while one is executing at that moment), a memory pause answers 409 with `error_code` `nested_virtualization_active` and the sandbox keeps running. Memory snapshots and forks answer the same. Stop the VMs and retry, or pause filesystem-only. A timeout with `autoPause` pauses such a sandbox filesystem-only.
 
 The paused state stays on the node that ran the sandbox. With `--object-store`, it is also uploaded in the background so another node can resume it. See [Pause artifacts](../operate/storage.md#pause-artifacts) and [Portable paused sandboxes](../operate/storage.md#portable-paused-sandboxes).
 

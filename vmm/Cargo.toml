@@ -62,6 +62,11 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Network
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block = "0.1"
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-virtualization = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 libslirp = { version = "4.3.2", default-features = false }
 

@@ -9,15 +9,16 @@ usage() {
     cat <<'EOF'
 Usage: scripts/package-local-release.sh --target <triple>
 
-Package the Rust binaries and architecture-matched guest assets locally.
-Nothing is uploaded or published.
+Package the Rust binaries and, for Linux targets, the architecture-matched guest
+assets locally. Nothing is uploaded or published.
 
 Supported release targets:
   x86_64-unknown-linux-musl
   aarch64-unknown-linux-musl
+  aarch64-apple-darwin        (on an Apple Silicon Mac; no guest assets)
 
 The Rust packaging step executes the target vmon CLI and validates the guest
-agent's ELF architecture. Cross-target packaging therefore requires a compatible
+agent's architecture. Cross-target packaging therefore requires a compatible
 target runtime (for example, qemu-user), and fails explicitly when one is
 unavailable.
 EOF
@@ -53,7 +54,7 @@ if [[ -z "${target}" ]]; then
 fi
 
 case "${target}" in
-    x86_64-unknown-linux-musl|aarch64-unknown-linux-musl) ;;
+    x86_64-unknown-linux-musl|aarch64-unknown-linux-musl|aarch64-apple-darwin) ;;
     *)
         echo "error: unsupported local release target: ${target}" >&2
         usage >&2
@@ -63,7 +64,10 @@ esac
 
 cd "${ROOT_DIR}"
 ./scripts/package-rust-release.sh --target "${target}"
-./scripts/package-guest-assets.sh --target "${target}"
+# Nodes on a Mac use the assets of aarch64-unknown-linux-musl for Linux guests.
+if [[ "${target}" != aarch64-apple-darwin ]]; then
+    ./scripts/package-guest-assets.sh --target "${target}"
+fi
 
 cat <<EOF
 Local release complete for ${target}.
