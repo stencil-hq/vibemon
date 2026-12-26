@@ -1732,9 +1732,12 @@ marks the row killed; otherwise it waits for the lock. Lifecycle operations
 run to completion in their own task even when the API client disconnects,
 so a client timeout never strands an admission slot, a transitional route,
 or a hidden fork template. The raft-leader driver runs:
-the **reaper** (every 1 s: routes past `endAtMs` → pause or kill; a route
-still in a transitional state with its lock free was abandoned by a dead
-driver → kill, except `migrating`, which is recovered first), the
+the **reaper** (every 1 s: routes past `endAtMs` → pause or kill; an automatic
+pause its node is too busy for or does not answer is tried again, one it
+refuses becomes a kill; a route still in a transitional state with its lock
+free was abandoned by a dead driver → kill, except `migrating`, which is
+recovered first, and `pausing` whose node completed the pause, which is
+recorded), the
 **evacuator** (every 5 s: on alive nodes that are draining — admin status
 or gossip flag — migrates unlocked running routes with more than 60 s
 left and, on nodes without the `object-store` feature, node-local paused
@@ -1751,7 +1754,9 @@ their create lock lapsed); running rows without a route, unlocked and
 started over 2 min ago, are marked killed; VMMs a node reports without a route on that node are killed, except
 a running VM whose row is paused on that node — a resume whose reply was
 lost — which is paused again, and a paused VM whose route still names that
-node (an interrupted migration's source pause); an unlocked `migrating`
+node: an interrupted migration's source pause, or a pause the node completed
+after its driver gave up or died (unlocked `running` or `pausing` route),
+which is recorded as if the reply had arrived; an unlocked `migrating`
 route on an alive node is recovered as in **Migration**; a failed resume call itself first asks the
 node whether the sandbox runs and then keeps it), and
 **housekeeping** (every 60 s: snapshot builds stuck in `building` and fork

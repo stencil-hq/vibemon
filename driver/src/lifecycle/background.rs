@@ -249,9 +249,15 @@ pub async fn reconcile(state: &AppState, departures: &mut Departures) -> ApiResu
 				mark_orphan_killed(state, id).await?;
 				return Ok(());
 			}
-			if let Some(info) = inventories
+			let listed = inventories
 				.get(&route.node_id)
-				.and_then(|l| l.iter().find(|i| i.sandbox_id == *id))
+				.and_then(|l| l.iter().find(|i| i.sandbox_id == *id));
+			if listed.is_some_and(|info| info.state == NodeSandboxState::Paused)
+				&& matches!(route.state, RouteState::Running | RouteState::Pausing)
+			{
+				return super::recover_pause(state, id).await;
+			}
+			if let Some(info) = listed
 				&& info.state == NodeSandboxState::Running
 				&& info.end_at_ms != route.end_at_ms
 				&& let Some((_, url)) = members.get(&route.node_id)

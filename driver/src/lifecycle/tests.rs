@@ -73,6 +73,8 @@ pub struct FakeNode {
 	/// Pauses that save memory are refused, as on a Mac without
 	/// `--macos-memory-pause`.
 	no_memory_pause:   bool,
+	/// The next this many pauses complete, but their reply breaks off.
+	lost_pauses:       u32,
 	/// Resumes are refused as `busy` (every macOS slot taken).
 	busy_resumes:      bool,
 	/// The next this many snapshots fail like a node out of disk.
@@ -197,7 +199,13 @@ async fn fake_pause(
 		return StatusCode::NOT_FOUND.into_response();
 	};
 	info.state = NodeState::Paused;
-	Json(info.clone()).into_response()
+	let info = info.clone();
+	if node.lost_pauses > 0 {
+		node.lost_pauses -= 1;
+		let broken = futures::stream::iter([Err::<String, _>(std::io::Error::other("cut off"))]);
+		return Body::from_stream(broken).into_response();
+	}
+	Json(info).into_response()
 }
 
 async fn fake_resume(
@@ -830,6 +838,65 @@ async fn a_given_up_resume_is_paused_without_memory_when_memory_cannot_be_saved(
 		assert!(fake.kills.is_empty(), "{:?}", fake.kills);
 		assert_eq!(fake.sandboxes[&id].state, NodeState::Paused);
 	}
+	h.finish().await;
+}
+
+/// An automatic pause whose reply is lost is asked for again, with memory,
+/// rather than taken for a failure that costs the memory or the sandbox.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_automatic_pause_survives_a_lost_reply() {
+	let h = harness().await;
+	h.fake.lock().lost_pauses = 1;
+	let body = json!({"templateID": "my-tpl", "autoPause": true});
+	let (status, created, _) = h.api.call("POST", "/v2/sandboxes", Some(body)).await;
+	assert_eq!(status, StatusCode::CREATED, "{created}");
+	let id = created["sandboxID"].as_str().unwrap().to_owned();
+	let (status, ..) = h
+		.api
+		.call("POST", &format!("/sandboxes/{id}/timeout"), Some(json!({"timeout": 1})))
+		.await;
+	assert_eq!(status, StatusCode::NO_CONTENT);
+	eventually("route removed", || async { get_route(&h.cluster.kv, &id).await.unwrap().is_none() })
+		.await;
+	assert_eq!(h.fake.lock().pauses, [(id.clone(), true), (id.clone(), true)]);
+	assert_eq!(h.fake.lock().kills, [] as [String; 0]);
+	let (_, detail, _) = h.api.call("GET", &format!("/sandboxes/{id}"), None).await;
+	assert_eq!(detail["state"], "paused");
+	h.finish().await;
+}
+
+/// A pause the driver gave up on, or died in, that the node completed is
+/// recorded: until then the route calls the sandbox running, so nothing would
+/// resume it and its expiry would kill it with its paused state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pause_completed_after_its_driver_left_is_recorded() {
+	let h = harness().await;
+	for died in [false, true] {
+		let (status, created) = h.create().await;
+		assert_eq!(status, StatusCode::CREATED, "{created}");
+		let id = created["sandboxID"].as_str().unwrap().to_owned();
+		h.fake.lock().lost_pauses = 2;
+		let (status, ..) = h
+			.api
+			.call("POST", &format!("/sandboxes/{id}/pause"), Some(json!({})))
+			.await;
+		assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+		let mut route = get_route(&h.cluster.kv, &id).await.unwrap().unwrap();
+		assert_eq!(route.state, RouteState::Running);
+		if died {
+			route.state = RouteState::Pausing;
+			super::routes::put_route(&h.cluster.kv, &id, &route)
+				.await
+				.unwrap();
+		}
+		super::background::reconcile(&h.state, &mut super::background::Departures::default())
+			.await
+			.unwrap();
+		assert!(get_route(&h.cluster.kv, &id).await.unwrap().is_none(), "died: {died}");
+		let row = h.store.sandbox(&id).await.unwrap().unwrap();
+		assert_eq!(row.state, "paused", "died: {died}");
+	}
+	assert_eq!(h.fake.lock().kills, [] as [String; 0]);
 	h.finish().await;
 }
 

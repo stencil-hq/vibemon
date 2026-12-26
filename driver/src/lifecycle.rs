@@ -1127,22 +1127,96 @@ async fn node_pause(
 	memory: bool,
 	automatic: bool,
 ) -> Result<(), NodeError> {
-	let mut paused = client
-		.pause_sandbox(id, &PauseSandbox { memory, handover: false })
-		.await;
+	let mut paused = request_pause(client, id, memory).await;
+	// Only the node's own answer says that memory cannot be saved.
 	if memory
 		&& automatic
-		&& let Err(error) = &paused
+		&& let Err(error @ NodeError::Api { .. }) = &paused
 	{
 		// Refusing is that Mac's normal answer to every memory pause.
 		if error.code() != vmon_node::api::MACOS_MEMORY_PAUSE {
 			tracing::warn!(%error, sandbox = id, "pausing could not save memory; pausing without it");
 		}
-		paused = client
-			.pause_sandbox(id, &PauseSandbox { memory: false, handover: false })
-			.await;
+		paused = request_pause(client, id, false).await;
+	}
+	paused
+}
+
+/// Asks the node for a pause, once more when the reply got lost: the node
+/// finishes a pause whose request broke off, and pausing a paused sandbox
+/// changes nothing.
+async fn request_pause(client: &NodeClient, id: &str, memory: bool) -> Result<(), NodeError> {
+	let request = PauseSandbox { memory, handover: false };
+	let mut paused = client.pause_sandbox(id, &request).await;
+	if let Err(error @ NodeError::Unreachable(_)) = &paused {
+		tracing::warn!(%error, sandbox = id, "the reply to a pause was lost; asking again");
+		paused = client.pause_sandbox(id, &request).await;
 	}
 	paused.map(drop)
+}
+
+/// Whether the node holds the sandbox paused, for a pause that seemed to fail.
+async fn paused_anyway(client: &NodeClient, id: &str) -> bool {
+	matches!(client.get_sandbox(id).await, Ok(info) if info.state == NodeSandboxState::Paused)
+}
+
+/// Records a pause its node completed. Durable state first: readers see the
+/// route's state until the route goes.
+async fn record_paused(
+	state: &AppState,
+	id: &str,
+	row: Option<&SandboxRow>,
+	team_id: &str,
+) -> ApiResult<()> {
+	if let Some(row) = row {
+		let paused = EventSubject::from_row(row).event(event_types::PAUSED, None);
+		state
+			.store
+			.mark_sandbox_paused(id, Utc::now(), &paused)
+			.await?;
+	}
+	remove_route(&state.cluster.kv, id, team_id).await
+}
+
+/// Records a pause no driver followed to its end; `false` when there is none.
+///
+/// The node finishes a pause whose request broke off, so it can hold a sandbox
+/// paused that its route calls running (the driver gave up) or pausing (the
+/// driver died). The caller holds the sandbox lock.
+async fn settle_pause(state: &AppState, id: &str, current: &Current) -> ApiResult<bool> {
+	let Some(route) = current
+		.route
+		.as_ref()
+		.filter(|route| matches!(route.state, RouteState::Running | RouteState::Pausing))
+	else {
+		return Ok(false);
+	};
+	let Ok(client) = state.node(route.node_id) else {
+		return Ok(false);
+	};
+	if !paused_anyway(&client, id).await {
+		return Ok(false);
+	}
+	tracing::warn!(sandbox = id, node = %route.node_id, "recording a pause its driver did not see completed");
+	record_paused(state, id, current.row.as_ref(), &route.team_id).await?;
+	Ok(true)
+}
+
+/// [`settle_pause`] for the reconciler; skipped while another operation holds
+/// the sandbox.
+async fn recover_pause(state: &AppState, id: &str) -> ApiResult<()> {
+	let Ok(lock) = SandboxLock::acquire(state, id, Duration::ZERO).await else {
+		return Ok(());
+	};
+	// Type-erased: as in `migrate::recover_migration`.
+	let recovery: std::pin::Pin<Box<dyn Future<Output = ApiResult<()>> + Send + '_>> =
+		Box::pin(async {
+			let current = current(state, None, id).await?;
+			settle_pause(state, id, &current).await.map(drop)
+		});
+	let result = recovery.await;
+	lock.release().await;
+	result
 }
 
 async fn pause_locked(
@@ -1180,25 +1254,18 @@ async fn pause_locked(
 	pausing.state = RouteState::Pausing;
 	put_route(kv, id, &pausing).await?;
 	if let Err(error) = node_pause(&client, id, memory, automatic).await {
+		// A pause that completes after all is recorded by the reconciler.
 		put_route(kv, id, &route).await?;
-		if error.code() == "busy" {
-			return Err(ApiError::unavailable(format!(
-				"Sandbox '{id}' cannot be paused right now because its node is busy, please retry"
-			)));
-		}
-		return Err(error.into());
+		let reason = match &error {
+			NodeError::Unreachable(_) => "does not answer",
+			NodeError::Api { code, .. } if code == "busy" => "is busy",
+			NodeError::Api { .. } => return Err(error.into()),
+		};
+		return Err(ApiError::unavailable(format!(
+			"Sandbox '{id}' cannot be paused right now because its node {reason}, please retry"
+		)));
 	}
-	// Durable state first: readers see `pausing` (reported as paused) until the
-	// route goes.
-	if let Some(row) = &current.row {
-		let paused = EventSubject::from_row(row).event(event_types::PAUSED, None);
-		state
-			.store
-			.mark_sandbox_paused(id, Utc::now(), &paused)
-			.await?;
-	}
-	remove_route(kv, id, &route.team_id).await?;
-	Ok(())
+	record_paused(state, id, current.row.as_ref(), &route.team_id).await
 }
 
 /// How a resume was requested.
@@ -1967,8 +2034,12 @@ pub(crate) async fn expire(state: &AppState, id: &str) -> ApiResult<()> {
 		}
 		if route.state != RouteState::Running {
 			// We hold the lock, so no transition is in flight: its driver died
-			// midway. The sandbox has expired, so end it rather than leave its
-			// route (and admission slot) behind.
+			// midway. A pause the node completed keeps its state. Any other
+			// sandbox has expired, so end it rather than leave its route (and
+			// admission slot) behind.
+			if settle_pause(state, id, &current).await? {
+				return Ok(());
+			}
 			tracing::warn!(
 				sandbox = id,
 				state = route_state_name(route.state),
@@ -1983,6 +2054,8 @@ pub(crate) async fn expire(state: &AppState, id: &str) -> ApiResult<()> {
 				.is_none_or(|row| limits::captures_memory(row.auto_pause_memory, row.gpus));
 			match pause_locked(state, id, current, memory, true).await {
 				Ok(()) => Ok(()),
+				// Not refused, only not possible now: the reaper tries again.
+				Err(error) if error.status == StatusCode::SERVICE_UNAVAILABLE => Err(error),
 				Err(error) => {
 					tracing::warn!(error = %error.message, sandbox = id, "auto-pause failed; killing");
 					let current = self::current(state, None, id).await?;

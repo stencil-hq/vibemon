@@ -13,7 +13,6 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use chrono::Utc;
 use parking_lot::Mutex;
 use vmon_cluster::NodeId;
 use vmon_node::{
@@ -26,10 +25,10 @@ use vmon_node::{
 };
 
 use super::{
-	EventSubject, artifact_locations,
+	artifact_locations,
 	background::mark_orphan_killed,
-	current, decrypt_policy, detached, now_ms, parse_node, paused_meta, resume_request,
-	resumed_anyway,
+	current, decrypt_policy, detached, now_ms, parse_node, paused_anyway, paused_meta,
+	record_paused, resume_request, resumed_anyway,
 	routes::{
 		self, SandboxLock, get_route_consistent, is_locked, list_routes, put_route, remove_route,
 		route_key,
@@ -41,10 +40,7 @@ use crate::{
 	error::{ApiError, ApiResult},
 	scheduler::{self, NodeStatus, PlacementRequest, Unplaceable},
 	state::AppState,
-	store::{
-		event_types,
-		sandboxes::{MoveOutcome, SandboxMove, SandboxRow, SandboxState},
-	},
+	store::sandboxes::{MoveOutcome, SandboxMove, SandboxRow, SandboxState},
 };
 
 /// Period of the evacuator.
@@ -361,12 +357,6 @@ async fn commit_move(state: &AppState, change: &SandboxMove<'_>) -> ApiResult<()
 	}
 }
 
-/// After a failed handover pause, whether the node paused the sandbox anyway
-/// (the reply was lost).
-async fn paused_anyway(client: &NodeClient, id: &str) -> bool {
-	matches!(client.get_sandbox(id).await, Ok(info) if info.state == NodeSandboxState::Paused)
-}
-
 fn pause_failed(id: &str, error: NodeError) -> ApiError {
 	if error.code() == "busy" {
 		ApiError::unavailable(format!(
@@ -428,12 +418,7 @@ async fn resume_in_place(
 		},
 		Err(error) => {
 			tracing::warn!(error = %error.message, sandbox = id, node = %route.node_id, "resuming in place failed; the sandbox stays paused there");
-			let paused = EventSubject::from_row(row).event(event_types::PAUSED, None);
-			state
-				.store
-				.mark_sandbox_paused(id, Utc::now(), &paused)
-				.await?;
-			remove_route(kv, id, &route.team_id).await
+			record_paused(state, id, Some(row), &route.team_id).await
 		},
 	}
 }
