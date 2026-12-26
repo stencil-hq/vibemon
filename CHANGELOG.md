@@ -52,6 +52,10 @@ All notable changes to this project are recorded here.
 
 ### Fixed
 
+- A pause whose reply never reaches the driver (a broken connection, a driver restart, or more than 5 minutes of saving memory) is recorded once the node completes it. Before, the sandbox was reported as running while it was paused, nothing resumed it, and its timeout could kill it. An automatic pause that its node does not answer or is too busy for is tried again instead of ending the sandbox
+- CI jobs only ever run in a sandbox of the team they belong to, and sandboxes created through the API can no longer carry `vmon.ci.*` metadata, which marks a CI job's sandbox
+- Template builds fail when their VM ends other than by the guest's own shutdown, instead of keeping a disk that may lack writes
+- Relative `--data-dir` and `--run-dir` paths are resolved at start
 - Peers can fetch a large build whose artifact manifest the holder has not hashed yet: hashing keeps going when the requesting peer gives up after 30 s, instead of starting over with every request and never finishing
 - Regenerating a template snapshot on a node of another CPU type no longer rewrites the template's raw disk image in place, which broke sandboxes and paused sandboxes whose disks sit on that image; the regenerated boot writes to an overlay over it
 - Placement spreads sandboxes over the cluster by each node's advertised `--max-vcpus` and `--max-memory-mb` instead of its overcommitted ceilings, and a node holding the template stops winning once it has handed out its cores or memory: before, every CI job of a release landed on the largest node, overloading it while the others sat idle. A burst of creates also counts the sandboxes the driver just placed, which the nodes' gossiped usage shows only seconds later
