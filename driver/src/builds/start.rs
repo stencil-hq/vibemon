@@ -15,7 +15,7 @@ use vmon_node::{
 };
 
 use super::{
-	artifacts::holder_nodes,
+	artifacts::{fetch_cost, holder_nodes},
 	files::file_location,
 	names::{
 		StepInput, build_tags, lower_steps, new_template_id, parse_name,
@@ -25,7 +25,7 @@ use super::{
 };
 use crate::{
 	error::{ApiError, ApiResult},
-	scheduler,
+	scheduler::{self, FetchCost},
 	state::AppState,
 	store::{
 		Team,
@@ -217,6 +217,8 @@ pub async fn start_build(
 	if macos_image.is_some_and(|name| !image::is_valid_name(name)) {
 		return Err(ApiError::bad_request("invalid macOS image name in fromImage"));
 	}
+	// What a Mac lacking the parent copies before it builds.
+	let mut parent_copy = FetchCost::default();
 	let (base, required_arch, start_cmd, ready_cmd) = match (from_image, from_template) {
 		(Some(_), _) if let Some(name) = macos_image => {
 			let base = BuildBase::MacosImage { name: name.to_owned() };
@@ -232,11 +234,17 @@ pub async fn start_build(
 		(None, Some(parent_ref)) => {
 			let parent = parent_build(state, team, parent_ref).await?;
 			let arch = parent.arch.clone();
-			let sources = holder_nodes(state, &parent.id, &state.node_members()).await?;
+			let members = state.node_members();
+			let sources = holder_nodes(state, &parent.id, &members).await?;
 			if sources.is_empty() {
 				return Err(ApiError::unavailable(format!(
 					"no node holding template '{parent_ref}' is available right now"
 				)));
+			}
+			if !parent.guest_os().is_linux()
+				&& let Some(artifact) = &parent.artifact
+			{
+				parent_copy = fetch_cost(state, artifact, &members).await?;
 			}
 			// Neither command set: inherit the parent's pair, as upstream does.
 			let (start_cmd, ready_cmd) = if req.start_cmd.is_none() && req.ready_cmd.is_none() {
@@ -280,6 +288,7 @@ pub async fn start_build(
 		required_arch.as_deref(),
 		guest_os,
 		parent_holders,
+		&parent_copy,
 		&statuses,
 	);
 	if let Some(name) = macos_image {
@@ -294,6 +303,11 @@ pub async fn start_build(
 	if candidates.is_empty() {
 		return Err(
 			ApiError::unavailable(match (guest_os, required_arch) {
+				(GuestOs::Macos, _) if !parent_holders.is_empty() => {
+					"no node that runs macOS guests and holds the parent template, or has the disk to \
+					 copy it, is available to build this template"
+						.into()
+				},
 				(GuestOs::Macos, _) => {
 					"no node that runs macOS guests is available to build this template".into()
 				},
@@ -496,23 +510,30 @@ async fn node_statuses(state: &AppState) -> ApiResult<HashMap<NodeId, String>> {
 /// not draining (by gossip or admin status), running `guest_os` guests, of
 /// `required_arch` — else of the most common architecture (ties prefer
 /// `x86_64`) — by free capacity. A macOS build waits on its node for a slot
-/// and copies a parent it lacks as a whole image, so nodes with a free slot
-/// come first, then those among `parent_holders`.
+/// and copies a parent it lacks as a whole image (`parent_copy`), so nodes
+/// with a free slot come first, then those among `parent_holders`, and a node
+/// without the disk for the copy is none: the build would fail there for
+/// good, while a busy holder queues it.
 pub(super) fn builder_candidates(
 	members: &[(NodeId, MemberMeta)],
 	required_arch: Option<&str>,
 	guest_os: GuestOs,
 	parent_holders: &[NodeId],
+	parent_copy: &FetchCost,
 	statuses: &HashMap<NodeId, String>,
 ) -> Vec<(NodeId, MemberMeta)> {
+	let copies_parent = |id: &NodeId| {
+		!guest_os.is_linux() && !parent_holders.is_empty() && !parent_holders.contains(id)
+	};
 	let eligible: Vec<&(NodeId, MemberMeta)> = members
 		.iter()
 		.filter(|(id, meta)| {
-			meta
-				.node
-				.as_ref()
-				.is_some_and(|cap| !cap.draining && scheduler::runs_guest(cap, guest_os))
-				&& statuses.get(id).is_none_or(|status| status == "ready")
+			meta.node.as_ref().is_some_and(|cap| {
+				!cap.draining
+					&& scheduler::runs_guest(cap, guest_os)
+					&& (!copies_parent(id)
+						|| scheduler::has_disk_for_copy(cap, parent_copy.for_node(*id)))
+			}) && statuses.get(id).is_none_or(|status| status == "ready")
 		})
 		.collect();
 	let arch = if let Some(arch) = required_arch {
@@ -640,6 +661,16 @@ mod tests {
 		candidates.iter().map(|(id, _)| id.0).collect()
 	}
 
+	/// [`builder_candidates`] with no parent bytes to copy and no admin status.
+	fn candidates(
+		members: &[(NodeId, MemberMeta)],
+		arch: Option<&str>,
+		guest_os: GuestOs,
+		holders: &[NodeId],
+	) -> Vec<(NodeId, MemberMeta)> {
+		builder_candidates(members, arch, guest_os, holders, &FetchCost::default(), &HashMap::new())
+	}
+
 	#[test]
 	fn majority_arch_then_most_free_capacity() {
 		let members = vec![
@@ -648,22 +679,17 @@ mod tests {
 			node(3, "aarch64", 4000, 0, false),
 			node(4, "aarch64", 9000, 3, false),
 		];
-		assert_eq!(ids(&builder_candidates(&members, None, GuestOs::Linux, &[], &HashMap::new())), [
-			3, 4, 1
-		]);
+		assert_eq!(ids(&candidates(&members, None, GuestOs::Linux, &[])), [3, 4, 1]);
 	}
 
 	#[test]
 	fn arch_tie_prefers_x86_64_and_required_arch_is_a_hard_filter() {
 		let members = vec![node(1, "aarch64", 9000, 0, false), node(2, "x86_64", 1000, 0, false)];
-		assert_eq!(ids(&builder_candidates(&members, None, GuestOs::Linux, &[], &HashMap::new())), [
-			2
-		]);
-		let of_arch =
-			|arch| builder_candidates(&members, Some(arch), GuestOs::Linux, &[], &HashMap::new());
+		assert_eq!(ids(&candidates(&members, None, GuestOs::Linux, &[])), [2]);
+		let of_arch = |arch| candidates(&members, Some(arch), GuestOs::Linux, &[]);
 		assert_eq!(ids(&of_arch("aarch64")), [1]);
-		let candidates = of_arch("riscv64");
-		assert!(candidates.is_empty(), "unexpected candidates: {candidates:?}");
+		let none = of_arch("riscv64");
+		assert!(none.is_empty(), "unexpected candidates: {none:?}");
 	}
 
 	#[test]
@@ -671,7 +697,7 @@ mod tests {
 		let mut members =
 			vec![node(1, "aarch64", 9000, 0, false), node(2, "aarch64", 1000, 0, false)];
 		let of_macos = |members: &[(NodeId, MemberMeta)]| {
-			ids(&builder_candidates(members, Some("aarch64"), GuestOs::Macos, &[], &HashMap::new()))
+			ids(&candidates(members, Some("aarch64"), GuestOs::Macos, &[]))
 		};
 		assert!(of_macos(&members).is_empty(), "ARM alone does not run macOS");
 		let cap = members[1].1.node.as_mut().unwrap();
@@ -693,13 +719,37 @@ mod tests {
 			member
 		};
 		let members = vec![mac(1, 9000, 2), mac(2, 1000, 1), mac(3, 500, 0)];
-		let order = |guest_os, holders: &[NodeId]| {
-			ids(&builder_candidates(&members, None, guest_os, holders, &HashMap::new()))
-		};
+		let order =
+			|guest_os, holders: &[NodeId]| ids(&candidates(&members, None, guest_os, holders));
 		assert_eq!(order(GuestOs::Macos, &[]), [2, 3, 1], "a full Mac comes last");
 		assert_eq!(order(GuestOs::Macos, &[NodeId(1)]), [2, 3, 1], "a full holder waits too");
 		assert_eq!(order(GuestOs::Macos, &[NodeId(3)]), [3, 2, 1]);
 		assert_eq!(order(GuestOs::Linux, &[NodeId(3)]), [1, 2, 3], "Linux ranks by capacity");
+	}
+
+	#[test]
+	fn a_mac_without_room_for_the_parent_does_not_build() {
+		let mac = |id, disk_free_mb, used| {
+			let mut member = node(id, "aarch64", 9000, 0, false);
+			let cap = member.1.node.as_mut().unwrap();
+			(cap.macos_slots, cap.macos_used, cap.disk_free_mb) = (2, used, disk_free_mb);
+			member
+		};
+		// The holder is full and copies nothing, so its disk may be small.
+		let members = [mac(1, 5_000, 2), mac(2, 20_000, 0), mac(3, 70_000, 0)];
+		let copy = FetchCost { bytes: 60 << 30, ..FetchCost::default() };
+		let order = |members: &[(NodeId, MemberMeta)]| {
+			ids(&builder_candidates(
+				members,
+				None,
+				GuestOs::Macos,
+				&[NodeId(1)],
+				&copy,
+				&HashMap::new(),
+			))
+		};
+		assert_eq!(order(&members[..2]), [1], "queues on the holder");
+		assert_eq!(order(&members), [3, 1], "a free slot with room still comes first");
 	}
 
 	#[test]
@@ -711,6 +761,10 @@ mod tests {
 		];
 		let statuses =
 			HashMap::from([(NodeId(2), "unhealthy".to_owned()), (NodeId(3), "ready".to_owned())]);
-		assert_eq!(ids(&builder_candidates(&members, None, GuestOs::Linux, &[], &statuses)), [3]);
+		let copy = FetchCost::default();
+		assert_eq!(
+			ids(&builder_candidates(&members, None, GuestOs::Linux, &[], &copy, &statuses)),
+			[3]
+		);
 	}
 }

@@ -279,12 +279,6 @@ fn resize(artifact: &mut ArtifactInfo, resources: Option<Resources>) -> ApiResul
 	Ok(true)
 }
 
-/// The cores of a node with `cores`, as a vCPU count (even, at most 32 and
-/// the team's `limit`), but never under `floor`.
-fn all_cores(cores: u32, floor: u32, limit: u32) -> u32 {
-	(cores.min(limit).min(32) & !1).max(floor)
-}
-
 fn check_resources(team: &Team, artifact: &ArtifactInfo) -> ApiResult<()> {
 	let limits = &team.limits;
 	if artifact.vcpus > limits.max_vcpus {
@@ -465,6 +459,7 @@ async fn launch_locked(state: &AppState, plan: &Plan) -> ApiResult<SandboxRef> {
 	}
 	let mut placement = PlacementRequest {
 		vcpus: plan.artifact.vcpus,
+		all_cores: plan.all_cores.then_some(plan.team.limits.max_vcpus),
 		memory_mb: plan.artifact.memory_mb,
 		arch: plan.artifact.arch.clone(),
 		guest_os: plan.artifact.guest_os,
@@ -513,16 +508,8 @@ async fn launch_locked(state: &AppState, plan: &Plan) -> ApiResult<SandboxRef> {
 			Err(_) => break,
 		};
 		route.node_id = candidate.node_id;
-		if plan.all_cores {
-			let cores = members
-				.iter()
-				.find(|(node, _)| *node == candidate.node_id)
-				.and_then(|(_, meta)| meta.node.as_ref())
-				.map_or(0, |cap| cap.cpus);
-			let vcpus = all_cores(cores, plan.artifact.vcpus, plan.team.limits.max_vcpus);
-			route.vcpus = vcpus;
-			request.vcpus = vcpus;
-		}
+		route.vcpus = candidate.vcpus;
+		request.vcpus = candidate.vcpus;
 		if admitted {
 			if let Err(error) = put_route(kv, id, &route).await {
 				remove_route(kv, id, &plan.team.id).await.ok();

@@ -157,6 +157,7 @@ async fn choose_target(
 	let holders = builds::artifact_sources(state, &row.build_id).await?;
 	let request = PlacementRequest {
 		vcpus: row.vcpus,
+		all_cores: None,
 		memory_mb: row.memory_mb,
 		arch: cap.arch,
 		guest_os,

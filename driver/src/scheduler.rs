@@ -154,7 +154,11 @@ impl FetchCost {
 /// What a sandbox needs from a node.
 #[derive(Clone, Debug, Default)]
 pub struct PlacementRequest {
+	/// vCPUs of the sandbox; with [`Self::all_cores`], the least it takes.
 	pub vcpus:        u32,
+	/// Take every core of the node, at most this many (the team's limit),
+	/// instead of just [`Self::vcpus`].
+	pub all_cores:    Option<u32>,
 	pub memory_mb:    u64,
 	/// Guest architecture of the build (`x86_64`/`aarch64`); empty = any.
 	pub arch:         String,
@@ -180,10 +184,24 @@ pub struct PlacementRequest {
 	pub gpus:         u32,
 }
 
+impl PlacementRequest {
+	/// vCPUs the sandbox gets on a node with `cores`. With
+	/// [`Self::all_cores`]: its cores as a vCPU count (even, at most 32 and
+	/// the limit), but never under [`Self::vcpus`].
+	fn vcpus_on(&self, cores: u32) -> u32 {
+		self
+			.all_cores
+			.map_or(self.vcpus, |limit| (cores.min(limit).min(32) & !1).max(self.vcpus))
+	}
+}
+
 /// An eligible node with its score.
 #[derive(Clone, Debug)]
 pub struct Candidate {
 	pub node_id: NodeId,
+	/// vCPUs the sandbox takes there ([`PlacementRequest::all_cores`] depends
+	/// on the node).
+	pub vcpus:   u32,
 	pub score:   f64,
 }
 
@@ -276,14 +294,14 @@ impl Scheduler {
 		counters
 	}
 
-	/// Counts `req`'s vCPUs and memory against `node` for [`SETTLE`]: placed
-	/// there, the sandbox is not in the node's gossiped capacity yet.
-	fn hold(&self, node: NodeId, req: &PlacementRequest) {
+	/// Counts the placement's vCPUs and memory against its node for
+	/// [`SETTLE`]: the sandbox is not in the node's gossiped capacity yet.
+	fn hold(&self, candidate: &Candidate, memory_mb: u64) {
 		self.holds.lock().push(Hold {
 			until: Instant::now() + SETTLE,
-			node,
-			vcpus: req.vcpus,
-			memory_mb: req.memory_mb,
+			node: candidate.node_id,
+			vcpus: candidate.vcpus,
+			memory_mb,
 		});
 	}
 
@@ -372,7 +390,7 @@ impl Scheduler {
 		} else {
 			(power_of_two(candidates, &mut rand::rng()), true)
 		};
-		self.hold(candidate.node_id, req);
+		self.hold(&candidate, req.memory_mb);
 		Ok((candidate, cold_boot))
 	}
 
@@ -388,7 +406,7 @@ impl Scheduler {
 		let inflight = |id: NodeId| counters.get(&id).copied().unwrap_or_default();
 		let candidates = eligible(members, statuses, req, inflight)?;
 		let candidate = power_of_two(candidates, &mut rand::rng());
-		self.hold(candidate.node_id, req);
+		self.hold(&candidate, req.memory_mb);
 		Ok(candidate)
 	}
 }
@@ -488,17 +506,15 @@ pub fn eligible<S: BuildHasher>(
 		}
 		let vcpu_cap = u64::from(cap.cpus) * VCPU_OVERCOMMIT;
 		let mem_cap = cap.memory_mb * MEMORY_OVERCOMMIT;
-		let vcpu_after = u64::from(cap.vcpus_used) + counters.claimed_vcpus + u64::from(req.vcpus);
+		let vcpus = req.vcpus_on(cap.cpus);
+		let vcpu_after = u64::from(cap.vcpus_used) + counters.claimed_vcpus + u64::from(vcpus);
 		let mem_after = cap.memory_used_mb + counters.claimed_memory_mb + req.memory_mb;
-		let copy_mb = if req.guest_os.is_linux() || artifact_nodes.contains(id) {
+		let copy_bytes = if req.guest_os.is_linux() || artifact_nodes.contains(id) {
 			0
 		} else {
-			req.fetch.for_node(*id).div_ceil(1 << 20)
+			req.fetch.for_node(*id)
 		};
-		if vcpu_after > vcpu_cap
-			|| mem_after > mem_cap
-			|| cap.disk_free_mb < MIN_FREE_DISK_MB + copy_mb
-		{
+		if vcpu_after > vcpu_cap || mem_after > mem_cap || !has_disk_for_copy(cap, copy_bytes) {
 			continue;
 		}
 		// Headroom against what the node advertises, not the overcommitted
@@ -525,7 +541,7 @@ pub fn eligible<S: BuildHasher>(
 			}
 		}
 		score = f64::from(counters.inflight).mul_add(-INFLIGHT_PENALTY, score);
-		out.push(Candidate { node_id: *id, score });
+		out.push(Candidate { node_id: *id, vcpus, score });
 	}
 	if out.iter().any(|c| artifact_nodes.contains(&c.node_id)) {
 		out.retain(|c| artifact_nodes.contains(&c.node_id) || !req.fetch.large_for(c.node_id));
@@ -575,6 +591,12 @@ pub fn prefetch_targets<S: BuildHasher>(
 		.collect();
 	out.sort_unstable();
 	out
+}
+
+/// Whether a node keeps [`MIN_FREE_DISK_MB`] free after copying `bytes` of a
+/// build it lacks (0 when it copies nothing).
+pub const fn has_disk_for_copy(cap: &NodeCapacity, bytes: u64) -> bool {
+	cap.disk_free_mb >= MIN_FREE_DISK_MB + bytes.div_ceil(1 << 20)
 }
 
 /// Whether a node can run guests of `guest_os` at all.
@@ -725,6 +747,32 @@ mod tests {
 		assert_eq!(place(&all[..1], &mac), Err(Unplaceable::NoCompatibleNode));
 		assert_eq!(place(&all[..2], &mac), Err(Unplaceable::NoCapacity));
 		assert_eq!(place(&all[1..2], &req()).unwrap(), [2], "Linux guests need no macOS slot");
+	}
+
+	#[test]
+	fn all_core_guests_count_with_the_cores_they_get() {
+		let mac = |used| node(1, |c| (c.cpus, c.macos_slots, c.vcpus_used) = (8, 2, used));
+		let runner =
+			PlacementRequest { vcpus: 4, all_cores: Some(16), guest_os: GuestOs::Macos, ..req() };
+		let s = Scheduler::default();
+		let place = |used, req: &PlacementRequest| {
+			s.place(&[mac(used)], &HashMap::new(), req).map(|c| c.vcpus)
+		};
+		// 28 of the 32 overcommitted vCPUs used: 4 more fit, the Mac's 8 do not.
+		assert_eq!(place(28, &runner), Err(Unplaceable::NoCapacity));
+		assert_eq!(place(0, &runner), Ok(8));
+		assert_eq!(s.node_counters(NodeId(1)).claimed_vcpus, 8, "held with what the guest gets");
+	}
+
+	#[test]
+	fn all_cores_are_even_and_within_the_limits() {
+		let vcpus_on = |cores, limit| {
+			PlacementRequest { vcpus: 4, all_cores: Some(limit), ..req() }.vcpus_on(cores)
+		};
+		assert_eq!(vcpus_on(11, 64), 10, "even");
+		assert_eq!(vcpus_on(64, 64), 32, "at most 32");
+		assert_eq!(vcpus_on(12, 6), 6, "the team's limit");
+		assert_eq!(vcpus_on(2, 64), 4, "never under the request");
 	}
 
 	#[test]
@@ -1097,7 +1145,7 @@ mod tests {
 	#[test]
 	fn power_of_two_never_picks_from_bottom_half() {
 		let cands: Vec<Candidate> = (0..6)
-			.map(|i| Candidate { node_id: NodeId(i), score: 10.0 - f64::from(i as u8) })
+			.map(|i| Candidate { node_id: NodeId(i), vcpus: 2, score: 10.0 - f64::from(i as u8) })
 			.collect();
 		let mut rng = rand::rng();
 		let mut seen = HashSet::new();

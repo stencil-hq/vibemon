@@ -1791,7 +1791,9 @@ to the alive node with the most free disk (`PUT /node/v1/files/…`), then
 records `file/<templateID>/<hash>`. `StartBuild.file_sources` lists those
 nodes. Builder choice: alive, non-draining nodes (gossip + admin status) of
 the `fromTemplate` parent's arch, else the majority arch (ties → `x86_64`),
-ordered by free memory/vCPU headroom minus running builds.
+ordered by free memory/vCPU headroom minus running builds. For macOS
+templates: nodes with a free macOS slot first, then holders of the parent;
+a node that would copy the parent needs the disk for it (as in §9.3).
 
 ### 9.5 Ingress proxy
 
