@@ -20,13 +20,13 @@ pub mod steps;
 
 use std::{
 	collections::HashMap,
-	path::PathBuf,
+	path::{Path, PathBuf},
 	pin::Pin,
 	sync::{
 		Arc,
 		atomic::{AtomicU32, Ordering},
 	},
-	time::{Duration, Instant},
+	time::Instant,
 };
 
 use anyhow::{Context, Result, bail};
@@ -44,8 +44,8 @@ use crate::{
 	api::{ArtifactInfo, BuildReason, BuildState, BuildStatus, GuestOs, StartBuild},
 	artifacts::{ArtifactStore, BUILD_LOG, HostIdentity},
 	macos::MacosBuilds,
-	oci::OciClient,
-	vm::{ControlClient, VmRuntime},
+	oci::{OciClient, sha256_digest},
+	vm::VmRuntime,
 };
 
 /// Static configuration of the node's builder.
@@ -98,16 +98,33 @@ impl std::fmt::Debug for Builder {
 }
 
 struct Inner {
-	config:       BuildConfig,
-	vms:          VmRuntime,
-	store:        ArtifactStore,
-	oci:          OciClient,
-	cache:        StepCache,
-	builds:       Mutex<HashMap<String, Arc<BuildHandle>>>,
-	permits:      Semaphore,
-	running:      AtomicU32,
-	agent_digest: OnceCell<String>,
-	initramfs:    OnceCell<PathBuf>,
+	config:      BuildConfig,
+	vms:         VmRuntime,
+	store:       ArtifactStore,
+	oci:         OciClient,
+	cache:       StepCache,
+	builds:      Mutex<HashMap<String, Arc<BuildHandle>>>,
+	permits:     Semaphore,
+	running:     AtomicU32,
+	guest_agent: OnceCell<GuestAgent>,
+	initramfs:   OnceCell<PathBuf>,
+}
+
+/// A guest agent binary and its digest. The file may be replaced at any time
+/// (an upgrade), so the bytes that were hashed are the ones to install.
+struct GuestAgent {
+	binary: Vec<u8>,
+	digest: String,
+}
+
+impl GuestAgent {
+	async fn read(path: &Path) -> Result<Self> {
+		let binary = tokio::fs::read(path)
+			.await
+			.with_context(|| format!("reading the guest agent {}", path.display()))?;
+		let digest = sha256_digest(&binary);
+		Ok(Self { binary, digest })
+	}
 }
 
 /// A build in the `building` state ([`Builder::building`]).
@@ -202,7 +219,7 @@ impl Builder {
 				builds: Mutex::new(HashMap::new()),
 				permits,
 				running: AtomicU32::new(0),
-				agent_digest: OnceCell::new(),
+				guest_agent: OnceCell::new(),
 				initramfs: OnceCell::new(),
 			}),
 		})
@@ -210,9 +227,9 @@ impl Builder {
 
 	/// Ends the VMs of builds a previous process of this node was running. The
 	/// builds died with it, but VMMs outlive the node: they would hold memory,
-	/// and a Mac's guest slots, until their deadline. Only builds in this data
-	/// directory: other nodes may share the run directory. Call once, before
-	/// any build starts.
+	/// and a Mac's guest slots, until their deadline. Returns once they are
+	/// gone. Only builds in this data directory: other nodes may share the run
+	/// directory. Call once, before any build starts.
 	pub async fn end_orphaned_vms(&self) {
 		let Ok(builds) = std::fs::read_dir(self.inner.config.data_dir.join("builds")) else {
 			return;
@@ -223,33 +240,7 @@ impl Builder {
 			};
 			for phase in pipeline::VM_PHASES {
 				let name = pipeline::vm_name(&id, phase);
-				let socket = self.inner.vms.instance_dir(&name).join("api.sock");
-				if socket.exists()
-					&& ControlClient::new(socket.clone())
-						.call("quit", serde_json::Value::Null, Duration::from_secs(10))
-						.await
-						.is_ok()
-				{
-					// The VMM answers first, and removes its socket once the guest
-					// has stopped. Until then a macOS guest still counts against
-					// Apple's limit, so its slot must not be given away.
-					let gone = async {
-						while socket.exists() {
-							tokio::time::sleep(Duration::from_millis(50)).await;
-						}
-					};
-					if tokio::time::timeout(Duration::from_secs(10), gone)
-						.await
-						.is_ok()
-					{
-						tracing::info!(vm = name, "ended a build VM of the previous node process");
-					} else {
-						tracing::warn!(
-							vm = name,
-							"a build VM of the previous node process is still ending"
-						);
-					}
-				}
+				self.inner.vms.end_orphan(&name).await;
 			}
 		}
 	}
@@ -473,23 +464,18 @@ impl Builder {
 		pipeline::regenerate_snapshot(self, meta, &log).await
 	}
 
-	async fn agent_digest(&self) -> Result<&str> {
-		let path = self.inner.config.agent_binary.clone();
+	/// This node's Linux guest agent, as first read by this process.
+	async fn guest_agent(&self) -> Result<&GuestAgent> {
 		self
 			.inner
-			.agent_digest
-			.get_or_try_init(|| async move {
-				let bytes = tokio::fs::read(&path)
-					.await
-					.with_context(|| format!("reading agent binary {}", path.display()))?;
-				Ok::<_, anyhow::Error>(crate::oci::sha256_digest(&bytes))
-			})
+			.guest_agent
+			.get_or_try_init(|| GuestAgent::read(&self.inner.config.agent_binary))
 			.await
-			.map(String::as_str)
 	}
 
 	async fn initramfs(&self) -> Result<PathBuf> {
-		let digest = self.agent_digest().await?.trim_start_matches("sha256:")[..16].to_owned();
+		let agent = self.guest_agent().await?;
+		let digest = &agent.digest.trim_start_matches("sha256:")[..16];
 		let config = &self.inner.config;
 		self
 			.inner
@@ -500,8 +486,7 @@ impl Builder {
 					.join("cache")
 					.join(format!("unpack-initramfs-{digest}.cpio"));
 				if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
-					let agent = tokio::fs::read(&config.agent_binary).await?;
-					let image = crate::initramfs::unpack_initramfs(&agent)?;
+					let image = crate::initramfs::unpack_initramfs(&agent.binary)?;
 					let tmp = path.with_extension("tmp");
 					tokio::fs::write(&tmp, image).await?;
 					tokio::fs::rename(&tmp, &path).await?;
@@ -533,7 +518,7 @@ fn validate(req: &StartBuild) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-	use std::path::Path;
+	use std::time::Duration;
 
 	use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -544,7 +529,7 @@ mod tests {
 		vm::{VmRuntimeConfig, VmmIsolation},
 	};
 
-	fn builder(dir: &Path) -> Builder {
+	pub(super) fn builder(dir: &Path) -> Builder {
 		let agent = dir.join("agent");
 		std::fs::write(&agent, b"agent").unwrap();
 		let vms = VmRuntime::new(VmRuntimeConfig {
@@ -601,30 +586,30 @@ mod tests {
 		}
 	}
 
-	/// A live VMM named `name` in the run directory of [`builder`]; resolves to
-	/// the first method it is asked. Like the real one it answers first, and
-	/// removes its socket only a while later, once its guest has stopped.
-	fn fake_vmm(dir: &Path, name: &str) -> tokio::task::JoinHandle<String> {
+	/// A live VMM named `name` in the run directory of [`builder`], which ends
+	/// once asked to quit. Like the real one it answers first, and removes its
+	/// socket only a while later, once its guest has stopped.
+	pub(super) fn fake_vmm(dir: &Path, name: &str) -> tokio::task::JoinHandle<()> {
 		let socket = dir.join("run").join(name).join("api.sock");
 		std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
 		let listener = tokio::net::UnixListener::bind(&socket).unwrap();
 		tokio::spawn(async move {
-			let (mut stream, _) = listener.accept().await.unwrap();
-			stream
-				.write_all(b"{\"vmm\":\"t\",\"api\":1}\n")
-				.await
-				.unwrap();
-			let mut stream = BufReader::new(stream);
 			let mut line = String::new();
-			stream.read_line(&mut line).await.unwrap();
-			let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-			stream
-				.write_all(b"{\"ok\":true,\"result\":{}}\n")
-				.await
-				.unwrap();
+			while !line.contains("\"quit\"") {
+				let (stream, _) = listener.accept().await.unwrap();
+				let mut stream = BufReader::new(stream);
+				// A connection that only asked who listens sends nothing.
+				let _ = stream.write_all(b"{\"vmm\":\"t\",\"api\":1}\n").await;
+				line.clear();
+				if stream.read_line(&mut line).await.is_ok_and(|read| read > 0) {
+					stream
+						.write_all(b"{\"ok\":true,\"result\":{}}\n")
+						.await
+						.unwrap();
+				}
+			}
 			tokio::time::sleep(Duration::from_millis(200)).await;
 			std::fs::remove_file(socket).unwrap();
-			request["method"].as_str().unwrap().to_owned()
 		})
 	}
 
@@ -646,10 +631,23 @@ mod tests {
 			.join(pipeline::vm_name(ours, "steps"))
 			.join("api.sock");
 		assert!(!socket.exists(), "returned while the VM was still stopping");
-		let asked = tokio::time::timeout(Duration::from_secs(10), orphan).await;
-		assert_eq!(asked.unwrap().unwrap(), "quit");
+		orphan.await.unwrap();
 		assert!(!live.is_finished(), "a build of another node was touched");
 		live.abort();
+	}
+
+	#[tokio::test]
+	async fn a_replaced_agent_binary_is_not_used_under_the_old_digest() {
+		let dir = tempfile::tempdir().unwrap();
+		let builder = builder(dir.path());
+		std::fs::create_dir_all(dir.path().join("data/cache")).unwrap();
+		let digest = builder.guest_agent().await.unwrap().digest.clone();
+		std::fs::write(dir.path().join("agent"), b"upgraded").unwrap();
+
+		let image = std::fs::read(builder.initramfs().await.unwrap()).unwrap();
+		let holds = |binary: &[u8]| image.windows(binary.len()).any(|bytes| bytes == binary);
+		assert_eq!(digest, sha256_digest(b"agent"));
+		assert!(holds(b"agent") && !holds(b"upgraded"));
 	}
 
 	/// Sources that fetch the parent build from `url`.

@@ -18,7 +18,7 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures::TryStreamExt;
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
@@ -154,9 +154,9 @@ const fn outgrows_base(overlay_bytes: u64, base_bytes: u64) -> bool {
 }
 
 /// Kills a build VM (and releases its network) if the build is dropped or
-/// fails.
+/// fails, also while it waits for the VM to end.
 pub(super) struct VmGuard {
-	vm:       Option<Vm>,
+	vm:       Vm,
 	net:      Option<BuildNet>,
 	guest_os: GuestOs,
 }
@@ -173,42 +173,40 @@ async fn end_vm(vm: &Vm, guest_os: GuestOs) {
 
 impl VmGuard {
 	pub(super) const fn vm(&self) -> &Vm {
-		self.vm.as_ref().expect("guard holds a vm until finished")
+		&self.vm
 	}
 
 	/// Ends the VM and waits for it, when nothing on its disk remains to be
 	/// flushed: a paused VM once snapshotted, or a throwaway disk.
-	pub(super) async fn kill(mut self) {
-		if let Some(vm) = self.vm.take() {
-			end_vm(&vm, self.guest_os).await;
-		}
-		self.net.take();
+	pub(super) async fn kill(self) {
+		end_vm(&self.vm, self.guest_os).await;
 	}
 
 	/// Waits for a guest-initiated power-off, killing the VM after `grace`.
-	pub(super) async fn wait_poweroff(mut self, grace: Duration) -> Result<()> {
-		let Some(vm) = self.vm.take() else {
-			return Ok(());
+	/// Fails if anything else ended the VM: its disk may then lack writes.
+	pub(super) async fn wait_poweroff(self, grace: Duration) -> Result<()> {
+		let name = self.vm.name();
+		let Ok(exit) = tokio::time::timeout(grace, self.vm.wait()).await else {
+			end_vm(&self.vm, self.guest_os).await;
+			bail!("vm {name} did not power off within {grace:?}");
 		};
-		let result = tokio::time::timeout(grace, vm.wait()).await;
-		if result.is_err() {
-			end_vm(&vm, self.guest_os).await;
-			bail!("vm {} did not power off within {grace:?}", vm.name());
-		}
-		self.net.take();
+		ensure!(
+			exit.reason.as_deref() == Some("shutdown"),
+			"vm {name} ended before its guest had shut down (code {:?}, reason {:?})",
+			exit.code,
+			exit.reason
+		);
 		Ok(())
 	}
 }
 
 impl Drop for VmGuard {
 	fn drop(&mut self) {
-		let Some(vm) = self.vm.take() else { return };
-		let net = self.net.take();
-		if vm.exited().is_some() {
+		if self.vm.exited().is_some() {
 			return;
 		}
 		if let Ok(handle) = tokio::runtime::Handle::try_current() {
-			let guest_os = self.guest_os;
+			let (vm, net, guest_os) = (self.vm.clone(), self.net.take(), self.guest_os);
 			handle.spawn(async move {
 				end_vm(&vm, guest_os).await;
 				drop(net);
@@ -249,7 +247,7 @@ impl Job {
 				Step::parse(step).map_err(|e| BuildFailure::new(Some(&(i + 1).to_string()), &e))
 			})
 			.collect::<Result<_, _>>()?;
-		let agent_digest = builder.agent_digest().await.map_err(fail(BASE))?.to_owned();
+		let guest_agent = builder.guest_agent().await.map_err(fail(BASE))?;
 
 		// Base source and its cache key.
 		let (base, base_identity, base_text) = match &req.from {
@@ -309,8 +307,12 @@ impl Job {
 			},
 			BuildBase::MacosImage { .. } => unreachable!("built by the macOS pipeline"),
 		};
-		let base_key =
-			cache::base_key(&base_identity, req.disk_mb, &provision::fingerprint(), &agent_digest);
+		let base_key = cache::base_key(
+			&base_identity,
+			req.disk_mb,
+			&provision::fingerprint(),
+			&guest_agent.digest,
+		);
 
 		// Layer plan: base, optional default-user phase, steps.
 		let user_args = vec!["user".to_owned(), "true".to_owned()];
@@ -397,7 +399,7 @@ impl Job {
 				.map_err(|e| anyhow!(e))
 				.and_then(|r| r.context("cloning the base template rootfs"))
 				.map_err(fail(BASE))?;
-				refresh_agent = meta.agent_digest != agent_digest;
+				refresh_agent = meta.agent_digest != guest_agent.digest;
 				let ctx = BuildContext {
 					user:      meta.info.default_user.clone(),
 					workdir:   meta.info.default_workdir.clone(),
@@ -476,7 +478,7 @@ impl Job {
 			let vm = guard.vm().clone();
 			let agent = vm.agent();
 			if refresh_agent {
-				install_agent(&agent, &cfg.agent_binary, provision::ENVD_PATH)
+				install_agent(&agent, &guest_agent.binary, provision::ENVD_PATH)
 					.await
 					.map_err(fail(BASE))?;
 			}
@@ -630,7 +632,7 @@ impl Job {
 			boot_init: ctx.boot_init.clone(),
 			start_cmd,
 			ready_cmd,
-			agent_digest,
+			agent_digest: guest_agent.digest.clone(),
 			created_at_ms: now_ms(),
 		};
 		let info = store
@@ -731,7 +733,7 @@ async fn unpack(
 		gpu:           None,
 	};
 	let vm = inner.vms.launch(spec).await?;
-	let guard = VmGuard { vm: Some(vm), net: None, guest_os: GuestOs::Linux };
+	let guard = VmGuard { vm, net: None, guest_os: GuestOs::Linux };
 	let agent = guard.vm().agent();
 	agent
 		.mount(&MountRequest {
@@ -856,7 +858,7 @@ pub(super) async fn boot_steps(
 		gpu: None,
 	};
 	let vm = inner.vms.launch(spec).await?;
-	let guard = VmGuard { vm: Some(vm), net: Some(net), guest_os };
+	let guard = VmGuard { vm, net: Some(net), guest_os };
 	if let Some(net) = &guard.net {
 		net.configure(guard.vm())
 			.await
@@ -893,10 +895,9 @@ async fn sync_clock(agent: &AgentClient) -> Result<()> {
 
 /// Replaces the guest's agent at `path` with this node's `binary` (bases with
 /// an older one). The running agent stays until the next boot.
-pub(super) async fn install_agent(agent: &AgentClient, binary: &Path, path: &str) -> Result<()> {
-	let binary = tokio::fs::read(binary).await?;
+pub(super) async fn install_agent(agent: &AgentClient, binary: &[u8], path: &str) -> Result<()> {
 	let staged = format!("{path}.new");
-	agent.fs_write(&staged, 0o755, &binary).await?;
+	agent.fs_write(&staged, 0o755, binary).await?;
 	let script = format!("chmod 0755 {staged} && mv -f {staged} {path}");
 	let (_, stderr, code) = agent.exec(&root_script(&script)).await?.output().await?;
 	if code != 0 {
@@ -1230,8 +1231,7 @@ pub(super) async fn snapshot_phase(
 		.launch(spec)
 		.await
 		.context("booting the template VM")?;
-	let guard =
-		VmGuard { vm: Some(vm.clone()), net: Some(net), guest_os: GuestOs::Linux };
+	let guard = VmGuard { vm: vm.clone(), net: Some(net), guest_os: GuestOs::Linux };
 	if let Some(net) = &guard.net {
 		net.configure(&vm)
 			.await
@@ -1621,7 +1621,7 @@ mod tests {
 
 	/// GC4 agent stub: answers `hello`; `exec` fails for user `root123` the way
 	/// the real agent does and exits with code 7 otherwise.
-	async fn stub_agent(stream: tokio::io::DuplexStream) {
+	async fn stub_agent(stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite) {
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
 		use vmon_agent::proto;
 		let (mut reader, mut writer) = tokio::io::split(stream);
@@ -1655,6 +1655,31 @@ mod tests {
 			frame.extend_from_slice(body.as_bytes());
 			writer.write_all(&frame).await.unwrap();
 		}
+	}
+
+	#[tokio::test]
+	async fn a_build_cancelled_while_its_guest_powers_off_ends_the_vm() {
+		let dir = tempfile::tempdir().unwrap();
+		let vms = super::super::tests::builder(dir.path()).inner.vms.clone();
+		let vmm = super::super::tests::fake_vmm(dir.path(), "steps");
+		let agent = tokio::net::UnixListener::bind(vms.instance_dir("steps").join("agent.sock"));
+		let agent = agent.unwrap();
+		tokio::spawn(async move { stub_agent(agent.accept().await.unwrap().0).await });
+		// The fake VMM is this process: a macOS guest's is asked to quit first,
+		// and killed only long after this test has ended.
+		let vm = vms
+			.adopt("steps", std::process::id(), dir.path().join("console.log"), None)
+			.await
+			.unwrap();
+		let guard = VmGuard { vm, net: None, guest_os: GuestOs::Macos };
+
+		let wait = guard.wait_poweroff(Duration::from_mins(1));
+		let cancelled = tokio::time::timeout(Duration::from_millis(50), wait).await;
+		assert!(cancelled.is_err(), "the guest does not power off");
+		tokio::time::timeout(Duration::from_secs(10), vmm)
+			.await
+			.expect("the VM is asked to quit")
+			.unwrap();
 	}
 
 	#[tokio::test]

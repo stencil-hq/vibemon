@@ -1281,7 +1281,9 @@ A failed or cancelled build keeps only its logs (rootfs, snapshot, meta and
 manifest are removed). At startup the node does the same for build
 directories without `meta.json` (builds cut off by the restart) and removes
 hidden `.trash-*`/`.incoming-*` directories of interrupted deletions and
-peer fetches. A cancelled build VM launch kills the half-started VMM.
+peer fetches. A cancelled build VM launch kills the half-started VMM, and a
+VM of a previous node process ends at startup. A build whose VM ends other
+than by its guest's shutdown fails: its disk may lack writes.
 
 Other nodes fetch artifacts lazily from `artifact_sources` when asked to
 create a sandbox. A snapshot is only reused when `arch`, `backend` and

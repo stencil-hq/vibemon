@@ -266,7 +266,9 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
 		bail!("--role must include node and/or driver");
 	}
 
-	let data_dir = args.data_dir.clone().unwrap_or_else(default_data_dir);
+	// VMMs take only absolute paths.
+	let data_dir = std::path::absolute(args.data_dir.clone().unwrap_or_else(default_data_dir))
+		.context("resolving --data-dir")?;
 	fs::create_dir_all(&data_dir).with_context(|| format!("creating {}", data_dir.display()))?;
 	let id = load_or_create_node_id(&data_dir)?;
 	let secret = match &args.cluster_secret {
@@ -344,7 +346,10 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
 		}
 		let config = NodeConfig {
 			data_dir:                data_dir.clone(),
-			run_dir:                 args.run_dir.clone().unwrap_or_else(default_run_dir),
+			run_dir:                 std::path::absolute(
+				args.run_dir.clone().unwrap_or_else(default_run_dir),
+			)
+			.context("resolving --run-dir")?,
 			kernel:                  args.kernel.clone(),
 			agent:                   args.agent.clone(),
 			gpu_driver:              args.gpu_driver.clone(),

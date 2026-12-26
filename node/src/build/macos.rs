@@ -16,7 +16,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 
 use super::{
-	BuildFailure, BuildHandle, Builder, Sources,
+	BuildFailure, BuildHandle, Builder, GuestAgent, Sources,
 	log::BuildLog,
 	pipeline::{
 		Action, BASE, FINALIZE, ServiceLog, boot_steps, execute, fail, fetch_contexts,
@@ -31,7 +31,6 @@ use crate::{
 		GuestFiles,
 		image::{self, Image},
 	},
-	oci::sha256_digest,
 	vm::{Boot, MacosBoot},
 };
 
@@ -142,11 +141,11 @@ pub(super) async fn run(
 			.map_err(fail(BASE))?;
 		log.info(Some(BASE), format!("macOS booted in {}", format_duration(boot_started.elapsed())));
 		let agent = guard.vm().agent();
-		if let Some((binary, digest)) = newer_agent {
-			install_agent(&agent, binary, image::AGENT_PATH)
+		if let Some(newer) = newer_agent {
+			install_agent(&agent, &newer.binary, image::AGENT_PATH)
 				.await
 				.map_err(fail(BASE))?;
-			agent_digest = digest;
+			agent_digest = newer.digest;
 		}
 		for (label, text, action) in &plan {
 			log.info(Some(label), text.clone());
@@ -310,15 +309,9 @@ async fn clone_for_check(files: &GuestFiles, copy: &GuestFiles) -> Result<()> {
 	Ok(())
 }
 
-/// This node's macOS guest agent and its digest, unless the base has it.
-async fn newer_agent<'a>(
-	agent: Option<&'a Path>,
-	current: &str,
-) -> Result<Option<(&'a Path, String)>> {
+/// This node's macOS guest agent, unless the base has it.
+async fn newer_agent(agent: Option<&Path>, current: &str) -> Result<Option<GuestAgent>> {
 	let Some(path) = agent else { return Ok(None) };
-	let binary = tokio::fs::read(path)
-		.await
-		.with_context(|| format!("reading the macOS guest agent {}", path.display()))?;
-	let digest = sha256_digest(&binary);
-	Ok((digest != current).then_some((path, digest)))
+	let agent = GuestAgent::read(path).await?;
+	Ok((agent.digest != current).then_some(agent))
 }
