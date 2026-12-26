@@ -208,6 +208,19 @@ impl EnvdClient {
 		bail!("envd /init did not succeed within {INIT_BUDGET:?}: {last_error}")
 	}
 
+	/// Whether the agent still has to be set up with [`Self::init`]: until then
+	/// it refuses every other request. An error when that is not certain.
+	pub async fn needs_init(&self) -> anyhow::Result<bool> {
+		let response = self
+			.request(self.builder(Method::GET, "/envs").body(Full::default())?)
+			.await?;
+		match response.status() {
+			StatusCode::UNAUTHORIZED => Ok(true),
+			status if status.is_success() => Ok(false),
+			status => bail!("envd /envs returned {status}"),
+		}
+	}
+
 	/// Starts a detached process with envd's `process.Process/Start`
 	/// (Connect streaming, JSON) and returns its pid. Reads the stream only
 	/// up to envd's `start` event, then closes the connection: envd keeps the

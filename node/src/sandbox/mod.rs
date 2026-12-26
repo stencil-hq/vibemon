@@ -53,8 +53,8 @@ use crate::{
 	s3fs::{self, S3Fs, S3FsConfig},
 	server::ApiError,
 	vm::{
-		Boot, Disk, FsShare, MacosBoot, RemoteDisk, RestoreRefused, Vm, VmGpu, VmRuntime, VmSpec,
-		VmmError, private_dir,
+		AdoptedMacos, Boot, Disk, FsShare, MacosBoot, RemoteDisk, RestoreRefused, Vm, VmGpu,
+		VmRuntime, VmSpec, VmmError, private_dir,
 	},
 	volumes::VolumeStore,
 };
@@ -288,6 +288,20 @@ async fn release_guest_gpus(id: &str, vm: &Vm) -> bool {
 			);
 			false
 		},
+	}
+}
+
+/// Flushes the guest's filesystems before its disk alone is captured. A
+/// failure only warns: the disk is then as a crash would leave it, while a
+/// failed automatic pause costs the whole sandbox.
+async fn flush_guest(id: &str, vm: &Vm) {
+	let flushed = async { vm.agent_connected().await?.fs_sync().await };
+	if let Err(error) = flushed.await {
+		tracing::warn!(
+			sandbox = id,
+			error = format!("{error:#}"),
+			"flushing the guest's filesystems before a capture failed"
+		);
 	}
 }
 
@@ -1147,8 +1161,14 @@ impl SandboxManager {
 	/// [`Self::finish`] without ending a lazily resumed disk's object-store
 	/// generation.
 	fn finish_local(&self, id: &str, entry: &Entry) {
-		s3fs::forget_mounts(&entry.paths.dir);
 		drop_guest_files(&entry.paths.macos_files());
+		self.finish_keeping_guest(id, entry);
+	}
+
+	/// [`Self::finish_local`] that leaves the live guest's files in the sandbox
+	/// directory, to be recovered by hand until [`Self::gc`] deletes it.
+	fn finish_keeping_guest(&self, id: &str, entry: &Entry) {
+		s3fs::forget_mounts(&entry.paths.dir);
 		remove_path(&entry.paths.snapshot_root());
 		remove_path(&entry.paths.net_policy());
 		remove_path(&entry.paths.paused);
@@ -1371,6 +1391,8 @@ impl SandboxManager {
 	/// the reply. With an object store the committed pause then uploads in
 	/// the background ([`paused_store`]), unless it is the source pause of a
 	/// handover (`req.handover`), which a peer pulls from this node instead.
+	/// Pausing a paused sandbox changes nothing: whoever lost the reply to a
+	/// pause asks again. It is an error if that pause was never stored.
 	pub async fn pause(
 		self: &Arc<Self>,
 		id: &str,
@@ -1378,20 +1400,27 @@ impl SandboxManager {
 	) -> Result<SandboxInfo, ApiError> {
 		let PauseSandbox { memory, handover } = *req;
 		let entry = self.entry(id)?;
-		let holds_gpus = !entry.state.lock().meta.gpus.is_empty();
-		if memory && holds_gpus {
-			return Err(ApiError::gpu_memory_snapshot(id));
-		}
-		let macos = !entry.state.lock().meta.guest_os.is_linux();
-		if macos && handover {
-			return Err(ApiError::invalid("a macOS sandbox cannot move to another node"));
-		}
-		if macos && memory && !self.config.macos_memory_pause {
-			return Err(ApiError::macos_memory_pause(id));
-		}
+		// A refusal does not wait for whatever else runs on the sandbox.
+		self.check_pause(&entry.state.lock().meta, req)?;
 		// Held until the paused state is durable (see `commit_paused`), so a
 		// resume or kill waits for it instead of racing it.
 		let ops = Arc::clone(&entry.ops).lock_owned().await;
+		let (macos, holds_gpus) = {
+			let state = entry.state.lock();
+			// One killed while this waited has ended, not paused.
+			if state.meta.state == SandboxState::Paused && state.meta.ended_at_ms.is_none() {
+				return entry
+					.paths
+					.paused_resumable()
+					.then(|| state.meta.info())
+					.ok_or_else(|| {
+						ApiError::internal(format!("the paused state of {id} was never stored"))
+					});
+			}
+			// Again: a resume may have finished while this waited.
+			self.check_pause(&state.meta, req)?;
+			(!state.meta.guest_os.is_linux(), !state.meta.gpus.is_empty())
+		};
 		entry.handover.lock().take();
 		// A previous generation must be gone before this pause can publish.
 		Self::join_upload(&entry).await;
@@ -1433,13 +1462,7 @@ impl SandboxManager {
 					live.gpus_clean = true;
 				}
 				// Flush guest page cache, then stop all writes.
-				if let Err(error) = vm.agent().fs_sync().await {
-					tracing::warn!(
-						sandbox = id,
-						error = format!("{error:#}"),
-						"fs_sync before filesystem pause failed"
-					);
-				}
+				flush_guest(id, &vm).await;
 				// The VMM refuses to pause with a VFIO GPU attached, so a GPU VM
 				// (driver unloaded, filesystem synced) quits instead: the VMM
 				// closes its disk overlay, persisting the allocation bitmap that
@@ -1518,7 +1541,10 @@ impl SandboxManager {
 			if materialized.is_file() {
 				move_disk(&materialized, &paths.paused_rootfs())
 			} else {
-				paths.macos_files().move_to(&paths.paused_macos_files())
+				let guest_os = entry.state.lock().meta.guest_os;
+				paths
+					.macos_files()
+					.move_to(&paths.paused_macos_files(), guest_os)
 			}
 		})();
 		remove_path(&paths.snapshot_root());
@@ -1530,7 +1556,17 @@ impl SandboxManager {
 		if let Err(error) = moved {
 			drop(state);
 			drop_disk(&materialized);
-			self.finish(id, &entry);
+			if macos {
+				tracing::error!(
+					sandbox = id,
+					%error,
+					dir = %paths.dir.display(),
+					"storing the paused macOS guest failed; the sandbox ended, its files stay there"
+				);
+				self.finish_keeping_guest(id, &entry);
+			} else {
+				self.finish(id, &entry);
+			}
 			return Err(ApiError::internal(format!("storing paused state of {id}: {error}")));
 		}
 		state.meta.state = SandboxState::Paused;
@@ -1559,6 +1595,26 @@ impl SandboxManager {
 			drop(ops);
 		});
 		Ok(info)
+	}
+
+	/// Refuses a pause the sandbox of `meta` cannot do. One that is paused
+	/// already is refused nothing: there is nothing left to do.
+	fn check_pause(&self, meta: &SandboxMeta, req: &PauseSandbox) -> Result<(), ApiError> {
+		if meta.state == SandboxState::Paused {
+			return Ok(());
+		}
+		let PauseSandbox { memory, handover } = *req;
+		if memory && !meta.gpus.is_empty() {
+			return Err(ApiError::gpu_memory_snapshot(&meta.sandbox_id));
+		}
+		let macos = !meta.guest_os.is_linux();
+		if macos && handover {
+			return Err(ApiError::invalid("a macOS sandbox cannot move to another node"));
+		}
+		if macos && memory && !self.config.macos_memory_pause {
+			return Err(ApiError::macos_memory_pause(&meta.sandbox_id));
+		}
+		Ok(())
 	}
 
 	/// Registers a paused sandbox this node does not know yet, adopting the
@@ -2106,7 +2162,7 @@ impl SandboxManager {
 		drop_guest_files(&copy);
 		if !memory {
 			// Filesystem-only capture: make guest writes durable first.
-			let _ = vm.agent().fs_sync().await;
+			flush_guest(id, &vm).await;
 		}
 		vm.pause().await.map_err(ApiError::from)?;
 		let captured = async {
@@ -2324,11 +2380,7 @@ impl SandboxManager {
 						if let Err(error) = self.s3fs.reattach(&id, &paths.dir).await {
 							tracing::warn!(sandbox = %id, error = format!("{error:#}"), "re-serving S3 mounts failed");
 						}
-						let macos = !meta.guest_os.is_linux();
-						if macos {
-							vm.init_on_reconnect(self.adopted_init(&meta));
-						}
-						drop_leftovers(&paths, macos);
+						drop_leftovers(&paths, !meta.guest_os.is_linux());
 						// A lazily restored RAM's page source died with the old node
 						// process (see `lazy_resume`): such a VM fails its next
 						// remote page fault.
@@ -2406,15 +2458,22 @@ impl SandboxManager {
 	async fn adopt(&self, id: &str, meta: &SandboxMeta) -> anyhow::Result<(Vm, NetLease)> {
 		let pid = meta.pid.ok_or_else(|| anyhow!("no recorded VMM pid"))?;
 		let net = self.vms.net().adopt(meta.tap.clone())?;
-		// Fails only when the node restarted with fewer slots; the guest then
-		// runs on, uncounted.
-		let slot = self.macos_slot(meta.guest_os).unwrap_or_else(|error| {
-			tracing::error!(sandbox = %id, error = error.message, "an adopted macOS sandbox has no slot");
-			None
+		let macos = (!meta.guest_os.is_linux()).then(|| AdoptedMacos {
+			// Fails only when the node restarted with fewer slots; the guest then
+			// runs on, uncounted.
+			slot: self
+				.config
+				.macos_slots
+				.try_take()
+				.inspect_err(|error| {
+					tracing::error!(sandbox = %id, error = error.message, "an adopted macOS sandbox has no slot");
+				})
+				.ok(),
+			init: self.adopted_init(meta),
 		});
 		match self
 			.vms
-			.adopt(id, pid, self.paths(id).console(), slot)
+			.adopt(id, pid, self.paths(id).console(), macos)
 			.await
 		{
 			Ok(vm) => Ok((vm, net)),
@@ -2425,9 +2484,9 @@ impl SandboxManager {
 		}
 	}
 
-	/// The `/init` an adopted macOS sandbox gets over a replaced agent
-	/// connection. The create request's env vars are never written here, so
-	/// only the template's survive a node restart.
+	/// The `/init` for an adopted macOS sandbox's agent once that restarted. The
+	/// create request's env vars are never written here, so only the template's
+	/// are in it.
 	fn adopted_init(&self, meta: &SandboxMeta) -> GuestInit {
 		let build = self
 			.builder
@@ -2642,6 +2701,62 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn pausing_a_paused_sandbox_changes_nothing() {
+		let dir = tempfile::tempdir().unwrap();
+		let manager = manager(dir.path(), false).await;
+		for (id, guest_os) in [("ilinux", GuestOs::Linux), ("imac", GuestOs::Macos)] {
+			let entry = insert(&manager, sandbox_meta(id, SandboxState::Paused, guest_os));
+			let cancel = Cancellation::new();
+			let task = tokio::spawn(std::future::pending());
+			*entry.upload.lock() = Some(Upload { cancel: cancel.clone(), task });
+			// A pause that failed to store its state cannot be resumed.
+			let pause = PauseSandbox { memory: false, handover: false };
+			assert_eq!(manager.pause(id, &pause).await.unwrap_err().code, "internal");
+			fs::create_dir_all(&entry.paths.paused).unwrap();
+			for file in [entry.paths.paused_rootfs(), entry.paths.paused_committed()] {
+				fs::write(file, "").unwrap();
+			}
+			// A running macOS sandbox would be refused all but the first here.
+			for (memory, handover) in [(false, false), (true, false), (true, true)] {
+				let pause = PauseSandbox { memory, handover };
+				let info = tokio::time::timeout(Duration::from_secs(10), manager.pause(id, &pause))
+					.await
+					.expect("a repeat leaves the upload alone")
+					.unwrap();
+				assert_eq!(info.state, SandboxState::Paused);
+			}
+			assert!(!cancel.is_cancelled(), "the upload goes on");
+			assert!(entry.upload.lock().take().is_some());
+
+			// A kill that finished while the pause waited for it.
+			entry.state.lock().meta.ended_at_ms = Some(now_ms());
+			let pause = PauseSandbox { memory: false, handover: false };
+			assert_eq!(manager.pause(id, &pause).await.unwrap_err().code, "conflict");
+		}
+	}
+
+	#[tokio::test]
+	async fn a_macos_guest_that_could_not_be_stored_keeps_its_files() {
+		let dir = tempfile::tempdir().unwrap();
+		let manager = manager(dir.path(), false).await;
+		let entry = insert(&manager, sandbox_meta("imac", SandboxState::Running, GuestOs::Macos));
+		let files = entry.paths.macos_files();
+		fs::create_dir_all(&entry.paths.dir).unwrap();
+		for file in [&files.disk, &files.aux, &files.identity] {
+			fs::write(file, b"data").unwrap();
+		}
+		manager.finish_keeping_guest("imac", &entry);
+
+		// Neither the driver's kill after the failure nor a restart takes them.
+		assert_eq!(manager.kill("imac").await.unwrap_err().code, "not_found");
+		manager.recover().await;
+		assert_eq!(manager.get("imac").unwrap_err().code, "not_found");
+		for file in [&files.disk, &files.aux, &files.identity] {
+			assert_eq!(fs::read(file).unwrap(), b"data", "{}", file.display());
+		}
+	}
+
+	#[tokio::test]
 	async fn a_paused_macos_sandbox_is_not_handed_over() {
 		let dir = tempfile::tempdir().unwrap();
 		let manager = manager(dir.path(), true).await;
@@ -2652,8 +2767,8 @@ mod tests {
 		assert_eq!(manager.handover_manifest("imac").await.unwrap_err().code, "invalid");
 	}
 
-	/// A VMM serving instance `name` that a previous node process left; ends
-	/// once asked to quit.
+	/// A VMM serving instance `name` that a previous node process left: this
+	/// process. Agrees to everything and ends once asked to quit.
 	fn leftover_vmm(run_dir: &Path, name: &str) -> JoinHandle<()> {
 		let instance = run_dir.join(name);
 		fs::create_dir_all(&instance).unwrap();
@@ -2666,15 +2781,38 @@ mod tests {
 				let _ = stream.write_all(b"{\"vmm\":\"t\",\"api\":1}\n").await;
 				let mut line = String::new();
 				if stream.read_line(&mut line).await.is_ok_and(|read| read > 0) {
-					assert!(line.contains("\"quit\""), "{line}");
 					stream
 						.write_all(b"{\"ok\":true,\"result\":{}}\n")
 						.await
 						.unwrap();
-					return;
+					if line.contains("\"quit\"") {
+						return;
+					}
 				}
 			}
 		})
+	}
+
+	/// Only a Mac runs such guests, and only its network adopts one.
+	#[cfg(target_os = "macos")]
+	#[tokio::test]
+	async fn a_macos_guest_without_an_agent_is_adopted() {
+		let dir = tempfile::tempdir().unwrap();
+		let manager = manager(dir.path(), false).await;
+		let paths = manager.paths("irebooting");
+		fs::create_dir_all(&paths.dir).unwrap();
+		fs::write(paths.rootfs(), b"disk").unwrap();
+		let mut meta = sandbox_meta("irebooting", SandboxState::Running, GuestOs::Macos);
+		meta.pid = Some(std::process::id());
+		meta::save(&paths, &meta).unwrap();
+		// Its VMM serves the control socket; `agent.sock` leads nowhere.
+		let vmm = leftover_vmm(&dir.path().join("run"), "irebooting");
+
+		manager.recover().await;
+
+		assert_eq!(manager.get("irebooting").unwrap().state, SandboxState::Running);
+		assert_eq!(fs::read(paths.rootfs()).unwrap(), b"disk");
+		assert!(!vmm.is_finished(), "the VM was ended");
 	}
 
 	#[tokio::test]

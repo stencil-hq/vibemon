@@ -479,9 +479,10 @@ impl ArtifactStore {
 		}
 		tokio::fs::create_dir_all(&dir).await?;
 		let to = GuestFiles::new(&dir, dir.join(ROOTFS));
+		let guest_os = meta.info.guest_os;
 		tokio::task::spawn_blocking(move || {
 			files
-				.move_to(&to)
+				.move_to(&to, guest_os)
 				.with_context(|| format!("moving {}", files.disk.display()))
 		})
 		.await?

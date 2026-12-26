@@ -21,6 +21,7 @@ use tokio::{
 };
 
 use crate::{
+	api::GuestOs,
 	artifacts::copy::{clone_disk, move_disk, remove_disk},
 	server::ApiError,
 };
@@ -74,16 +75,30 @@ impl GuestFiles {
 		fs::write(&to.identity, serde_json::to_vec(&identity)?)
 	}
 
-	/// Renames the files that exist to `to`.
-	pub fn move_to(&self, to: &Self) -> io::Result<()> {
-		move_disk(&self.disk, &to.disk)?;
-		for (from, to) in [(&self.aux, &to.aux), (&self.identity, &to.identity)] {
-			match fs::rename(from, to) {
-				Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-				_ => {},
+	/// Renames the files of a `guest_os` guest to `to`: all of them or, when
+	/// one is missing or cannot move, none. The disk goes last, so it never has
+	/// to be moved back.
+	pub fn move_to(&self, to: &Self, guest_os: GuestOs) -> io::Result<()> {
+		if guest_os.is_linux() {
+			return move_disk(&self.disk, &to.disk);
+		}
+		let beside = [(&self.aux, &to.aux), (&self.identity, &to.identity)];
+		let mut done = 0;
+		let moved = (|| {
+			for (from, to) in beside {
+				fs::rename(from, to)?;
+				done += 1;
+			}
+			move_disk(&self.disk, &to.disk)
+		})();
+		if moved.is_err() {
+			for (from, to) in &beside[..done] {
+				if let Err(error) = fs::rename(to, from) {
+					tracing::error!(path = %to.display(), %error, "moving a macOS guest's file back failed");
+				}
 			}
 		}
-		Ok(())
+		moved
 	}
 
 	/// Deletes the files; missing ones are fine.
@@ -277,6 +292,40 @@ mod tests {
 		created.remove().unwrap();
 		created.remove().expect("removing nothing is fine");
 		fs::remove_dir_all(&root).unwrap();
+	}
+
+	#[test]
+	fn a_macos_guests_files_move_together_or_not_at_all() {
+		let root = tempfile::tempdir().unwrap();
+		let files = |name: &str| {
+			let dir = root.path().join(name);
+			fs::create_dir(&dir).unwrap();
+			GuestFiles::new(&dir, dir.join("rootfs.img"))
+		};
+		let (live, paused) = (files("live"), files("paused"));
+		let all = |files: &GuestFiles| [&files.disk, &files.aux, &files.identity].map(|f| f.exists());
+		for file in [&live.disk, &live.aux, &live.identity] {
+			fs::write(file, b"data").unwrap();
+		}
+		// A directory in the way makes the rename of that one file fail.
+		for blocked in [&paused.disk, &paused.aux, &paused.identity] {
+			fs::create_dir(blocked).unwrap();
+			live.move_to(&paused, GuestOs::Macos).unwrap_err();
+			assert_eq!(all(&live), [true; 3], "{} was blocked", blocked.display());
+			fs::remove_dir(blocked).unwrap();
+			assert_eq!(all(&paused), [false; 3], "{} was blocked", blocked.display());
+		}
+		live.move_to(&paused, GuestOs::Macos).unwrap();
+		assert_eq!((all(&live), all(&paused)), ([false; 3], [true; 3]));
+
+		// It could not resume without its identity.
+		fs::remove_file(&paused.identity).unwrap();
+		paused.move_to(&live, GuestOs::Macos).unwrap_err();
+		assert_eq!((all(&live), all(&paused)), ([false; 3], [true, true, false]));
+		// A Linux guest has only the disk.
+		fs::remove_file(&paused.aux).unwrap();
+		paused.move_to(&live, GuestOs::Linux).unwrap();
+		assert_eq!((all(&live), all(&paused)), ([true, false, false], [false; 3]));
 	}
 
 	#[tokio::test]

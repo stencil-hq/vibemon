@@ -78,6 +78,15 @@ pub struct MacosBoot {
 	pub slot:    MacosSlot,
 }
 
+/// What [`VmRuntime::adopt`] needs for a macOS guest.
+#[derive(Debug)]
+pub struct AdoptedMacos {
+	/// Held until the VMM process is gone; `None` when none was free.
+	pub slot: Option<MacosSlot>,
+	/// Sets an agent up that restarted unseen ([`Vm::init_on_reconnect`]).
+	pub init: GuestInit,
+}
+
 /// HTTP page source of a [`Boot::RemotePages`] restore: `GET <url>/<page>`
 /// returns the 4 KiB full-image page with that index.
 #[derive(Clone, PartialEq, Eq)]
@@ -543,14 +552,14 @@ impl VmRuntime {
 
 	/// Re-attaches to a live VMM left by a previous node process (restart
 	/// recovery): verifies that `pid` still serves the control socket, resumes
-	/// the guest, and reconnects the agent with a fresh epoch. `macos_slot` is
-	/// held until it is gone.
+	/// the guest, and reconnects the agent with a fresh epoch. The agent of a
+	/// macOS guest is reached by the first [`Vm::agent_connected`] instead.
 	pub async fn adopt(
 		&self,
 		name: &str,
 		pid: u32,
 		console_log: PathBuf,
-		macos_slot: Option<MacosSlot>,
+		macos: Option<AdoptedMacos>,
 	) -> anyhow::Result<Vm> {
 		validate_name(name)?;
 		let run_dir = self.instance_dir(name);
@@ -574,7 +583,14 @@ impl VmRuntime {
 			}
 		}
 		let agent_sock = run_dir.join("agent.sock");
-		let agent = AgentClient::connect(&agent_sock, Duration::from_secs(10)).await?;
+		// A macOS guest can reboot while its VMM runs on, and is then without an
+		// agent for minutes: the VMM alone proves that the guest is there.
+		let agent = if macos.is_some() {
+			AgentClient::closed()
+		} else {
+			AgentClient::connect(&agent_sock, Duration::from_secs(10)).await?
+		};
+		let (macos_slot, init) = macos.map_or((None, None), |macos| (macos.slot, Some(macos.init)));
 		let (exit_tx, exit_rx) = watch::channel(None);
 		let status_dir = run_dir.clone();
 		tokio::spawn(async move {
@@ -584,7 +600,12 @@ impl VmRuntime {
 			drop(macos_slot);
 			let _ = exit_tx.send(Some(VmExit { code: None, reason: read_status(&status_dir) }));
 		});
-		Ok(Vm::new(name.to_owned(), pid, run_dir, control, agent, agent_sock, exit_rx, console_log))
+		let vm =
+			Vm::new(name.to_owned(), pid, run_dir, control, agent, agent_sock, exit_rx, console_log);
+		if let Some(init) = init {
+			vm.init_on_reconnect(init);
+		}
+		Ok(vm)
 	}
 
 	/// Ends the VMM of instance `name` that a previous node process left
@@ -654,7 +675,7 @@ struct VmInner {
 	agent:       Mutex<AgentClient>,
 	/// Held while a dropped agent connection is replaced.
 	replacing:   tokio::sync::Mutex<()>,
-	/// Sent over a replacement before it is used ([`Vm::init_on_reconnect`]).
+	/// Sets up the agent behind a replacement ([`Vm::init_on_reconnect`]).
 	init:        OnceLock<GuestInit>,
 	agent_sock:  PathBuf,
 	exit:        watch::Receiver<Option<VmExit>>,
@@ -754,33 +775,40 @@ impl Vm {
 		}
 		let agent = AgentClient::connect(&self.inner.agent_sock, Duration::from_secs(10)).await?;
 		if let Some(init) = self.inner.init.get() {
-			self.init_over(agent.clone(), init).await?;
+			self.set_up_over(agent.clone(), init).await?;
 		}
 		*self.inner.agent.lock() = agent.clone();
 		Ok(agent)
 	}
 
-	/// Sends envd `/init` over `agent`. Boxed: it tunnels through
-	/// [`Self::agent_connected`].
-	fn init_over<'a>(
+	/// Sends envd `/init` over `agent` if it needs one. Boxed: it tunnels
+	/// through [`Self::agent_connected`].
+	fn set_up_over<'a>(
 		&self,
 		agent: AgentClient,
 		init: &'a GuestInit,
 	) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
 		let vm = Self { inner: Arc::clone(&self.inner), unpublished: Some(agent) };
 		Box::pin(async move {
-			EnvdClient::with_token(vm, &init.envd_access_token)
-				.init(init)
+			let envd = EnvdClient::with_token(vm, &init.envd_access_token);
+			let set_up = async {
+				if envd.needs_init().await? {
+					envd.init(init).await?;
+				}
+				anyhow::Ok(())
+			};
+			set_up
 				.await
-				.context("sending /init over a new agent connection")?;
-			Ok(())
+				.context("setting up the agent behind a new connection")
 		})
 	}
 
-	/// Makes every later replacement of the agent connection send `init` before
-	/// anything else uses it, and fail if that fails. For macOS guests, which
-	/// outlive their agent (guest reboot, agent restart); the new agent has
-	/// nothing an earlier `/init` gave.
+	/// Makes every later replacement of the agent connection set the agent up
+	/// with `init` before anything else uses it, and fail if that fails. For
+	/// macOS guests, which outlive their agent (guest reboot, agent restart); a
+	/// new agent has nothing an earlier `/init` gave. One that is still set up
+	/// keeps what it has: `init` can lack env vars it was given
+	/// ([`VmRuntime::adopt`]).
 	pub fn init_on_reconnect(&self, init: GuestInit) {
 		let _ = self.inner.init.set(init);
 	}
@@ -873,6 +901,8 @@ impl Vm {
 
 #[cfg(test)]
 mod tests {
+	use tokio::sync::mpsc;
+
 	use super::*;
 
 	/// Only what this launch logged counts: the file is appended across them.
@@ -913,6 +943,105 @@ mod tests {
 		assert_eq!(log_tail(&path, 2), "line 98\nline 99");
 		assert_eq!(log_tail(&dir.path().join("missing"), 2), "");
 		assert_eq!(vmm_log_path(&path), dir.path().join("console.vmm.log"));
+	}
+
+	/// A guest agent on `listener` whose envd answers `GET /envs` with the
+	/// status `envs` and anything else with 204. Reports the requests envd got.
+	async fn stub_guest(
+		listener: tokio::net::UnixListener,
+		envs: &str,
+		requests: mpsc::UnboundedSender<String>,
+	) {
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+		use vmon_agent::proto::{self, Op};
+		let (mut stream, _) = listener.accept().await.unwrap();
+		let mut header = [0u8; proto::HEADER_LEN];
+		while stream.read_exact(&mut header).await.is_ok() {
+			if header == proto::SYNC {
+				continue;
+			}
+			let len = u32::from_le_bytes(header[..4].try_into().unwrap());
+			let mut payload = vec![0; len as usize];
+			stream.read_exact(&mut payload).await.unwrap();
+			let (ty, reply) = match header[4] {
+				proto::FRAME_REQ => {
+					let req: Value = serde_json::from_slice(&payload).unwrap();
+					let reply = match serde_json::from_value::<Op>(req["op"].clone()).unwrap() {
+						Op::Hello => json!({ "ok": true, "epoch": req["epoch"] }),
+						Op::TcpConnect => json!({ "ok": true, "window": 65536 }),
+						op => panic!("unexpected {op:?}"),
+					};
+					(proto::FRAME_RESP, reply.to_string())
+				},
+				proto::FRAME_DATA => {
+					let text = String::from_utf8(payload).unwrap();
+					// A body that comes after its head is not a request.
+					let Some((request, _)) = text.split_once(" HTTP/1.1\r\n") else {
+						continue;
+					};
+					requests.send(request.to_owned()).unwrap();
+					let status = if request == "GET /envs" {
+						envs
+					} else {
+						"204 No Content"
+					};
+					(proto::FRAME_DATA, format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n"))
+				},
+				_ => continue,
+			};
+			let mut frame = u32::try_from(reply.len()).unwrap().to_le_bytes().to_vec();
+			frame.push(ty);
+			frame.extend_from_slice(&header[5..]);
+			frame.extend_from_slice(reply.as_bytes());
+			stream.write_all(&frame).await.unwrap();
+		}
+	}
+
+	/// A repeated `/init` would take env vars from an agent that never
+	/// restarted, and one that is left out leaves a restarted agent closed.
+	#[tokio::test]
+	async fn an_agent_is_set_up_again_only_when_it_restarted() {
+		for (envs, expected, connected) in [
+			("401 Unauthorized", &["GET /envs", "POST /init"][..], true),
+			("200 OK", &["GET /envs"], true),
+			// Uncertain: decided again on the next use.
+			("503 Service Unavailable", &["GET /envs"], false),
+		] {
+			let dir = tempfile::tempdir().unwrap();
+			let agent_sock = dir.path().join("agent.sock");
+			let listener = tokio::net::UnixListener::bind(&agent_sock).unwrap();
+			let (requests, mut seen) = mpsc::unbounded_channel();
+			let guest = tokio::spawn(stub_guest(listener, envs, requests));
+			let vm = Vm::new(
+				"adopted".into(),
+				std::process::id(),
+				dir.path().to_owned(),
+				ControlClient::new(dir.path().join("api.sock")),
+				AgentClient::closed(),
+				agent_sock,
+				watch::channel(None).1,
+				dir.path().join("console.log"),
+			);
+			vm.init_on_reconnect(GuestInit {
+				env_vars:          std::collections::BTreeMap::new(),
+				envd_access_token: "token".into(),
+				default_user:      None,
+				default_workdir:   None,
+				sandbox_id:        "isbx".into(),
+				template_id:       "tpl".into(),
+				ca_bundle:         None,
+			});
+
+			assert_eq!(vm.agent_connected().await.is_ok(), connected, "{envs}");
+			assert_eq!(vm.agent().is_closed(), !connected, "{envs}");
+			guest.abort();
+			let _ = guest.await;
+			let mut got = Vec::new();
+			while let Some(request) = seen.recv().await {
+				got.push(request);
+			}
+			assert_eq!(got, expected, "{envs}");
+		}
 	}
 
 	#[tokio::test]

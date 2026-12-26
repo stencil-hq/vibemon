@@ -982,13 +982,17 @@ under the 104-byte macOS `sun_path` limit.
   VMM sockets (resuming a guest that a cut-off pause or snapshot left paused),
   kills orphans whose VMM is gone, ends VMs that a cut-off create or resume left
   running, and reports its sandbox set to
-  the driver reconciler via `GET /node/v1/sandboxes`. VMMs run in their own
+  the driver reconciler via `GET /node/v1/sandboxes`. A macOS guest is adopted
+  on its VMM alone: its agent may be restarting with the guest, so it is
+  connected later. VMMs run in their own
   process group and survive `Node::shutdown` / a node restart by design.
 - A VMM that exits on its own (guest poweroff, hard deadline, crash) is
   cleaned up by the node (TAP, egress, disks, paused state) and dropped from
   `GET /sandboxes`; the reconciler then marks it killed.
 - Killed sandboxes keep `console.log` + `metrics.jsonl` (served by the
-  metrics/logs routes) for 7 days, then their directory is deleted.
+  metrics/logs routes) for 7 days, then their directory is deleted. So does a
+  macOS sandbox that ended because its pause could not be stored; its guest's
+  disk, auxiliary storage and identity stay there with them.
   A create writes `meta.json` without fsync (only a node process restart
   reads it, and the page cache survives that; a host crash also ends the
   VMM), so the reply never waits for a filesystem journal commit; a sandbox
@@ -1115,7 +1119,7 @@ DTOs in `node::api` (serde, camelCase). Client: `node::client::NodeClient`.
 | GET | `/sandboxes` | → `Vec<SandboxInfo>` |
 | GET | `/sandboxes/{id}` | → `SandboxInfo` |
 | DELETE | `/sandboxes/{id}` | kill + delete paused state (teardown continues after the reply) → 204 |
-| POST | `/sandboxes/{id}/pause` | `PauseSandbox{memory, handover?}` → `SandboxInfo` (`handover`: no object-store upload; a peer adopts the state) |
+| POST | `/sandboxes/{id}/pause` | `PauseSandbox{memory, handover?}` → `SandboxInfo` (`handover`: no object-store upload; a peer adopts the state). Runs to completion even if the request breaks off; repeated on a paused sandbox it changes nothing and returns its info |
 | POST | `/sandboxes/{id}/resume` | `ResumeSandbox` → `SandboxInfo` |
 | POST | `/sandboxes/{id}/adopt` | `AdoptSandbox{meta, source, artifactSources}` → `SandboxInfo` (paused); pulls `source`'s paused state (§8.2 Handover); 409 if known, 502 `unreachable` (source failed) |
 | GET | `/sandboxes/{id}/handover` | → `HandoverManifest{buildId, files:[{path,size,sha256,extents,buildFile?}]}`; 409 unless paused and committed |
@@ -2073,7 +2077,9 @@ secret" is whichever signs what vmon receives.
   guest can restart its agent, or itself, while the VM runs on, and the token
   lives only in the agent's memory. So a macOS agent starts closed: it answers
   only `/health` and `/init` until the node's `/init`, which must come through
-  the tunnel, and the node sends it again after every agent reconnect.
+  the tunnel. After every agent reconnect, and after adopting the guest, the
+  node asks with the token (`GET /envs`) and sends `/init` again if the agent
+  refuses; one that never restarted keeps the env vars it was given.
 - Workload cgroups (`user`, `ptys`, `system`) are created under envd's own
   cgroup v2 node (envd moves itself into `<own>/envd`); without a writable
   cgroup v2 the freeze endpoints are no-ops. envd remounts cgroup v2 with

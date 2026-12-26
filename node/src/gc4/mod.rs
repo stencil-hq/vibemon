@@ -432,6 +432,24 @@ impl AgentClient {
 		Ok(client)
 	}
 
+	/// A client whose connection is gone already ([`Self::is_closed`]), for a VM
+	/// whose agent was not reached yet. Every request fails at once.
+	pub(crate) fn closed() -> Self {
+		let routes = Routes {
+			closed: Some("the guest agent was not reached yet".to_owned()),
+			..Routes::default()
+		};
+		let (tx, _) = mpsc::unbounded_channel();
+		Self {
+			inner: Arc::new(Inner {
+				table:   Arc::new(Table { routes: Mutex::new(routes), tx }),
+				next_id: AtomicU32::new(first_request_id()),
+				epoch:   0,
+				reader:  tokio::spawn(async {}).abort_handle(),
+			}),
+		}
+	}
+
 	/// Random epoch announced in `hello`.
 	pub fn epoch(&self) -> u64 {
 		self.inner.epoch
