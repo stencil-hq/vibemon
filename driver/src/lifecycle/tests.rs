@@ -389,15 +389,15 @@ impl Api {
 /// A driver whose cluster URL also serves the fake node, a team limited to
 /// two concurrent sandboxes, and its ready template `my-tpl`.
 pub struct Harness {
-	pub store:   Store,
-	_dir:        tempfile::TempDir,
-	pub cluster: Cluster,
-	pub fake:    Shared,
-	pub state:   AppState,
-	pub api:     Api,
-	pub team:    Team,
-	build_id:    String,
-	template_id: String,
+	pub store:       Store,
+	_dir:            tempfile::TempDir,
+	pub cluster:     Cluster,
+	pub fake:        Shared,
+	pub state:       AppState,
+	pub api:         Api,
+	pub team:        Team,
+	build_id:        String,
+	pub template_id: String,
 }
 
 async fn harness() -> Harness {

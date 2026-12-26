@@ -383,11 +383,16 @@ async fn decide(state: &AppState, github: &Github, job: &CiJobRow) {
 
 // ---------------------------------------------------------- provisioning
 
-/// The sandbox of runner `name` an earlier claim created, if any.
-async fn find_sandbox(state: &AppState, name: &str) -> Result<Option<(String, String)>, ApiError> {
+/// The sandbox an earlier claim created for `runner`, if any. Only in the
+/// runner's team: whoever holds the sandbox receives the job and its secrets.
+async fn find_sandbox(
+	state: &AppState,
+	runner: &CiRunnerRow,
+) -> Result<Option<(String, String)>, ApiError> {
 	let filter = SandboxFilter {
+		team_id: Some(&runner.team_id),
 		states: vec![SandboxState::Running],
-		metadata: BTreeMap::from([(META_RUNNER.to_owned(), name.to_owned())]),
+		metadata: BTreeMap::from([(META_RUNNER.to_owned(), runner.name.clone())]),
 		..SandboxFilter::default()
 	};
 	Ok(state
@@ -615,7 +620,7 @@ async fn ensure_sandbox(state: &AppState, runner: &CiRunnerRow) -> Option<String
 	if let Some(id) = &runner.sandbox_id {
 		return Some(id.clone());
 	}
-	let found = match find_sandbox(state, name).await {
+	let found = match find_sandbox(state, runner).await {
 		Ok(found) => found,
 		Err(error) => {
 			step(state, name, attempt, &retry(runner, error.message, true)).await;

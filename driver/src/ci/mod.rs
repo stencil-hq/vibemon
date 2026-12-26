@@ -35,6 +35,10 @@ use tokio::sync::Notify;
 pub use self::controller::spawn_controller;
 use crate::{auth::AdminAuth, state::AppState};
 
+/// Prefix of the metadata keys the controller finds its sandboxes by; creates
+/// through the API may not set them.
+pub const METADATA_PREFIX: &str = "vmon.ci.";
+
 /// Installation tokens by `(app id, installation id)` with their expiry.
 type TokenCache = HashMap<(u64, u64), (String, DateTime<Utc>)>;
 

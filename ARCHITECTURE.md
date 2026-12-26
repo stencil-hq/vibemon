@@ -1878,7 +1878,8 @@ secret" is whichever signs what vmon receives.
   any sandbox exists; taken macOS slots are a 503, retried), no env vars,
   internet on, timeout 6 h 10 min capped by the team's `max_length_hours`,
   metadata `vmon.ci.job`/`vmon.ci.repo`/`vmon.ci.runner` (a claim first
-  adopts a running sandbox whose `vmon.ci.runner` names the runner) →
+  adopts a running sandbox of the runner's team whose `vmon.ci.runner` names
+  the runner; creates through the API may not set `vmon.ci.*` keys) →
   repository JIT config (name, labels =
   the job's vmon label, group 1, work folder `_work`; a 409 name conflict
   deletes the stale registration and retries) → node

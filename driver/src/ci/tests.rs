@@ -25,6 +25,7 @@ use super::webhook::sign;
 use crate::{
 	builds::art_key,
 	lifecycle::tests::{Harness, artifact, eventually, harness_with},
+	state::TeamLimits,
 	store::{
 		self,
 		ci::{CiAppRow, InstallationSeen, JobState, RunnerState},
@@ -799,6 +800,55 @@ async fn macos_jobs_run_only_on_macos_templates() {
 			assert!(!command.contains(linux_only) && !gate.contains(linux_only), "{command}");
 		}
 	}
+	h.finish().await;
+}
+
+/// Whoever holds the sandbox marked as a runner's receives the job with its
+/// secrets: creates may not set the mark, and one that has it anyway counts
+/// only in the team the job belongs to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_teams_sandbox_never_receives_a_job() {
+	let (github_url, _github) = fake_github().await;
+	let h = harness_with(|config| config.ci_github_api = github_url).await;
+	configure(&h).await;
+
+	let marked = json!({"templateID": "my-tpl", "metadata": {"vmon.ci.runner": "vmon-1-1"}});
+	let (status, refused, _) = h
+		.api
+		.call("POST", "/v2/sandboxes", Some(marked.clone()))
+		.await;
+	assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+	let (status, created, _) = h
+		.api
+		.call("POST", "/v2/sandboxes", Some(json!({"templateID": "my-tpl"})))
+		.await;
+	assert_eq!(status, StatusCode::CREATED, "{created}");
+	let foreign = created["sandboxID"].as_str().unwrap().to_owned();
+	edit_record(&h, &format!("db/sandbox/{foreign}"), |row| {
+		row["metadata"] = marked["metadata"].clone();
+	})
+	.await;
+
+	let team = h
+		.store
+		.create_team("Other", TeamLimits::default())
+		.await
+		.unwrap();
+	assert!(
+		h.store
+			.set_template_public(&h.template_id, true)
+			.await
+			.unwrap()
+	);
+	h.store
+		.update_ci_account(1, |account| account.team_id = Some(team.id.clone()))
+		.await
+		.unwrap();
+	super::spawn_controller(h.state.clone());
+	let label = format!("vmon-small/from={}", h.template_id);
+	deliver(&h, "workflow_job", &payload("queued", 1, &[&label], None, true)).await;
+	eventually("the runner started", || async { !h.fake.lock().processes.is_empty() }).await;
+	assert_ne!(h.fake.lock().processes[0].0, foreign);
 	h.finish().await;
 }
 

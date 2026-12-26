@@ -235,6 +235,15 @@ fn create_spec(team: &Team, body: NewSandboxBody, default_timeout_s: i64) -> Api
 		body.auto_pause_memory,
 		body.auto_resume.map(|a| a.enabled),
 	)?;
+	let metadata = body.metadata.unwrap_or_default();
+	if let Some(key) = metadata
+		.keys()
+		.find(|key| key.starts_with(crate::ci::METADATA_PREFIX))
+	{
+		return Err(ApiError::bad_request(format!(
+			"Metadata key \"{key}\" is reserved for sandboxes of CI jobs"
+		)));
+	}
 	let s3_mounts = body.vmon_s3_mounts.unwrap_or_default();
 	let volume_paths: Vec<String> = body
 		.volume_mounts
@@ -249,7 +258,7 @@ fn create_spec(team: &Team, body: NewSandboxBody, default_timeout_s: i64) -> Api
 		flags,
 		allow_internet_access: body.allow_internet_access,
 		network: body.network.unwrap_or_default(),
-		metadata: body.metadata.unwrap_or_default(),
+		metadata,
 		env_vars: body.env_vars.unwrap_or_default(),
 		volume_mounts: body
 			.volume_mounts
