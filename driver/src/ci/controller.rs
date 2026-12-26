@@ -8,10 +8,10 @@
 //! - tears runners down ([`teardown`]) after their job, after the debug hold,
 //!   when idle for [`IDLE_LIMIT`], or at [`RUNTIME_LIMIT`].
 //!
-//! Every [`RECONCILE`] it also redelivers failed webhook deliveries, polls
-//! jobs whose webhooks seem lost, stops runners whose sandbox ended, and
-//! reaps sandboxes (by their `vmon.ci.runner` metadata) and GitHub runners no
-//! runner record owns.
+//! Every [`RECONCILE`] it also recovers webhook deliveries that never reached
+//! vmon from GitHub's delivery log, polls jobs whose webhooks seem lost,
+//! stops runners whose sandbox ended, and reaps sandboxes (by their
+//! `vmon.ci.runner` metadata) and GitHub runners no runner record owns.
 //!
 //! Work items run as tasks keyed by job or runner, at most one per key on
 //! this driver; across leader changes the store's claims (`attempt`) keep
@@ -30,6 +30,7 @@ use vmon_node::api::StartProcess;
 use super::{
 	cache, gate,
 	github::{Delivery, Github, GithubError},
+	webhook,
 };
 use crate::{
 	error::ApiError,
@@ -73,12 +74,15 @@ const POLL_AFTER: Duration = Duration::from_mins(2);
 const POLL_BATCH: usize = 30;
 /// Repositories whose GitHub runners are checked per reconcile.
 const RUNNER_REPOS: usize = 10;
-/// Requested redeliveries per failed delivery.
-const MAX_REDELIVERIES: u32 = 3;
-/// Failed deliveries older than this are left alone.
-const REDELIVER_WINDOW: chrono::Duration = chrono::Duration::hours(24);
-/// Pages of failed deliveries (100 each) read per reconcile.
-const REDELIVER_PAGES: u32 = 10;
+/// Payload fetches per unanswered delivery.
+const MAX_RECOVERIES: u32 = 3;
+/// Deliveries older than this are left alone.
+const RECOVER_WINDOW: chrono::Duration = chrono::Duration::hours(24);
+/// Pages of deliveries (100 each) read per reconcile.
+const RECOVER_PAGES: u32 = 10;
+/// Deliveries younger than this are left alone: a relay may still be
+/// forwarding them.
+const RECOVER_AFTER: chrono::Duration = chrono::Duration::seconds(30);
 /// Directory of the runner in the `ci` image, and its user.
 const RUNNER_DIR: &str = "/home/user/actions-runner";
 const RUNNER_USER: &str = "user";
@@ -829,8 +833,8 @@ pub(super) async fn reconcile(state: &AppState) -> Result<(), ApiError> {
 	let Some(github) = github else {
 		return Ok(());
 	};
-	if let Err(error) = redeliver(state, &github).await {
-		tracing::warn!(%error, "redelivering CI webhooks failed");
+	if let Err(error) = recover_deliveries(state, &github).await {
+		tracing::warn!(%error, "recovering CI webhooks failed");
 	}
 	poll_jobs(state, &github).await?;
 	reap_github_runners(state, &github, &runners).await?;
@@ -899,49 +903,96 @@ async fn stop_lost_runners(
 	Ok(())
 }
 
-/// Asks GitHub to redeliver recent failed webhook deliveries of the CI
-/// events. GitHub lists failures only (`status=failure`, newest first, up to
-/// [`REDELIVER_PAGES`] pages back to [`REDELIVER_WINDOW`]); deliveries vmon
-/// itself answered with 2xx (`Store::ci_delivery_accepted`, e.g. a relay in
-/// front of it failed afterwards) and other events of a shared app are
-/// skipped. Each delivery is requested at most [`MAX_REDELIVERIES`] times.
-pub(super) async fn redeliver(state: &AppState, github: &Github) -> Result<(), GithubError> {
-	let cutoff = Utc::now() - REDELIVER_WINDOW;
-	let deliveries = github.failed_deliveries(cutoff, REDELIVER_PAGES).await?;
-	// Newest failed attempt per delivery GUID.
+/// Applies CI webhook deliveries vmon never handled, read back from the
+/// app's delivery log: ones that failed (vmon unreachable) and ones a relay
+/// answered without reaching vmon (GitHub then records a success, so asking
+/// it to redeliver would not help). Lists every delivery newest first, up to
+/// [`RECOVER_PAGES`] pages back to [`RECOVER_WINDOW`] or to the last complete
+/// pass, and runs each payload (`GET /app/hook/deliveries/{id}`) through the
+/// webhook handler. Skipped: deliveries vmon handled
+/// (`Store::ci_delivery_accepted`), ones younger than [`RECOVER_AFTER`],
+/// other events of a shared app, and `workflow_job` actions vmon does not
+/// track. Each delivery is fetched at most [`MAX_RECOVERIES`] times.
+pub(super) async fn recover_deliveries(
+	state: &AppState,
+	github: &Github,
+) -> Result<(), GithubError> {
+	let now = Utc::now();
+	let settled = now - RECOVER_AFTER;
+	let window = now - RECOVER_WINDOW;
+	let since = state
+		.ci
+		.scanned
+		.lock()
+		.map_or(window, |scanned| scanned.max(window));
+	let deliveries = github.deliveries(since, RECOVER_PAGES).await?;
+	// Newest attempt per delivery GUID.
 	let mut by_guid: HashMap<&str, &Delivery> = HashMap::new();
-	for delivery in deliveries.iter().filter(|delivery| {
-		matches!(
-			delivery.event.as_str(),
-			"workflow_job" | "installation" | "installation_repositories"
-		)
-	}) {
+	for delivery in deliveries
+		.iter()
+		.filter(|delivery| delivery.delivered_at < settled && handled(delivery))
+	{
 		let entry = by_guid.entry(delivery.guid.as_str()).or_insert(delivery);
 		if delivery.delivered_at > entry.delivered_at {
 			*entry = delivery;
 		}
 	}
+	// A pass that leaves a delivery to retry keeps the scan mark.
+	let mut complete = true;
 	for (guid, delivery) in by_guid {
-		match state.store.ci_delivery_accepted(guid).await {
-			Ok(false) => {},
+		let fetches = match state.store.ci_delivery_accepted(guid).await {
 			Ok(true) => continue,
+			Ok(false) => state.store.count_ci_recovery(guid).await,
+			Err(error) => Err(error),
+		};
+		let fetches = match fetches {
+			Ok(fetches) => fetches,
 			Err(error) => {
 				tracing::warn!(%error, delivery = guid, "reading CI webhook marks failed");
+				complete = false;
 				continue;
 			},
-		}
-		let requested = state
-			.store
-			.count_ci_redelivery(guid)
-			.await
-			.unwrap_or(u32::MAX);
-		if requested >= MAX_REDELIVERIES {
+		};
+		if fetches >= MAX_RECOVERIES {
 			continue;
 		}
-		tracing::info!(delivery = guid, id = delivery.id, "redelivering a failed CI webhook");
-		github.redeliver(delivery.id).await?;
+		let payload = github.delivery_payload(delivery.id).await?;
+		let body = payload.to_string();
+		match webhook::apply(state, guid, &delivery.event, body.as_bytes()).await {
+			Ok(outcome) if outcome.status == StatusCode::ACCEPTED => {
+				tracing::info!(
+					delivery = guid,
+					event = %delivery.event,
+					outcome = %outcome.what,
+					"recovered a CI webhook delivery"
+				);
+			},
+			Ok(outcome) => {
+				tracing::debug!(delivery = guid, outcome = %outcome.what, "recovered an ignored CI webhook delivery");
+			},
+			Err(error) => {
+				tracing::warn!(error = %error.message, delivery = guid, "applying a recovered CI webhook failed");
+				complete = false;
+			},
+		}
+	}
+	if complete {
+		*state.ci.scanned.lock() = Some(settled);
 	}
 	Ok(())
+}
+
+/// Whether the webhook handler acts on `delivery`'s event and action.
+fn handled(delivery: &Delivery) -> bool {
+	match delivery.event.as_str() {
+		"workflow_job" => delivery
+			.action
+			.as_deref()
+			.and_then(webhook::github_status)
+			.is_some(),
+		"installation" | "installation_repositories" => true,
+		_ => false,
+	}
 }
 
 /// Up to `n` of the sorted `items`, starting after `cursor` and wrapping

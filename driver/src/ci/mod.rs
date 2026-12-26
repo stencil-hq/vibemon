@@ -50,6 +50,9 @@ pub struct Ci {
 	poll_cursor: Mutex<Option<u64>>,
 	/// Last repository whose GitHub runners the reconcile checked.
 	repo_cursor: Mutex<Option<(u64, String)>>,
+	/// Webhook deliveries before this were all settled by an earlier
+	/// delivery recovery (later passes read the log back to it only).
+	scanned:     Mutex<Option<DateTime<Utc>>>,
 	/// Jobs whose cache scope failed to resolve, and when to try again.
 	scope_retry: Mutex<HashMap<u64, Instant>>,
 }

@@ -204,13 +204,13 @@ async fn configure(h: &Harness) {
 		.unwrap();
 }
 
-/// Requests of the fake deliveries API: `(query of each list call, ids of
-/// each redelivery)`.
+/// Requests of the fake deliveries API: the query of each list call and the
+/// id of each payload fetch.
 #[derive(Default)]
 struct FakeDeliveries {
-	base:      String,
-	lists:     Vec<String>,
-	redeliver: Vec<u64>,
+	base:    String,
+	lists:   Vec<String>,
+	fetched: Vec<u64>,
 }
 
 type SharedDeliveries = Arc<Mutex<FakeDeliveries>>;
@@ -226,57 +226,74 @@ async fn list_deliveries(
 		fake.lists.push(query.clone());
 		fake.base.clone()
 	};
-	let at = |hours: i64| store::now() - chrono::Duration::hours(hours);
-	let failed = |id: u64, guid: &str, event: &str, hours: i64| {
-		json!({"id": id, "guid": guid, "delivered_at": at(hours), "redelivery": false,
-			"status_code": 502, "event": event, "action": "queued"})
+	let ago = |age: chrono::Duration| store::now() - age;
+	let hours = chrono::Duration::hours;
+	// 204: a relay answered GitHub without reaching vmon; 502: it failed.
+	let delivery = |id: u64, guid: &str, event: &str, action: &str, age, status: u16| {
+		json!({"id": id, "guid": guid, "delivered_at": ago(age), "redelivery": false,
+			"status_code": status, "event": event, "action": action})
 	};
 	let (page, next) = if query.contains("cursor=v1_2") {
 		// Page 2 reaches past the 24 h window: no page 3 is read.
 		(
-			vec![failed(704, "guid-d", "workflow_job", 23), failed(703, "guid-c", "workflow_job", 30)],
+			vec![
+				delivery(704, "guid-d", "workflow_job", "queued", hours(23), 502),
+				delivery(703, "guid-c", "workflow_job", "queued", hours(30), 502),
+			],
 			Some("v1_3"),
 		)
 	} else if query.contains("cursor=v1_3") {
-		(vec![failed(705, "guid-e", "workflow_job", 31)], None)
+		(vec![delivery(705, "guid-e", "workflow_job", "queued", hours(31), 502)], None)
 	} else {
 		(
 			vec![
-				failed(710, "guid-a", "workflow_job", 1),
-				failed(709, "guid-push", "push", 1),
-				failed(702, "guid-b", "workflow_job", 2),
-				failed(701, "guid-b", "workflow_job", 3),
+				delivery(
+					711,
+					"guid-young",
+					"workflow_job",
+					"queued",
+					chrono::Duration::seconds(5),
+					204,
+				),
+				delivery(710, "guid-a", "workflow_job", "queued", hours(1), 204),
+				delivery(709, "guid-push", "push", "", hours(1), 204),
+				delivery(708, "guid-waiting", "workflow_job", "waiting", hours(1), 204),
+				delivery(702, "guid-b", "workflow_job", "queued", hours(2), 204),
+				delivery(701, "guid-b", "workflow_job", "queued", hours(3), 502),
 			],
 			Some("v1_2"),
 		)
 	};
 	let mut response = Json(page).into_response();
 	if let Some(cursor) = next {
-		let link = format!(
-			"<{base}/app/hook/deliveries?per_page=100&status=failure&cursor={cursor}>; rel=\"next\""
-		);
+		let link = format!("<{base}/app/hook/deliveries?per_page=100&cursor={cursor}>; rel=\"next\"");
 		response.headers_mut().insert("link", link.parse().unwrap());
 	}
 	response
 }
 
-async fn redeliver_attempt(
-	State(fake): State<SharedDeliveries>,
-	Path(id): Path<u64>,
-) -> StatusCode {
-	fake.lock().redeliver.push(id);
-	StatusCode::ACCEPTED
+/// `GET /app/hook/deliveries/{id}`: guid-b carries a vmon job, guid-d a
+/// payload vmon cannot handle.
+async fn delivery_detail(State(fake): State<SharedDeliveries>, Path(id): Path<u64>) -> Json<Value> {
+	fake.lock().fetched.push(id);
+	let payload = match id {
+		702 => payload("queued", 9, &[TEMPLATE_LABEL], None, false),
+		_ => json!({ "action": "queued" }),
+	};
+	Json(json!({ "id": id, "request": { "headers": {}, "payload": payload } }))
 }
 
-/// Redelivery on a busy shared app: failures only, followed by cursor until
-/// the window ends; deliveries vmon accepted, other events, and old ones are
-/// skipped; each delivery is requested at most three times.
+/// Recovery on a busy shared app: a delivery a relay answered without
+/// forwarding is fetched and its job recorded; the log is followed by cursor
+/// until the window ends; handled, too young, foreign-event, untracked-action,
+/// and old deliveries are skipped; an unhandleable one is fetched at most
+/// three times; a complete pass is not read again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn failed_deliveries_are_redelivered_across_pages_with_a_cap() {
+async fn unhandled_deliveries_are_recovered_from_the_log() {
 	let fake: SharedDeliveries = Arc::default();
 	let router = Router::new()
 		.route("/app/hook/deliveries", get(list_deliveries))
-		.route("/app/hook/deliveries/{id}/attempts", post(redeliver_attempt))
+		.route("/app/hook/deliveries/{id}", get(delivery_detail))
 		.with_state(Arc::clone(&fake));
 	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let url = format!("http://{}", listener.local_addr().unwrap());
@@ -284,7 +301,7 @@ async fn failed_deliveries_are_redelivered_across_pages_with_a_cap() {
 	tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 	let h = harness_with(|config| config.ci_github_api = url).await;
 	configure(&h).await;
-	// vmon answered guid-a itself (the relay failed afterwards).
+	// vmon handled guid-a itself (the relay failed afterwards).
 	let (status, _) = deliver_as(&h, "ping", &json!({"zen": "hi"}), "guid-a").await;
 	assert_eq!(status, StatusCode::OK);
 	assert!(h.store.ci_delivery_accepted("guid-a").await.unwrap());
@@ -293,35 +310,46 @@ async fn failed_deliveries_are_redelivered_across_pages_with_a_cap() {
 		.await
 		.unwrap()
 		.unwrap();
-	super::controller::redeliver(&h.state, &github)
+	super::controller::recover_deliveries(&h.state, &github)
 		.await
 		.unwrap();
 	{
 		let fake = fake.lock();
 		assert_eq!(fake.lists.len(), 2, "{:?}", fake.lists);
-		assert!(
-			fake
-				.lists
-				.iter()
-				.all(|query| query.contains("status=failure")),
-			"{:?}",
-			fake.lists
-		);
 		assert!(fake.lists[1].contains("cursor=v1_2"));
-		let mut asked = fake.redeliver.clone();
-		asked.sort_unstable();
-		// guid-b's newest attempt, guid-d; not guid-a (accepted), the push,
-		// guid-c (too old), or page 3.
-		assert_eq!(asked, [702, 704]);
+		let mut fetched = fake.fetched.clone();
+		fetched.sort_unstable();
+		// guid-b's newest attempt and guid-d; not guid-young, guid-a
+		// (handled), the push, guid-waiting, guid-c (too old), or page 3.
+		assert_eq!(fetched, [702, 704]);
 	}
+	let job = h
+		.store
+		.ci_job(9)
+		.await
+		.unwrap()
+		.expect("guid-b's job is recorded");
+	assert_eq!(job.repo, "acme/app");
+	assert!(h.store.ci_delivery_accepted("guid-b").await.unwrap());
+
+	// guid-d fails to apply: each pass rescans the whole window and fetches
+	// it again until the cap; guid-b, now handled, is never fetched again.
 	for _ in 0..3 {
-		super::controller::redeliver(&h.state, &github)
+		super::controller::recover_deliveries(&h.state, &github)
 			.await
 			.unwrap();
 	}
-	let asked = fake.lock().redeliver.clone();
-	assert_eq!(asked.iter().filter(|&&id| id == 702).count(), 3, "capped at three");
-	assert_eq!(asked.len(), 6);
+	{
+		let fake = fake.lock();
+		assert_eq!(fake.fetched.iter().filter(|&&id| id == 704).count(), 3, "capped at three");
+		assert_eq!(fake.fetched.iter().filter(|&&id| id == 702).count(), 1);
+		assert_eq!(fake.lists.len(), 8, "{:?}", fake.lists);
+	}
+	// The last pass settled everything: the next reads only the newest page.
+	super::controller::recover_deliveries(&h.state, &github)
+		.await
+		.unwrap();
+	assert_eq!(fake.lock().lists.len(), 9);
 	h.finish().await;
 }
 

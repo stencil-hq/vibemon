@@ -14,10 +14,10 @@
 //! - `db/ci_job.active/<job id>` → empty: unfinished jobs.
 //! - `db/ci_runner/<name>` → [`CiRunnerRow`]: one JIT runner and its sandbox,
 //!   deleted when torn down.
-//! - `db/ci_redelivery/<delivery guid>` → [`CiRedeliveryRow`] (TTL 1 day):
-//!   redeliveries the controller requested for one webhook delivery.
+//! - `db/ci_recovery/<delivery guid>` → [`CiRecoveryRow`] (TTL 1 day): the
+//!   controller's fetches of one unhandled webhook delivery from GitHub.
 //! - `db/ci_delivery/<delivery guid>` → `true` (TTL 25 h): a webhook delivery
-//!   vmon answered with 2xx; never redelivered.
+//!   vmon handled; never recovered.
 //!
 //! History goes to the journal: `ci/job/<job id>` gets a [`CiEvent`] for every
 //! state or reason change of the job, `ci/deliveries` a [`CiDelivery`] per
@@ -46,7 +46,7 @@ const ACCOUNTS: &str = "db/ci_account";
 const JOBS: &str = "db/ci_job";
 const ACTIVE_JOBS: &str = "db/ci_job.active";
 const RUNNERS: &str = "db/ci_runner";
-const REDELIVERIES: &str = "db/ci_redelivery";
+const RECOVERIES: &str = "db/ci_recovery";
 const ACCEPTED: &str = "db/ci_delivery";
 /// Journal stream of received webhooks.
 const DELIVERIES_STREAM: &str = "ci/deliveries";
@@ -55,10 +55,9 @@ const DELIVERIES_STREAM: &str = "ci/deliveries";
 pub const JOB_RETENTION: Duration = Duration::from_hours(8 * 24);
 /// Lifetime of a pending manifest flow.
 pub const MANIFEST_TTL: Duration = Duration::from_hours(1);
-/// Lifetime of a redelivery record.
-pub const REDELIVERY_TTL: Duration = Duration::from_hours(24);
-/// Lifetime of an accepted-delivery mark (beyond the 24 h redelivery
-/// window).
+/// Lifetime of a recovery record.
+pub const RECOVERY_TTL: Duration = Duration::from_hours(24);
+/// Lifetime of an accepted-delivery mark (beyond the 24 h recovery window).
 pub const ACCEPTED_TTL: Duration = Duration::from_hours(25);
 /// Debug hold of a failed job's sandbox.
 pub const HOLD: Duration = Duration::from_mins(30);
@@ -390,9 +389,9 @@ pub struct CiRunnerRow {
 	pub updated_at:      DateTime<Utc>,
 }
 
-/// Redeliveries the controller requested for one failed delivery.
+/// The controller's payload fetches of one unhandled delivery.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct CiRedeliveryRow {
+pub struct CiRecoveryRow {
 	pub attempts: u32,
 }
 
@@ -496,8 +495,8 @@ fn runner_key(name: &str) -> String {
 	key(RUNNERS, &[name])
 }
 
-fn redelivery_key(guid: &str) -> String {
-	key(REDELIVERIES, &[guid])
+fn recovery_key(guid: &str) -> String {
+	key(RECOVERIES, &[guid])
 }
 
 fn accepted_key(guid: &str) -> String {
@@ -1316,9 +1315,9 @@ impl Store {
 		}
 	}
 
-	// -------------------------------------------------------- redelivery
+	// -------------------------------------------------------- delivery recovery
 
-	/// Records that vmon answered webhook delivery `guid` with 2xx.
+	/// Records that vmon handled webhook delivery `guid`.
 	pub async fn mark_ci_delivery_accepted(&self, guid: &str) -> Result<()> {
 		let mut tx = self.tx().await?;
 		loop {
@@ -1329,7 +1328,7 @@ impl Store {
 		}
 	}
 
-	/// Whether vmon answered webhook delivery `guid` with 2xx (last 25 h).
+	/// Whether vmon handled webhook delivery `guid` (last 25 h).
 	pub async fn ci_delivery_accepted(&self, guid: &str) -> Result<bool> {
 		Ok(self
 			.read()
@@ -1339,15 +1338,15 @@ impl Store {
 			.is_some())
 	}
 
-	/// Counts one more requested redelivery of webhook delivery `guid`;
-	/// returns the count before it.
-	pub async fn count_ci_redelivery(&self, guid: &str) -> Result<u32> {
+	/// Counts one more payload fetch of webhook delivery `guid`; returns the
+	/// count before it.
+	pub async fn count_ci_recovery(&self, guid: &str) -> Result<u32> {
 		let mut tx = self.tx().await?;
 		loop {
-			let mut row: CiRedeliveryRow = tx.get(&redelivery_key(guid)).await?.unwrap_or_default();
+			let mut row: CiRecoveryRow = tx.get(&recovery_key(guid)).await?.unwrap_or_default();
 			let before = row.attempts;
 			row.attempts += 1;
-			tx.put_ttl(redelivery_key(guid), &row, REDELIVERY_TTL);
+			tx.put_ttl(recovery_key(guid), &row, RECOVERY_TTL);
 			if tx.commit().await? {
 				return Ok(before);
 			}

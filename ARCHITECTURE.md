@@ -584,8 +584,8 @@ Keys (each store module's `//!` docs also list the guards of its writes):
 | `db/ci_job/<job>` | `CiJobRow` | Workflow job by GitHub job id (20 digits; the webhook dedupe key); finished jobs TTL 8 d. |
 | `db/ci_job.active/<job>` | empty | Unfinished jobs (controller work list). |
 | `db/ci_runner/<name>` | `CiRunnerRow` | JIT runner + its sandbox (`vmon-<job>-<n>`), claim `attempt`; deleted at teardown. |
-| `db/ci_redelivery/<delivery guid>` | `{attempts}` | Webhook redeliveries requested per delivery (≤ 3); TTL 1 d. |
-| `db/ci_delivery/<delivery guid>` | `true` | Webhook vmon answered 2xx (never redelivered); TTL 25 h. |
+| `db/ci_recovery/<delivery guid>` | `{attempts}` | Payload fetches of an unhandled webhook delivery (≤ 3); TTL 1 d. |
+| `db/ci_delivery/<delivery guid>` | `true` | Webhook delivery vmon handled (never recovered); TTL 25 h. |
 | `db/ci_cache/<repo id>/<scope ref>/<key>/<version>` | `CacheEntryRow` (`node::ci_cache::records`) | Actions cache entry (§9.7): state `uploading` (TTL 1 h) or `ready`, archive sha256, size, created/last used. Written by nodes through the KV forwarder; immutable once ready. |
 | `db/ci_cache_blob/<sha256>` | `CacheBlobRow` | Archive: size, holder nodes, the entry keys using it; deleted with its last entry or last holder. |
 | `db/ci_cache_grant/<sandbox>` | `CacheGrant` | A CI runner sandbox's cache permission: runner, job, and the job's `CacheScope` once resolved; TTL 6 h 20 min, synced by the controller. |
@@ -1755,7 +1755,7 @@ secret" is whichever signs what vmon receives.
   options `from=<template ref>` (default `--ci-template`, `ci`), `debug`.
   Other vmon labels refuse the job at intake. `Store::record_ci_job` applies
   the GitHub status (`queued` < `in_progress` < `completed`) only when it
-  moves forward, so duplicates, redeliveries, and polls are no-ops.
+  moves forward, so duplicates, recovered deliveries, and polls are no-ops.
 - **Controller** (`ci::controller`, raft leader, 1 s tick + wake-ups): a
   queued job without a runner is decided — refused with a reason (unlinked
   or suspended account, missing/blocked team, size over the team's
@@ -1813,11 +1813,14 @@ secret" is whichever signs what vmon receives.
   commits only while the stop is still surplus/idle), and turn into
   `expired` at the 6 h cap; a stopping runner's stop only ever moves from
   surplus/idle to a terminal one.
-- **Reconcile** (60 s): redeliver failed `workflow_job`/`installation*`
-  deliveries of the last 24 h (`GET /app/hook/deliveries?per_page=100&
-  status=failure`, following `Link: rel="next"` cursors until a page
-  reaches past 24 h, ≤ 10 pages; newest failed attempt per GUID; GUIDs in
-  `db/ci_delivery` skipped; ≤ 3 requests per GUID), poll unfinished jobs
+- **Reconcile** (60 s): recover `workflow_job`/`installation*` deliveries
+  vmon never handled, whether they failed or a relay answered GitHub
+  without reaching vmon (`GET /app/hook/deliveries?per_page=100`, every
+  outcome, following `Link: rel="next"` cursors until a page reaches past
+  24 h or the last complete pass, ≤ 10 pages; newest attempt per GUID;
+  older than 30 s; GUIDs in `db/ci_delivery` and untracked `workflow_job`
+  actions skipped; the payload of `GET /app/hook/deliveries/{id}` goes
+  through the intake handler; ≤ 3 fetches per GUID), poll unfinished jobs
   queued over 2 min ago (`GET …/actions/jobs/{id}`, 30 per pass, rotating
   through them; applied like a webhook), stop runners whose sandbox ended,
   kill sandboxes with `vmon.ci.runner` metadata no runner record owns (after

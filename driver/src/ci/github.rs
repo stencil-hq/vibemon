@@ -252,12 +252,20 @@ pub struct Delivery {
 	pub id:           u64,
 	pub guid:         String,
 	pub delivered_at: DateTime<Utc>,
-	#[serde(default)]
-	pub redelivery:   bool,
-	pub status_code:  u16,
 	pub event:        String,
 	#[serde(default)]
 	pub action:       Option<String>,
+}
+
+/// `GET /app/hook/deliveries/{id}` (the fields CI reads).
+#[derive(Deserialize)]
+struct DeliveryDetail {
+	request: DeliveryRequest,
+}
+
+#[derive(Deserialize)]
+struct DeliveryRequest {
+	payload: Value,
 }
 
 /// `POST /app-manifests/{code}/conversions`.
@@ -509,16 +517,11 @@ impl Github {
 		}
 	}
 
-	/// Failed app webhook deliveries (`status=failure`, filtered by GitHub),
-	/// newest first, delivered at or after `since`: follows the `Link`
-	/// `rel="next"` cursor until a page reaches past `since`, at most
-	/// `max_pages` pages.
-	pub async fn failed_deliveries(
-		&self,
-		since: DateTime<Utc>,
-		max_pages: u32,
-	) -> Result<Vec<Delivery>> {
-		let mut path = "/app/hook/deliveries?per_page=100&status=failure".to_owned();
+	/// App webhook deliveries of every outcome, newest first, delivered at or
+	/// after `since`: follows the `Link` `rel="next"` cursor until a page
+	/// reaches past `since`, at most `max_pages` pages.
+	pub async fn deliveries(&self, since: DateTime<Utc>, max_pages: u32) -> Result<Vec<Delivery>> {
+		let mut path = "/app/hook/deliveries?per_page=100".to_owned();
 		let mut deliveries = Vec::new();
 		for _ in 0..max_pages {
 			let response = self.send(Auth::App, Method::GET, &path, None).await?;
@@ -547,16 +550,12 @@ impl Github {
 		Ok(deliveries)
 	}
 
-	pub async fn redeliver(&self, delivery_id: u64) -> Result<()> {
-		self
-			.send(
-				Auth::App,
-				Method::POST,
-				&format!("/app/hook/deliveries/{delivery_id}/attempts"),
-				None,
-			)
-			.await
-			.map(drop)
+	/// The payload GitHub sent in app webhook delivery `delivery_id`.
+	pub async fn delivery_payload(&self, delivery_id: u64) -> Result<Value> {
+		let delivery: DeliveryDetail = self
+			.json(Auth::App, Method::GET, &format!("/app/hook/deliveries/{delivery_id}"), None)
+			.await?;
+		Ok(delivery.request.payload)
 	}
 
 	// ------------------------------------------------------- repositories

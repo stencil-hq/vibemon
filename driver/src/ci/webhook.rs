@@ -83,9 +83,9 @@ struct InstallationBody {
 }
 
 /// How a webhook was handled.
-struct Outcome {
-	status: StatusCode,
-	what:   String,
+pub(super) struct Outcome {
+	pub(super) status: StatusCode,
+	pub(super) what:   String,
 }
 
 impl Outcome {
@@ -104,47 +104,20 @@ fn header<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h str> {
 
 /// The webhook handler.
 pub async fn receive(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-	match receive_inner(&state, &headers, &body).await {
-		Ok(outcome) => {
-			let delivery = CiDelivery {
-				delivery: header(&headers, "x-github-delivery")
-					.unwrap_or_default()
-					.to_owned(),
-				event:    header(&headers, "x-github-event")
-					.unwrap_or_default()
-					.to_owned(),
-				action:   serde_json::from_slice::<serde_json::Value>(&body)
-					.ok()
-					.and_then(|value| value.get("action")?.as_str().map(str::to_owned)),
-				outcome:  outcome.what.clone(),
-			};
-			// Answered 2xx: the reconcile never asks GitHub to redeliver it,
-			// whatever a relay in front of vmon answered GitHub.
-			if !delivery.delivery.is_empty()
-				&& let Err(error) = state
-					.store
-					.mark_ci_delivery_accepted(&delivery.delivery)
-					.await
-			{
-				tracing::warn!(%error, "recording an accepted CI webhook failed");
-			}
-			if let Err(error) = state.store.log_ci_delivery(&delivery).await {
-				tracing::warn!(%error, "recording a CI webhook delivery failed");
-			}
-			if outcome.status == StatusCode::ACCEPTED {
-				state.ci.wake();
-			}
-			(outcome.status, Json(json!({ "status": outcome.what }))).into_response()
-		},
+	let received = async {
+		authenticate(&state, &headers, &body).await?;
+		let guid = header(&headers, "x-github-delivery").unwrap_or_default();
+		let event = header(&headers, "x-github-event").unwrap_or_default();
+		apply(&state, guid, event, &body).await
+	};
+	match received.await {
+		Ok(outcome) => (outcome.status, Json(json!({ "status": outcome.what }))).into_response(),
 		Err(error) => error.into_response(),
 	}
 }
 
-async fn receive_inner(
-	state: &AppState,
-	headers: &HeaderMap,
-	body: &[u8],
-) -> Result<Outcome, ApiError> {
+/// Checks `X-Hub-Signature-256` against the stored webhook secret.
+async fn authenticate(state: &AppState, headers: &HeaderMap, body: &[u8]) -> Result<(), ApiError> {
 	let Some(app) = state.store.ci_app().await? else {
 		return Err(ApiError::unavailable("no GitHub App is configured for vmon CI"));
 	};
@@ -155,18 +128,53 @@ async fn receive_inner(
 	if !verify_signature(&secret, body, header(headers, "x-hub-signature-256")) {
 		return Err(ApiError::unauthorized("missing or invalid X-Hub-Signature-256"));
 	}
+	Ok(())
+}
+
+/// Handles authentic delivery `guid` of `event`: a received webhook, or one
+/// the reconcile read back from GitHub's delivery log. A handled delivery is
+/// marked accepted and journaled; recorded work wakes the controller.
+pub(super) async fn apply(
+	state: &AppState,
+	guid: &str,
+	event: &str,
+	body: &[u8],
+) -> Result<Outcome, ApiError> {
 	let malformed = |error: serde_json::Error| {
 		ApiError::bad_request(format!("malformed webhook payload: {error}"))
 	};
-	match header(headers, "x-github-event").unwrap_or_default() {
-		"ping" => Ok(Outcome::ignored("pong")),
-		"workflow_job" => workflow_job(state, serde_json::from_slice(body).map_err(malformed)?).await,
-		"installation" | "installation_repositories" => {
-			let payload: InstallationPayload = serde_json::from_slice(body).map_err(malformed)?;
-			installation(state, payload).await
+	let outcome = match event {
+		"ping" => Outcome::ignored("pong"),
+		"workflow_job" => {
+			workflow_job(state, serde_json::from_slice(body).map_err(malformed)?).await?
 		},
-		event => Ok(Outcome::ignored(format!("ignored event {event}"))),
+		"installation" | "installation_repositories" => {
+			installation(state, serde_json::from_slice(body).map_err(malformed)?).await?
+		},
+		event => Outcome::ignored(format!("ignored event {event}")),
+	};
+	// Handled: the reconcile never recovers it, whatever a relay in front of
+	// vmon answered GitHub.
+	if !guid.is_empty()
+		&& let Err(error) = state.store.mark_ci_delivery_accepted(guid).await
+	{
+		tracing::warn!(%error, "recording an accepted CI webhook failed");
 	}
+	let delivery = CiDelivery {
+		delivery: guid.to_owned(),
+		event:    event.to_owned(),
+		action:   serde_json::from_slice::<serde_json::Value>(body)
+			.ok()
+			.and_then(|value| value.get("action")?.as_str().map(str::to_owned)),
+		outcome:  outcome.what.clone(),
+	};
+	if let Err(error) = state.store.log_ci_delivery(&delivery).await {
+		tracing::warn!(%error, "recording a CI webhook delivery failed");
+	}
+	if outcome.status == StatusCode::ACCEPTED {
+		state.ci.wake();
+	}
+	Ok(outcome)
 }
 
 async fn installation(state: &AppState, payload: InstallationPayload) -> Result<Outcome, ApiError> {
