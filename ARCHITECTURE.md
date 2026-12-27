@@ -896,8 +896,9 @@ of its own.
   env; `bash -l -c` when the guest has `/bin/bash`) and `readyCmd` is polled at
   once, then after pauses that double from 50 ms to 2 s (≤ 10 min, `sleep 20`
   without one; ≤ 4 min in macOS guests, because each of their creates waits for
-  it and the driver gives a create 5 min); a failing start or ready
-  command fails the boot. Without local build metadata (a fetched pause
+  it and the driver gives a create or resume 8 min, up to 3 min of which are
+  the boot); a start command that exits non-zero before the service is ready,
+  or a failing ready command, fails the boot. Without local build metadata (a fetched pause
   whose build is not on this node) no start command runs.
 - GPUs (`node::gpu`, Linux): every capacity tick discovers the assignable
   units under `/sys/bus/pci/devices` — NVIDIA (`0x10de`) display-class

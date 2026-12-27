@@ -14,6 +14,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
+use tokio_util::sync::CancellationToken;
 
 use super::{
 	BuildFailure, BuildHandle, Builder, GuestAgent, Sources,
@@ -100,7 +101,7 @@ pub(super) async fn run(
 	let rootfs = store.rootfs_path(&req.build_id).map_err(fail(BASE))?;
 	let files = GuestFiles::new(&build_dir, rootfs);
 	// Before waiting for a slot: a parent build may be deleted meanwhile.
-	clone_base(&builder, &req, &base.files, &files)
+	clone_base(&builder, &req, &base.files, &files, &handle.cancel)
 		.await
 		.context("cloning the base's disk")
 		.map_err(fail(BASE))?;
@@ -171,7 +172,10 @@ pub(super) async fn run(
 		// Every sandbox starts the service itself; this only proves it works.
 		let dir = build_dir.join(CHECK);
 		let copy = GuestFiles::new(&dir, dir.join(ROOTFS));
-		clone_for_check(&files, &copy)
+		tokio::fs::create_dir(&dir)
+			.await
+			.map_err(|e| fail(FINALIZE)(e.into()))?;
+		clone_files(&files, &copy, &handle.cancel)
 			.await
 			.context("cloning the disk to check the start command on")
 			.map_err(fail(FINALIZE))?;
@@ -281,6 +285,7 @@ async fn clone_base(
 	req: &StartBuild,
 	base: &GuestFiles,
 	files: &GuestFiles,
+	cancel: &CancellationToken,
 ) -> Result<()> {
 	let lock = match &req.from {
 		BuildBase::Build { build_id, .. } => Some(builder.inner.store.lock(build_id)),
@@ -290,20 +295,22 @@ async fn clone_base(
 		Some(lock) => Some(lock.lock().await),
 		None => None,
 	};
-	let (base, files) = (base.clone(), files.clone());
-	tokio::task::spawn_blocking(move || base.clone_to(&files, true)).await??;
-	Ok(())
+	clone_files(base, files, cancel).await
 }
 
-/// Clones the finished disk of a build to where its service is checked, as
-/// [`GuestFiles::clone_to`] does for a sandbox.
-async fn clone_for_check(files: &GuestFiles, copy: &GuestFiles) -> Result<()> {
-	let (files, copy) = (files.clone(), copy.clone());
+/// Clones the files of a guest for a new one, as a sandbox create does.
+///
+/// Cancelling a build abandons this future but cannot stop the clone, and
+/// discards the build's outputs meanwhile. So a clone that ends after `cancel`
+/// deletes what it wrote itself.
+async fn clone_files(from: &GuestFiles, to: &GuestFiles, cancel: &CancellationToken) -> Result<()> {
+	let (from, to, cancel) = (from.clone(), to.clone(), cancel.clone());
 	tokio::task::spawn_blocking(move || {
-		if let Some(dir) = copy.disk.parent() {
-			std::fs::create_dir_all(dir)?;
+		let cloned = from.clone_to(&to, true);
+		if cancel.is_cancelled() {
+			to.remove()?;
 		}
-		files.clone_to(&copy, true)
+		cloned
 	})
 	.await??;
 	Ok(())
@@ -314,4 +321,33 @@ async fn newer_agent(agent: Option<&Path>, current: &str) -> Result<Option<Guest
 	let Some(path) = agent else { return Ok(None) };
 	let agent = GuestAgent::read(path).await?;
 	Ok((agent.digest != current).then_some(agent))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn a_clone_that_outlives_its_cancelled_build_leaves_nothing_behind() {
+		let dir = tempfile::tempdir().unwrap();
+		let files = |name: &str| {
+			let dir = dir.path().join(name);
+			std::fs::create_dir(&dir).unwrap();
+			GuestFiles::new(&dir, dir.join(ROOTFS))
+		};
+		let (from, to) = (files("base"), files("build"));
+		std::fs::write(&from.disk, vec![7u8; 8192]).unwrap();
+		std::fs::write(&from.aux, b"aux").unwrap();
+		std::fs::write(&from.identity, b"{}").unwrap();
+		let cloned = || [&to.disk, &to.aux, &to.identity].map(|file| file.exists());
+
+		let cancel = CancellationToken::new();
+		clone_files(&from, &to, &cancel).await.unwrap();
+		assert_eq!(cloned(), [true; 3]);
+		to.remove().unwrap();
+
+		cancel.cancel();
+		let _ = clone_files(&from, &to, &cancel).await;
+		assert_eq!(cloned(), [false; 3]);
+	}
 }

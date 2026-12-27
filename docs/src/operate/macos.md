@@ -21,6 +21,8 @@ An Apple Silicon node can run macOS guests next to its Linux ones. They use the 
    sudo vmon macos-image --from ~/.tart/vms/xcode --to /usr/local/share/vmon/macos-images/xcode --user admin
    ```
 
+   The last part of `--to` is the image's name: at most 64 letters, digits, `.`, `-` and `_`, not starting with `.` or ending in `.partial`. The disk must hold a single macOS installation.
+
    It clones the disk, so on the same APFS volume it takes seconds and little space. The source is not changed; its files must be plain files that belong to the owner of their directory. Only root may be able to change the directories above an image, which is why they are not kept in the node's data directory. If the command is killed, it can leave a `<name>.<random>.partial` directory behind, with its disk still attached. Detach the disk (`hdiutil info`, then `sudo hdiutil detach <device>`) and delete the directory.
 
    > [!IMPORTANT]

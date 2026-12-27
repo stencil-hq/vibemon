@@ -249,13 +249,12 @@ async fn build_sized(
 /// Forks a VM from the build's template snapshot (as a sandbox create would).
 async fn fork(env: &Env, build_id: &str, info: &ArtifactInfo) -> (Vm, crate::vm::BuildNet) {
 	let started = Instant::now();
-	let dir = env.data.join("forks");
+	let dir = env.data.join("forks").join(build_id);
+	let _ = std::fs::remove_dir_all(&dir);
 	std::fs::create_dir_all(&dir).unwrap();
-	let overlay = dir.join(format!("{build_id}.img"));
-	let _ = std::fs::remove_file(&overlay);
 	let store = env.builder.artifacts();
 	let name = format!("fork-{}", &build_id[..8]);
-	let net = env.vms.build_network(&name, &env.data).await.unwrap();
+	let net = env.vms.build_network(&name, &dir).await.unwrap();
 	let vm = env
 		.vms
 		.launch(VmSpec {
@@ -263,14 +262,17 @@ async fn fork(env: &Env, build_id: &str, info: &ArtifactInfo) -> (Vm, crate::vm:
 			boot: Boot::Fork { snapshot: store.snapshot_dir(build_id).unwrap() },
 			vcpus: info.vcpus,
 			memory_mb: info.memory_mb,
-			disk: Some(Disk::Overlay { base: store.rootfs_path(build_id).unwrap(), path: overlay }),
+			disk: Some(Disk::Overlay {
+				base: store.rootfs_path(build_id).unwrap(),
+				path: dir.join("disk.img"),
+			}),
 			shares: Vec::new(),
 			net: net.net.clone(),
 			snapshot_root: None,
-			console_log: dir.join(format!("{build_id}.console.log")),
+			console_log: dir.join("console.log"),
 			timeout: Some(Duration::from_mins(10)),
 			ready_timeout: Duration::from_secs(30),
-			extra_args: Vec::new(),
+			extra_args: net.extra_args.clone(),
 			gpu: None,
 		})
 		.await

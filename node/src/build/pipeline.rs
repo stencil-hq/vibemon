@@ -59,9 +59,9 @@ const CONFIGURE_TIMEOUT: Duration = Duration::from_mins(5);
 const COMMAND_TIMEOUT: Duration = Duration::from_hours(1);
 const SCRIPT_TIMEOUT: Duration = Duration::from_mins(5);
 const READY_TIMEOUT: Duration = Duration::from_mins(10);
-/// Every sandbox of a macOS template runs its ready command, and the driver
-/// waits 5 minutes for a create: less than that, so a template that builds can
-/// also start.
+/// Every sandbox of a macOS template runs its ready command within a create,
+/// which the driver gives [`crate::client::START_TIMEOUT`] including the boot:
+/// less than that, so a template that builds can also start.
 const MACOS_READY_CMD_TIMEOUT: Duration = Duration::from_mins(4);
 /// First pause between two runs of a ready command; it doubles up to
 /// [`READY_INTERVAL`].
@@ -1360,7 +1360,7 @@ pub async fn start_service(
 		tty:  false,
 		user: Some(ctx.user.clone()),
 	};
-	let (exit_tx, exit_rx) = tokio::sync::watch::channel(None::<i32>);
+	let (failed_tx, failed) = tokio::sync::oneshot::channel();
 	let start_task = match start_cmd {
 		Some(cmd) => {
 			log.info(format!("Running start command: {cmd}"));
@@ -1377,12 +1377,16 @@ pub async fn start_service(
 							err.feed(&chunk).into_iter().for_each(|l| log.output(l));
 						},
 						ExecEvent::Exit { code, signal } => {
-							let _ = exit_tx.send(Some(signal.map_or(code, |s| 128 + s)));
+							let code = signal.map_or(code, |s| 128 + s);
+							// With 0 it may have left its service in the background.
+							if code != 0 {
+								let _ = failed_tx.send(code);
+							}
 							return;
 						},
 						ExecEvent::Failed(error) => {
 							log.error(format!("start command: {error}"));
-							let _ = exit_tx.send(Some(-1));
+							let _ = failed_tx.send(-1);
 							return;
 						},
 					}
@@ -1392,23 +1396,16 @@ pub async fn start_service(
 		None => None,
 	};
 	// Without a ready command there is a start command (see above).
-	let ready = &*ctx.ready_cmd(ready_cmd.unwrap_or("sleep 20"));
+	let ready = ready_cmd.unwrap_or("sleep 20");
 	log.info(format!("Waiting for template to be ready: {ready}"));
+	let probe = run_as(&ctx.ready_cmd(ready));
 	let limit = match ctx.guest_os {
 		GuestOs::Linux => READY_TIMEOUT,
 		GuestOs::Macos => MACOS_READY_CMD_TIMEOUT,
 	};
-	let result = wait_ready(limit, || {
-		let (exit_rx, probe) = (&exit_rx, run_as(ready));
-		async move {
-			if let Some(code) = *exit_rx.borrow()
-				&& code != 0
-			{
-				bail!("start command failed with exit code {code}");
-			}
-			let (_, _, code) = agent.exec(&probe).await?.output().await?;
-			Ok(code == 0)
-		}
+	let result = wait_ready(limit, failed, || async {
+		let (_, _, code) = agent.exec(&probe).await?.output().await?;
+		Ok(code == 0)
 	})
 	.await;
 	match result {
@@ -1424,9 +1421,11 @@ pub async fn start_service(
 
 /// Runs `probe` until it says the service is ready: at once, then after pauses
 /// that double from [`READY_FIRST_PAUSE`] up to [`READY_INTERVAL`]. Fails once
-/// `limit` has passed, abandoning a probe still running.
+/// `limit` has passed or the start command `failed` with an exit code,
+/// abandoning a probe still running.
 async fn wait_ready<F: Future<Output = Result<bool>>>(
 	limit: Duration,
+	failed: tokio::sync::oneshot::Receiver<i32>,
 	mut probe: impl FnMut() -> F,
 ) -> Result<()> {
 	let polling = async {
@@ -1437,9 +1436,13 @@ async fn wait_ready<F: Future<Output = Result<bool>>>(
 		}
 		Ok(())
 	};
-	tokio::time::timeout(limit, polling)
-		.await
-		.map_err(|_| anyhow!("ready command timed out after {}", format_duration(limit)))?
+	tokio::select! {
+		// A probe such as `sleep 20` succeeds whether or not the service runs.
+		biased;
+		Ok(code) = failed => bail!("start command failed with exit code {code}"),
+		ready = tokio::time::timeout(limit, polling) => ready
+			.map_err(|_| anyhow!("ready command timed out after {}", format_duration(limit)))?,
+	}
 }
 
 /// Recreates the template snapshot of a local artifact on this host
@@ -1752,7 +1755,8 @@ mod tests {
 	async fn readiness_is_checked_soon_then_ever_more_rarely_until_the_limit() {
 		let started = tokio::time::Instant::now();
 		let mut at = Vec::new();
-		wait_ready(READY_TIMEOUT, || {
+		let (_running, failed) = tokio::sync::oneshot::channel();
+		wait_ready(READY_TIMEOUT, failed, || {
 			at.push(started.elapsed());
 			let ready = at.len() == 9;
 			async move { Ok(ready) }
@@ -1771,7 +1775,8 @@ mod tests {
 		}
 
 		let started = tokio::time::Instant::now();
-		let error = wait_ready(MACOS_READY_CMD_TIMEOUT, || async { Ok(false) })
+		let (_running, failed) = tokio::sync::oneshot::channel();
+		let error = wait_ready(MACOS_READY_CMD_TIMEOUT, failed, || async { Ok(false) })
 			.await
 			.unwrap_err();
 		assert!(started.elapsed() < MACOS_READY_CMD_TIMEOUT + Duration::from_secs(1));
@@ -1781,6 +1786,29 @@ mod tests {
 				.ends_with(&format_duration(MACOS_READY_CMD_TIMEOUT)),
 			"{error}"
 		);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_start_command_that_fails_during_the_ready_command_fails_the_start() {
+		// The default ready command.
+		let probe = || async {
+			tokio::time::sleep(Duration::from_secs(20)).await;
+			Ok(true)
+		};
+		let started = tokio::time::Instant::now();
+		let (exit, failed) = tokio::sync::oneshot::channel();
+		tokio::spawn(async move {
+			tokio::time::sleep(Duration::from_secs(1)).await;
+			exit.send(7).unwrap();
+		});
+		let error = wait_ready(READY_TIMEOUT, failed, probe).await.unwrap_err();
+		assert_eq!(error.to_string(), "start command failed with exit code 7");
+		assert!(started.elapsed() < Duration::from_secs(2), "without waiting for the probe");
+
+		// One that exits with 0 only drops the sender.
+		let (exit, failed) = tokio::sync::oneshot::channel();
+		drop(exit);
+		wait_ready(READY_TIMEOUT, failed, probe).await.unwrap();
 	}
 
 	#[test]

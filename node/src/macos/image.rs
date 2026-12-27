@@ -40,10 +40,12 @@ pub const PREFIX: &str = "macos:";
 /// Node feature advertising the prepared image that follows it.
 pub const FEATURE_PREFIX: &str = "macos-image:";
 
-/// Whether `name` can name an image: one safe path component.
+/// Whether `name` can name an image: one safe path component that is not an
+/// image still being prepared.
 pub fn is_valid_name(name: &str) -> bool {
 	(1..=64).contains(&name.len())
 		&& !name.starts_with('.')
+		&& !name.ends_with(PARTIAL)
 		&& name
 			.bytes()
 			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
@@ -57,7 +59,7 @@ pub fn list(dir: &Path) -> Vec<String> {
 		.filter_map(Result::ok)
 		.filter(|entry| entry.path().join(IMAGE).is_file())
 		.filter_map(|entry| entry.file_name().into_string().ok())
-		.filter(|name| is_valid_name(name) && !name.ends_with(PARTIAL))
+		.filter(|name| is_valid_name(name))
 		.collect();
 	names.sort_unstable();
 	names
@@ -126,6 +128,18 @@ pub struct Prepare {
 /// the source at any moment. So the source is read only through descriptors
 /// checked once, and the image is built where only root can reach it.
 pub fn prepare(request: &Prepare) -> anyhow::Result<Image> {
+	let to = std::path::absolute(&request.to)?;
+	let name = to
+		.file_name()
+		.and_then(|name| name.to_str())
+		.filter(|name| is_valid_name(name))
+		.with_context(|| {
+			format!(
+				"{} does not end in a valid image name: at most 64 letters, digits, '.', '-' and '_', \
+				 with no '.' in front and no {PARTIAL} at the end",
+				to.display()
+			)
+		})?;
 	ensure!(cfg!(target_os = "macos"), "macOS images can only be prepared on a Mac");
 	// SAFETY: geteuid has no preconditions.
 	let root = unsafe { libc::geteuid() } == 0;
@@ -133,9 +147,7 @@ pub fn prepare(request: &Prepare) -> anyhow::Result<Image> {
 		root,
 		"preparing an image needs root: the guest agent must be root-owned on the guest's disk"
 	);
-	let to = std::path::absolute(&request.to)?;
 	ensure!(!to.exists(), "{} already exists", to.display());
-	let name = to.file_name().context("--to names no directory")?;
 	let to = image_parent(&to)?.join(name);
 
 	// Links to the directory itself are followed: Tart names cached images by
@@ -191,15 +203,21 @@ fn image_parent(to: &Path) -> anyhow::Result<PathBuf> {
 		.find(|dir| dir.exists())
 		.context("--to has no existing parent")?;
 	// Checked before creating anything below it.
-	let real = fs::canonicalize(existing)?;
-	ensure_only_root_writes(&real)?;
-	let parent = real.join(parent.strip_prefix(existing)?);
-	DirBuilder::new()
-		.recursive(true)
-		.mode(0o755)
-		.create(&parent)
-		.with_context(|| format!("creating {}", parent.display()))?;
-	let parent = fs::canonicalize(parent)?;
+	let mut dir = fs::canonicalize(existing)?;
+	ensure_only_root_writes(&dir)?;
+	for name in parent.strip_prefix(existing)? {
+		dir.push(name);
+		match DirBuilder::new().mode(0o755).create(&dir) {
+			// Whatever the umask: the node lists and clones images as another
+			// user.
+			Ok(()) => fs::set_permissions(&dir, Permissions::from_mode(0o755))?,
+			Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
+			Err(error) => {
+				return Err(error).with_context(|| format!("creating {}", dir.display()));
+			},
+		}
+	}
+	let parent = fs::canonicalize(dir)?;
 	ensure_only_root_writes(&parent)?;
 	Ok(parent)
 }
@@ -494,13 +512,19 @@ struct Attached {
 
 impl Attached {
 	fn new(disk: &Path) -> anyhow::Result<Self> {
-		let list = property_list(
-			Command::new("/usr/bin/hdiutil")
-				.args(["attach", "-imagekey", "diskimage-class=CRawDiskImage"])
-				.args(["-nomount", "-owners", "on", "-plist"])
-				.arg(disk),
-		)?;
-		let (disk, devices) = attached_devices(&list).context("hdiutil attached nothing")?;
+		let attach = || {
+			let list = property_list(
+				Command::new("/usr/bin/hdiutil")
+					.args(["attach", "-imagekey", "diskimage-class=CRawDiskImage"])
+					.args(["-nomount", "-owners", "on", "-plist"])
+					.arg(disk),
+			)?;
+			attached_devices(&list).context("hdiutil attached nothing")
+		};
+		// A failure, such as Ctrl-C ending one of the tools, may leave the image
+		// attached with nobody knowing the device to detach. Attaching it again
+		// then only reports its devices.
+		let (disk, devices) = attach().or_else(|_| attach())?;
 		Ok(Self { disk, devices })
 	}
 
@@ -508,7 +532,7 @@ impl Attached {
 	fn data_volume(&self) -> anyhow::Result<String> {
 		let list =
 			property_list(Command::new("/usr/sbin/diskutil").args(["apfs", "list", "-plist"]))?;
-		data_volume(&list, &self.devices).context("the disk has no macOS data volume")
+		data_volume(&list, &self.devices)
 	}
 
 	/// Detaches, reporting a failure: a disk still in use must not be cloned.
@@ -550,11 +574,14 @@ fn attached_devices(list: &Value) -> Option<(String, Vec<String>)> {
 }
 
 /// The volume with the APFS role `Data` among `devices` in `diskutil apfs list
-/// -plist` output. Other disks of the Mac have one too.
-fn data_volume(list: &Value, devices: &[String]) -> Option<String> {
-	list["Containers"]
-		.as_array()?
-		.iter()
+/// -plist` output. Other disks of the Mac have one too. With several macOS
+/// installations on the image, the agent could end up on one that does not
+/// boot.
+fn data_volume(list: &Value, devices: &[String]) -> anyhow::Result<String> {
+	let mut volumes = list["Containers"]
+		.as_array()
+		.into_iter()
+		.flatten()
 		.filter_map(|container| container["Volumes"].as_array())
 		.flatten()
 		.filter(|volume| {
@@ -563,8 +590,15 @@ fn data_volume(list: &Value, devices: &[String]) -> Option<String> {
 				.is_some_and(|roles| roles.iter().any(|role| role == "Data"))
 		})
 		.filter_map(|volume| volume["DeviceIdentifier"].as_str())
-		.find(|device| devices.iter().any(|ours| ours == device))
-		.map(str::to_owned)
+		.filter(|device| devices.iter().any(|ours| ours == device));
+	let volume = volumes
+		.next()
+		.context("the disk has no macOS data volume")?;
+	ensure!(
+		volumes.next().is_none(),
+		"the disk has several macOS data volumes; use one with a single macOS installation"
+	);
+	Ok(volume.to_owned())
 }
 
 #[cfg(test)]
@@ -576,8 +610,22 @@ mod tests {
 		for name in ["xcode-27", "tahoe_26.6", "X"] {
 			assert!(is_valid_name(name), "{name}");
 		}
-		for name in ["", "..", ".hidden", "a/b", "../x", "a b", &"x".repeat(65)] {
+		for name in ["", "..", ".hidden", "a/b", "../x", "a b", "a.partial", &"x".repeat(65)] {
 			assert!(!is_valid_name(name), "{name}");
+		}
+	}
+
+	#[test]
+	fn no_image_is_prepared_under_a_name_the_node_never_advertises() {
+		for name in ["my xcode", "xcode.partial"] {
+			let error = prepare(&Prepare {
+				from:  "/missing/source".into(),
+				to:    Path::new("/missing/images").join(name),
+				agent: "/missing/agent".into(),
+				user:  "admin".into(),
+			})
+			.unwrap_err();
+			assert!(error.to_string().contains("valid image name"), "{error}");
 		}
 	}
 
@@ -693,7 +741,9 @@ mod tests {
 			{ "Volumes": [volume("disk3s1", "Data"), volume("disk3s3", "System")] },
 			{ "Volumes": [volume("disk9s1", "System"), volume("disk9s5", "Data")] },
 		]});
-		assert_eq!(data_volume(&list, &devices).as_deref(), Some("disk9s5"));
-		assert_eq!(data_volume(&list, &["disk7".to_owned()]), None, "never the host's own");
+		assert_eq!(data_volume(&list, &devices).unwrap(), "disk9s5");
+		data_volume(&list, &["disk7".to_owned()]).expect_err("never the host's own");
+		// Which of two installations boots is unknown.
+		data_volume(&list, &["disk9s5".to_owned(), "disk3s1".to_owned()]).unwrap_err();
 	}
 }

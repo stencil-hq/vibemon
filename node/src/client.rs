@@ -22,7 +22,13 @@ use crate::api::{
 /// Default timeout for control calls; long operations (create, pause,
 /// snapshot) pass their own.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
-/// Upper bound for lifecycle operations that snapshot or boot VMs.
+/// Upper bound for creates and resumes.
+///
+/// A macOS guest takes longest: up to 3 minutes to boot, then 4 until its ready
+/// command succeeds. The node finishes a start whose caller gave up, so a
+/// shorter limit would start a second guest elsewhere.
+pub const START_TIMEOUT: Duration = Duration::from_mins(8);
+/// Upper bound for the other lifecycle operations, such as snapshots.
 const LIFECYCLE_TIMEOUT: Duration = Duration::from_mins(5);
 /// Upper bound for an adoption, which transfers a sandbox's written disk and
 /// guest RAM between nodes.
@@ -77,7 +83,7 @@ impl NodeClient {
 
 	pub async fn create_sandbox(&self, req: &CreateSandbox) -> Result<SandboxInfo, NodeError> {
 		self
-			.json(Method::POST, "/sandboxes", Some(req), LIFECYCLE_TIMEOUT)
+			.json(Method::POST, "/sandboxes", Some(req), START_TIMEOUT)
 			.await
 	}
 
@@ -116,7 +122,7 @@ impl NodeClient {
 		req: &ResumeSandbox,
 	) -> Result<SandboxInfo, NodeError> {
 		self
-			.json(Method::POST, &format!("/sandboxes/{id}/resume"), Some(req), LIFECYCLE_TIMEOUT)
+			.json(Method::POST, &format!("/sandboxes/{id}/resume"), Some(req), START_TIMEOUT)
 			.await
 	}
 

@@ -71,7 +71,7 @@ impl BuildContext {
 	pub fn ready_cmd<'a>(&self, cmd: &'a str) -> Cow<'a, str> {
 		match self.guest_os {
 			GuestOs::Linux => cmd.into(),
-			GuestOs::Macos => macos_ready_cmd(cmd),
+			GuestOs::Macos => format!("{MACOS_SS}{cmd}").into(),
 		}
 	}
 
@@ -459,18 +459,13 @@ fi
 }
 
 /// The E2B SDKs' `wait_for_port` asks Linux's `ss` whether anything listens on
-/// a port. macOS has no `ss`: the same question for its `netstat`.
-fn macos_ready_cmd(cmd: &str) -> Cow<'_, str> {
-	let Some((before, rest)) = cmd.split_once("ss -Htuln sport = :") else {
-		return cmd.into();
-	};
-	let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-	let (port, after) = rest.split_at(digits);
-	format!(
-		"{before}netstat -an | awk '$4 ~ /[.]{port}$/ && ($6 == \"LISTEN\" || $1 ~ /^udp/)'{after}"
-	)
-	.into()
+/// a port. macOS has no `ss`: this shell function answers that one question
+/// from `netstat`.
+const MACOS_SS: &str = r#"ss() {
+	[ "$1 $2 $3" = "-Htuln sport =" ] || { command ss "$@"; return; }
+	netstat -an | awk -v port="${4#:}" '$4 ~ ("[.]" port "$") && ($6 == "LISTEN" || $1 ~ /^udp/)'
 }
+"#;
 
 /// [`user_script`] for macOS guests: accounts come from Directory Services.
 fn macos_user_script(name: &str, sudo: bool) -> String {
@@ -756,21 +751,25 @@ mod tests {
 		let table = "Proto Recv-Q Send-Q  Local Address  Foreign Address  (state)\ntcp4  0  0  \
 		             *.8000  *.*  LISTEN\ntcp4  0  0  10.0.2.15.9000  1.2.3.4.443  \
 		             ESTABLISHED\nudp4  0  0  *.5353  *.*\n";
-		let ready = |port: u16| {
-			// What the SDK sends for `wait_for_port(port)`.
-			let cmd =
-				macos_ready_cmd(&format!("[ -n \"$(ss -Htuln sport = :{port})\" ]")).into_owned();
+		let ctx = BuildContext { guest_os: GuestOs::Macos, ..BuildContext::default() };
+		let ready_cmd = |cmd: &str| {
 			std::process::Command::new("sh")
 				.arg("-c")
-				.arg(format!("netstat() {{ printf '%s' \"$TABLE\"; }}\n{cmd}"))
+				.arg(format!("netstat() {{ printf '%s' \"$TABLE\"; }}\n{}", ctx.ready_cmd(cmd)))
 				.env("TABLE", table)
 				.status()
 				.unwrap()
 				.success()
 		};
-		assert!(ready(8000) && ready(5353));
-		assert!(!ready(800) && !ready(9000), "a longer port and a connection do not count");
-		assert_eq!(macos_ready_cmd("curl -f localhost"), "curl -f localhost");
+		// What the SDK sends for `wait_for_port(port)`.
+		let port = |port: &str| format!("[ -n \"$(ss -Htuln sport = :{port})\" ]");
+		let ready = |number: &str| ready_cmd(&port(number));
+		assert!(ready("8000") && ready("5353"));
+		assert!(!ready("800") && !ready("9000"), "a longer port and a connection do not count");
+		assert!(ready_cmd(&format!("{} && {}", port("8000"), port("5353"))));
+		assert!(!ready_cmd(&format!("{} && {}", port("8000"), port("9000"))));
+		assert!(ready_cmd(&format!("p=8000; {}", port("$p"))));
+		assert!(ready_cmd("[ 'ss -Htuln sport = :1' = \"ss -Htuln sport \"'= :1' ]"), "only text");
 	}
 
 	#[test]
