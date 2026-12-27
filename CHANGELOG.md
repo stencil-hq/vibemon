@@ -56,6 +56,12 @@ All notable changes to this project are recorded here.
 - CI jobs only ever run in a sandbox of the team they belong to, and sandboxes created through the API can no longer carry `vmon.ci.*` metadata, which marks a CI job's sandbox
 - Template builds fail when their VM ends other than by the guest's own shutdown, instead of keeping a disk that may lack writes
 - Relative `--data-dir` and `--run-dir` paths are resolved at start
+- Template builds and cold boots fail when the start command exits non-zero while the ready command (or the default `sleep 20`) still runs. Before, only a failure ahead of a check was noticed
+- A second `vmon serve` on the same data directory waits up to 15 s for the first to exit, then refuses to start. Before, both ran under one node ID and could end each other's sandboxes
+- A restarted node ends only leftover VMs it launched itself, so nodes can share a `--run-dir`, and leaves a sandbox alone whose `meta.json` it cannot read
+- GPUs of VMs that a node restart cut off while they booted are quarantined, like those of other unclean exits
+- Linux sandboxes on a Mac get the network rules of an upgraded node when it adopts them, not only after their next resume
+- Creates and resumes may take 8 minutes instead of 5
 - Peers can fetch a large build whose artifact manifest the holder has not hashed yet: hashing keeps going when the requesting peer gives up after 30 s, instead of starting over with every request and never finishing
 - Regenerating a template snapshot on a node of another CPU type no longer rewrites the template's raw disk image in place, which broke sandboxes and paused sandboxes whose disks sit on that image; the regenerated boot writes to an overlay over it
 - Placement spreads sandboxes over the cluster by each node's advertised `--max-vcpus` and `--max-memory-mb` instead of its overcommitted ceilings, and a node holding the template stops winning once it has handed out its cores or memory: before, every CI job of a release landed on the largest node, overloading it while the others sat idle. A burst of creates also counts the sandboxes the driver just placed, which the nodes' gossiped usage shows only seconds later

@@ -1890,7 +1890,7 @@ secret" is whichever signs what vmon receives.
   from `GET /repos/{r}/actions/runs/{id}`) or given a runner record
   `vmon-<job>-<n>`. Provisioning runs under a claim (`claim_ci_runner`
   bumps `attempt`; every step commits only under it; claims older than
-  16 min are taken over): `lifecycle::create` with `CreateSpec.resources`
+  25 min, three nodes at the create limit of 8 min each plus 1, are taken over): `lifecycle::create` with `CreateSpec.resources`
   = the label's size and `CreateSpec.guest_os` = its system (a template build
   of the other system fails the create with 400, which refuses the job before
   any sandbox exists; taken macOS slots are a 503, retried), no env vars,
