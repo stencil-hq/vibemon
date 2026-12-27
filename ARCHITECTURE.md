@@ -677,12 +677,15 @@ paused/<sandboxID>.upload/    staging of a running object-store upload (meta.jso
                               rootfs.blk.json, rootfs.remote.json, pages/ (Linux page caches))
 paused/<sandboxID>.adopt/     staging of a running handover adoption (paused/…, console.log, metrics.jsonl; swept at node start)
 volumes/<volumeID>/           volume contents (or --volumes-dir on shared storage)
-gpu-quarantine.json           GPUs that need a host reboot ({bootId, gpus: {address: sandbox}}; ignored after a host reboot)
+gpu-quarantine.json           GPUs that need a host reboot and those VMs were started with ({bootId, gpus: {address: sandbox}, inUse: {address: sandbox}}; ignored after a host reboot)
+lock                          held by the running vmon process; a second one on this directory refuses to start
 ```
 
 Unix sockets (`api.sock`, `agent.sock`) live under `--run-dir` (default
 `$XDG_RUNTIME_DIR/vmon` or `/tmp/vmon-<uid>`), one short dir per VM, to stay
-under the 104-byte macOS `sun_path` limit.
+under the 104-byte macOS `sun_path` limit. Nodes may share it: each VM's dir
+names the node that launched it in `owner`, and a node ends only leftover VMs
+of its own.
 
 ### 8.2 VM runtime
 
@@ -925,7 +928,8 @@ under the 104-byte macOS `sun_path` limit.
   `gpu_release` (30 s); the GPUs are freed once the VMM is reaped, so a
   pause returns only after that. A GPU whose VM exited without a successful
   release (release failure, crash, guest poweroff, hard deadline, failed
-  launch, an adopted VMM found dead) is quarantined with problem `needs host
+  launch, a VMM that a restarted node does not adopt, cut-off boots included)
+  is quarantined with problem `needs host
   reboot: VM exited without releasing the GPU` in `gpu-quarantine.json`
   keyed by `/proc/sys/kernel/random/boot_id`: it survives node restarts and
   clears with the host reboot that actually resets the GPU (Blackwell GSP
@@ -980,8 +984,10 @@ under the 104-byte macOS `sun_path` limit.
   or exit.
 - Restart recovery: on start the node scans `sandboxes/`, reconnects to live
   VMM sockets (resuming a guest that a cut-off pause or snapshot left paused),
-  kills orphans whose VMM is gone, ends VMs that a cut-off create or resume left
-  running, and reports its sandbox set to
+  kills orphans whose VMM is gone, ends its own VMs that a cut-off create or
+  resume left running, leaves a sandbox with unreadable `meta.json` alone (its
+  VM ends at its deadline), sends user-net VMMs the freshly compiled filter,
+  and reports its sandbox set to
   the driver reconciler via `GET /node/v1/sandboxes`. A macOS guest is adopted
   on its VMM alone: its agent may be restarting with the guest, so it is
   connected later. VMMs run in their own
@@ -995,8 +1001,9 @@ under the 104-byte macOS `sun_path` limit.
   disk, auxiliary storage and identity stay there with them.
   A create writes `meta.json` without fsync (only a node process restart
   reads it, and the page cache survives that; a host crash also ends the
-  VMM), so the reply never waits for a filesystem journal commit; a sandbox
-  directory without readable `meta.json` is deleted 7 days after its last
+  VMM), so the reply never waits for a filesystem journal commit; a create
+  whose `meta.json` cannot be written fails. A sandbox directory whose
+  `meta.json` is missing or does not decode is deleted 7 days after its last
   change. Every later update (pause, resume, deadline, network, kill) writes
   it durably.
 - Node configuration (`node::NodeConfig`, built by `vmon serve`): `data_dir`,

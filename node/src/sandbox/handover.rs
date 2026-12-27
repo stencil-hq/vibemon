@@ -790,7 +790,7 @@ mod tests {
 				.join(".memory.2.bin.0123.part")
 				.exists()
 		);
-		assert_eq!(meta::load(&paths.meta()), Some(sandbox_meta()));
+		assert_eq!(meta::load(&paths.meta()).unwrap(), Some(sandbox_meta()));
 		assert!(!adopt_staging(&paths).exists());
 	}
 

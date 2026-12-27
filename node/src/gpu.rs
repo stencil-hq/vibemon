@@ -11,7 +11,6 @@
 use std::{
 	collections::{BTreeMap, HashMap},
 	fs,
-	io::Write,
 	path::{Path, PathBuf},
 };
 
@@ -382,15 +381,18 @@ pub fn vm_uuid(sandbox_id: &str) -> String {
 	format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
 }
 
-/// `gpu-quarantine.json`: GPUs that need a host reboot ([`NEEDS_RESET`]),
-/// valid for the host boot that wrote it, so it survives node restarts and
-/// clears itself once the host reboots.
-#[derive(Debug, Default, Serialize, Deserialize)]
+/// `gpu-quarantine.json`: GPUs that need a host reboot ([`NEEDS_RESET`]) and
+/// those that would if their VM ended now, valid for the host boot that wrote
+/// it, so it survives node restarts and clears itself once the host reboots.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct QuarantineFile {
 	boot_id: String,
 	/// Address → sandbox whose VM left it dirty.
 	gpus:    BTreeMap<String, String>,
+	/// Address → sandbox whose VM was started with it.
+	#[serde(default)]
+	in_use:  BTreeMap<String, String>,
 }
 
 /// Where quarantined GPUs persist.
@@ -402,23 +404,34 @@ struct QuarantineStore {
 }
 
 impl QuarantineStore {
-	fn load(&self) -> BTreeMap<String, String> {
+	fn load(&self) -> QuarantineFile {
 		fs::read(&self.file)
 			.ok()
 			.and_then(|bytes| serde_json::from_slice::<QuarantineFile>(&bytes).ok())
 			.filter(|file| file.boot_id == self.boot_id)
-			.map(|file| file.gpus)
-			.unwrap_or_default()
+			.unwrap_or_else(|| QuarantineFile {
+				boot_id: self.boot_id.clone(),
+				..QuarantineFile::default()
+			})
 	}
 
-	fn save(&self, gpus: BTreeMap<String, String>) -> std::io::Result<()> {
+	/// Applies `change`; call with [`GpuPool::held`] locked. A failure is
+	/// logged.
+	fn update(&self, change: impl FnOnce(&mut QuarantineFile)) {
+		let before = self.load();
+		let mut file = before.clone();
+		change(&mut file);
+		if file != before
+			&& let Err(error) = self.save(&file)
+		{
+			tracing::warn!(file = %self.file.display(), %error, "persisting GPU quarantine failed");
+		}
+	}
+
+	/// Without an fsync: only this host boot reads the file.
+	fn save(&self, file: &QuarantineFile) -> std::io::Result<()> {
 		let tmp = self.file.with_extension("json.tmp");
-		let mut file = fs::File::create(&tmp)?;
-		file.write_all(&serde_json::to_vec_pretty(&QuarantineFile {
-			boot_id: self.boot_id.clone(),
-			gpus,
-		})?)?;
-		file.sync_all()?;
+		fs::write(&tmp, serde_json::to_vec_pretty(file)?)?;
 		fs::rename(&tmp, &self.file)
 	}
 }
@@ -499,7 +512,7 @@ impl GpuPool {
 
 	fn quarantined(&self) -> BTreeMap<String, String> {
 		match &self.persisted {
-			Some(store) => store.load(),
+			Some(store) => store.load().gpus,
 			None => self.quarantine.lock().clone(),
 		}
 	}
@@ -518,22 +531,59 @@ impl GpuPool {
 		);
 		{
 			let _held = self.held.lock();
-			let add = |entries: &mut BTreeMap<String, String>| {
-				for address in gpus {
-					entries.insert(address.clone(), sandbox.to_owned());
-				}
-			};
+			let entries = gpus
+				.iter()
+				.map(|address| (address.clone(), sandbox.to_owned()));
 			if let Some(store) = &self.persisted {
-				let mut entries = store.load();
-				add(&mut entries);
-				if let Err(error) = store.save(entries) {
-					tracing::warn!(file = %store.file.display(), %error, "persisting GPU quarantine failed");
-				}
+				store.update(|file| {
+					file.gpus.extend(entries);
+					file.in_use.retain(|address, _| !gpus.contains(address));
+				});
 			} else {
-				add(&mut self.quarantine.lock());
+				self.quarantine.lock().extend(entries);
 			}
 		}
 		self.release(sandbox, gpus);
+	}
+
+	/// Records that a VM of `sandbox` is about to start with `gpus`. A node
+	/// process that dies before the sandbox's metadata names them leaves the
+	/// next one to [`Self::quarantine_unclaimed`] them.
+	pub fn launching(&self, sandbox: &str, gpus: &[String]) {
+		let _held = self.held.lock();
+		self.record_in_use(sandbox, gpus);
+	}
+
+	/// Call with [`Self::held`] locked.
+	fn record_in_use(&self, sandbox: &str, gpus: &[String]) {
+		if let Some(store) = &self.persisted
+			&& !gpus.is_empty()
+		{
+			store.update(|file| {
+				file.in_use.extend(
+					gpus
+						.iter()
+						.map(|address| (address.clone(), sandbox.to_owned())),
+				);
+			});
+		}
+	}
+
+	/// Ends restart recovery: quarantines the GPUs the previous node process
+	/// started VMs with that no adopted sandbox claimed. Those VMs ended, or
+	/// run on unmanaged, with the guest driver loaded.
+	pub fn quarantine_unclaimed(&self) {
+		let Some(store) = &self.persisted else {
+			return;
+		};
+		let mut unclaimed = store.load().in_use;
+		{
+			let held = self.held.lock();
+			unclaimed.retain(|address, sandbox| held.get(address) != Some(sandbox));
+		}
+		for (address, sandbox) in unclaimed {
+			self.quarantine(&sandbox, &[address]);
+		}
 	}
 
 	/// Bundle directory shared with GPU sandboxes.
@@ -625,16 +675,23 @@ impl GpuPool {
 		for address in gpus {
 			held.insert(address.clone(), sandbox.to_owned());
 		}
+		self.record_in_use(sandbox, gpus);
 		Ok(())
 	}
 
 	/// Frees `gpus` where `sandbox` still holds them.
 	pub fn release(&self, sandbox: &str, gpus: &[String]) {
 		let mut held = self.held.lock();
-		for address in gpus {
-			if held.get(address).is_some_and(|holder| holder == sandbox) {
-				held.remove(address);
-			}
+		let before = held.len();
+		held.retain(|address, holder| holder != sandbox || !gpus.contains(address));
+		if held.len() < before
+			&& let Some(store) = &self.persisted
+		{
+			store.update(|file| {
+				file
+					.in_use
+					.retain(|address, holder| holder != sandbox || !gpus.contains(address));
+			});
 		}
 	}
 }
@@ -987,6 +1044,36 @@ mod tests {
 		let memory = fake.pool();
 		memory.quarantine("ic", std::slice::from_ref(&gpu));
 		assert_eq!(memory.list()[0].problem, NEEDS_RESET);
+	}
+
+	#[test]
+	fn gpus_of_vms_a_restarted_node_does_not_adopt_are_quarantined() {
+		let fake = Fake::new();
+		let gpus = [1, 2, 3, 4].map(|index| fake.rtx(0x50 + index, index));
+		let file = fake.root.path().join("gpu-quarantine.json");
+		let restarted = |boot_id: &str| fake.pool().persist_quarantine(file.clone(), boot_id.into());
+		let pool = restarted("boot-1");
+		for sandbox in ["iadopted", "ibooting", "ikilled", "ifetching"] {
+			pool.reserve(sandbox, 1).unwrap();
+		}
+		// The last still fetches its template: no VM has touched its GPU.
+		for (sandbox, gpu) in ["iadopted", "ibooting", "ikilled"].iter().zip(&gpus) {
+			pool.launching(sandbox, std::slice::from_ref(gpu));
+		}
+		pool.release("ikilled", std::slice::from_ref(&gpus[2]));
+
+		// After a host reboot no guest driver is loaded any more.
+		let rebooted = restarted("boot-2");
+		rebooted.quarantine_unclaimed();
+		assert!(rebooted.list().iter().all(|gpu| gpu.problem.is_empty()));
+
+		let next = restarted("boot-1");
+		next
+			.claim("iadopted", std::slice::from_ref(&gpus[0]))
+			.unwrap();
+		next.quarantine_unclaimed();
+		let problems: Vec<_> = next.list().into_iter().map(|gpu| gpu.problem).collect();
+		assert_eq!(problems, ["", NEEDS_RESET, "", ""]);
 	}
 
 	#[test]

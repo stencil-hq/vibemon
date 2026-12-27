@@ -6,7 +6,7 @@
 
 use std::{
 	fs,
-	io::Write,
+	io::{self, Write},
 	os::unix::fs::OpenOptionsExt,
 	path::{Path, PathBuf},
 };
@@ -170,7 +170,7 @@ impl SandboxPaths {
 }
 
 /// Writes `meta.json` atomically with mode 0600, durably.
-pub fn save(paths: &SandboxPaths, meta: &SandboxMeta) -> std::io::Result<()> {
+pub fn save(paths: &SandboxPaths, meta: &SandboxMeta) -> io::Result<()> {
 	write(paths, meta, true)
 }
 
@@ -181,11 +181,11 @@ pub fn save(paths: &SandboxPaths, meta: &SandboxMeta) -> std::io::Result<()> {
 /// fsync of a new file waits for a filesystem journal commit, which takes
 /// seconds under heavy write load (ext4 `data=ordered` flushes other files'
 /// new data first) and would hold up every create.
-pub fn save_unsynced(paths: &SandboxPaths, meta: &SandboxMeta) -> std::io::Result<()> {
+pub fn save_unsynced(paths: &SandboxPaths, meta: &SandboxMeta) -> io::Result<()> {
 	write(paths, meta, false)
 }
 
-fn write(paths: &SandboxPaths, meta: &SandboxMeta, durable: bool) -> std::io::Result<()> {
+fn write(paths: &SandboxPaths, meta: &SandboxMeta, durable: bool) -> io::Result<()> {
 	let tmp = paths.dir.join("meta.json.tmp");
 	{
 		let mut file = fs::OpenOptions::new()
@@ -202,7 +202,17 @@ fn write(paths: &SandboxPaths, meta: &SandboxMeta, durable: bool) -> std::io::Re
 	fs::rename(&tmp, paths.meta())
 }
 
-/// Reads `meta.json`; `None` when missing or unreadable.
-pub fn load(path: &Path) -> Option<SandboxMeta> {
-	serde_json::from_slice(&fs::read(path).ok()?).ok()
+/// Reads `meta.json`; `None` when there is none.
+///
+/// # Errors
+/// `InvalidData` when it does not decode, else why it could not be read.
+pub fn load(path: &Path) -> io::Result<Option<SandboxMeta>> {
+	let bytes = match fs::read(path) {
+		Ok(bytes) => bytes,
+		Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+		Err(error) => return Err(error),
+	};
+	serde_json::from_slice(&bytes)
+		.map(Some)
+		.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }

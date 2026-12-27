@@ -27,6 +27,7 @@ use tokio::{
 	sync::{Semaphore, watch},
 	time::Instant,
 };
+use vmon_cluster::NodeId;
 
 use self::argv::{VmSockets, vmm_argv};
 pub use self::control::{ControlClient, VmmError};
@@ -234,6 +235,9 @@ pub struct VmRuntimeConfig {
 	pub vmon_bin:         PathBuf,
 	/// Parent of the per-VM socket dirs (short path; 0700).
 	pub run_dir:          PathBuf,
+	/// This node, recorded as the owner of the VMs it launches: other nodes may
+	/// share `run_dir`.
+	pub node_id:          NodeId,
 	/// Concurrent boots allowed.
 	pub boot_concurrency: usize,
 	pub isolation:        VmmIsolation,
@@ -353,6 +357,15 @@ fn restore_refused(vmm_log: &Path, from: u64) -> bool {
 	read.is_ok() && text.contains(MACOS_PERMISSION_DENIED)
 }
 
+/// File in a VM's run dir naming the node that launched it.
+const OWNER: &str = "owner";
+
+/// Records `node` as the owner of the VM in `run_dir`
+/// ([`VmRuntime::end_orphan`]).
+pub(crate) fn record_owner(run_dir: &Path, node: NodeId) -> io::Result<()> {
+	fs::write(run_dir.join(OWNER), node.to_string())
+}
+
 /// The process serving the control socket at `api_sock`, which is that
 /// instance's VMM, booted or still booting; `None` when nothing listens.
 async fn listener_pid(api_sock: &Path) -> Option<u32> {
@@ -432,6 +445,7 @@ impl VmRuntime {
 				.with_context(|| format!("clearing stale run dir {}", run_dir.display()))?;
 		}
 		private_dir(&run_dir)?;
+		record_owner(&run_dir, self.inner.config.node_id)?;
 		let api_sock = run_dir.join("api.sock");
 		let agent_sock = run_dir.join("agent.sock");
 		// The run dir stays root-owned: the VMM binds both sockets and pre-opens
@@ -610,14 +624,33 @@ impl VmRuntime {
 		Ok(vm)
 	}
 
-	/// Ends the VMM of instance `name` that a previous node process left
+	/// Ends the VMM of instance `name` that a previous process of this node left
 	/// running, if one still serves its control socket, and returns once it no
-	/// longer does.
+	/// longer does. Another node's VM of that name goes on: a create this node
+	/// failed may have succeeded there, as may the resume of a sandbox it still
+	/// has paused.
 	pub async fn end_orphan(&self, name: &str) {
+		let run_dir = self.instance_dir(name);
+		let ours = fs::read_to_string(run_dir.join(OWNER))
+			.is_ok_and(|owner| owner.parse() == Ok(self.inner.config.node_id));
+		if ours && let Some(pid) = listener_pid(&run_dir.join("api.sock")).await {
+			self.end(name, pid).await;
+		}
+	}
+
+	/// [`Self::end_orphan`] of the VMM recorded as `pid`, whether or not its
+	/// owner was (older nodes did not); `false` when that is gone.
+	pub async fn end_recorded(&self, name: &str, pid: u32) -> bool {
+		let serves = listener_pid(&self.instance_dir(name).join("api.sock")).await == Some(pid);
+		if serves {
+			self.end(name, pid).await;
+		}
+		serves
+	}
+
+	/// Ends the VMM `pid`, which serves instance `name`.
+	async fn end(&self, name: &str, pid: u32) {
 		let api_sock = self.instance_dir(name).join("api.sock");
-		let Some(pid) = listener_pid(&api_sock).await else {
-			return;
-		};
 		let gone = async || {
 			while listener_pid(&api_sock).await == Some(pid) {
 				tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1058,6 +1091,7 @@ mod tests {
 		fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
 		let runtime = VmRuntime::new(VmRuntimeConfig {
 			vmon_bin:         fake,
+			node_id:          NodeId(1),
 			run_dir:          dir.path().join("run"),
 			boot_concurrency: 1,
 			isolation:        VmmIsolation::Default,

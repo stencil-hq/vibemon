@@ -130,6 +130,7 @@ async fn harness(boot_concurrency: usize, template_load: Option<&str>) -> Harnes
 	let vms = VmRuntime::new(VmRuntimeConfig {
 		vmon_bin: vmon_bin.clone(),
 		run_dir: run_dir.clone(),
+		node_id: NodeId(7),
 		boot_concurrency,
 		// Root (Linux TAP runs) launches VMMs without the uid-drop sandbox.
 		// SAFETY: geteuid has no preconditions.

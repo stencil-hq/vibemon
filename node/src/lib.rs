@@ -140,6 +140,7 @@ impl Node {
 		let vms = VmRuntime::new(VmRuntimeConfig {
 			vmon_bin: config.vmon_bin.clone(),
 			run_dir: config.run_dir.clone(),
+			node_id: cluster.local_id(),
 			boot_concurrency,
 			isolation,
 			net: Arc::clone(&net),

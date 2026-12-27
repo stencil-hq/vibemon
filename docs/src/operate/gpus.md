@@ -92,7 +92,7 @@ A node publishes each GPU it finds with an empty `problem` when the GPU is assig
 - no guest driver bundle was found, or the bundle was built for another kernel;
 - the host does not support passthrough (not Linux/KVM/x86_64).
 
-**Unclean VM exits.** On current NVIDIA GPUs a VFIO function-level reset does not reset the GPU's firmware. A GPU whose VM exited while the driver was still loaded therefore cannot be used by the next VM. Before the node kills a GPU sandbox or pauses it, it asks the guest agent to stop GPU users and unload the driver, with a 30 s budget. If that fails, or the VM exits on its own (guest poweroff, VMM crash, a failed boot), the node quarantines the GPU with the problem `needs host reboot: VM exited without releasing the GPU`. Quarantine persists across node restarts and clears automatically after a host reboot. A reboot is the only fix; do not try a bus reset.
+**Unclean VM exits.** On current NVIDIA GPUs a VFIO function-level reset does not reset the GPU's firmware. A GPU whose VM exited while the driver was still loaded therefore cannot be used by the next VM. Before the node kills a GPU sandbox or pauses it, it asks the guest agent to stop GPU users and unload the driver, with a 30 s budget. If that fails, or the VM exits on its own (guest poweroff, VMM crash, a failed boot, a node restart during a boot), the node quarantines the GPU with the problem `needs host reboot: VM exited without releasing the GPU`. Quarantine persists across node restarts and clears automatically after a host reboot. A reboot is the only fix; do not try a bus reset.
 
 ## Requesting GPUs
 

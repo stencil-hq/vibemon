@@ -235,6 +235,7 @@ async fn macos_template_and_sandbox_lifecycle() {
 	let vms = VmRuntime::new(VmRuntimeConfig {
 		vmon_bin:         vmon_bin.clone(),
 		run_dir:          run_dir.clone(),
+		node_id:          NodeId(7),
 		boot_concurrency: 1,
 		isolation:        VmmIsolation::Default,
 		net:              NetManager::new(NetMode::Auto, "172.20.0.0/16", None, &[]).unwrap(),

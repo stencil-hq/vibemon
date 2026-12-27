@@ -535,6 +535,7 @@ mod tests {
 		let vms = VmRuntime::new(VmRuntimeConfig {
 			vmon_bin:         dir.join("vmon"),
 			run_dir:          dir.join("run"),
+			node_id:          NodeId(1),
 			boot_concurrency: 1,
 			isolation:        VmmIsolation::Default,
 			net:              NetManager::new(NetMode::Auto, "172.20.0.0/16", None, &[]).unwrap(),
@@ -592,6 +593,7 @@ mod tests {
 	pub(super) fn fake_vmm(dir: &Path, name: &str) -> tokio::task::JoinHandle<()> {
 		let socket = dir.join("run").join(name).join("api.sock");
 		std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+		crate::vm::record_owner(socket.parent().unwrap(), NodeId(1)).unwrap();
 		let listener = tokio::net::UnixListener::bind(&socket).unwrap();
 		tokio::spawn(async move {
 			let mut line = String::new();

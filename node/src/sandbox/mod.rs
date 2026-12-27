@@ -884,6 +884,7 @@ impl SandboxManager {
 			extra_args,
 			gpu,
 		};
+		self.config.gpus.launching(id, plan.gpus);
 		let vm = match self.vms.launch(spec).await {
 			Ok(vm) => vm,
 			Err(error) => {
@@ -1349,15 +1350,20 @@ impl SandboxManager {
 		});
 		self.install_live(&id, &entry, booted);
 		gpus.keep();
-		let info = {
+		let saved = {
 			let state = entry.state.lock();
-			if let Err(error) = meta::save_unsynced(&entry.paths, &state.meta) {
-				tracing::warn!(sandbox = %id, %error, "saving sandbox meta failed");
-			}
-			state.meta.info()
+			meta::save_unsynced(&entry.paths, &state.meta).map(|()| state.meta.info())
 		};
-		self.sandboxes.lock().insert(id, entry);
-		Ok(info)
+		self.sandboxes.lock().insert(id.clone(), entry);
+		match saved {
+			Ok(info) => Ok(info),
+			Err(error) => {
+				// Without a record the next node process takes the sandbox for a
+				// create cut short and ends it.
+				self.kill(&id).await?;
+				Err(ApiError::internal(format!("saving the metadata of sandbox {id}: {error}")))
+			},
+		}
 	}
 
 	/// Cold boot of a sandbox's rootfs with its build's `init`
@@ -2270,6 +2276,7 @@ impl SandboxManager {
 		}
 		let paths = self.paths(id);
 		let meta = meta::load(&paths.meta())
+			.map_err(ApiError::internal)?
 			.ok_or_else(|| ApiError::not_found(format!("sandbox {id} not found")))?;
 		Ok((paths, meta.started_at_ms))
 	}
@@ -2329,7 +2336,15 @@ impl SandboxManager {
 				continue;
 			}
 			let paths = self.paths(&id);
-			let meta = meta::load(&paths.meta());
+			let meta = match meta::load(&paths.meta()) {
+				Ok(meta) => meta,
+				Err(error) => {
+					// Not a create cut short: its VM may be healthy and its disk the
+					// only copy. The VM ends at its deadline.
+					tracing::error!(sandbox = %id, %error, "leaving a sandbox with unreadable metadata alone");
+					continue;
+				},
+			};
 			if meta.as_ref().is_some_and(|meta| meta.ended_at_ms.is_some()) {
 				continue;
 			}
@@ -2396,9 +2411,12 @@ impl SandboxManager {
 					},
 					Err(error) => {
 						tracing::warn!(sandbox = %id, error = format!("{error:#}"), "dropping sandbox whose VMM is gone");
-						self.vms.end_orphan(&id).await;
-						// Its guest never released them.
-						self.config.gpus.quarantine(&id, &meta.gpus);
+						if let Some(pid) = meta.pid
+							&& self.vms.end_recorded(&id, pid).await
+						{
+							// Its guest never released them.
+							self.config.gpus.quarantine(&id, &meta.gpus);
+						}
 						if let Ok(net) = self.vms.net().adopt(meta.tap.clone()) {
 							net.release().await;
 						}
@@ -2407,6 +2425,7 @@ impl SandboxManager {
 				},
 			}
 		}
+		self.config.gpus.quarantine_unclaimed();
 	}
 
 	/// Restarts the upload of a recovered pause this node still owns when no
@@ -2522,7 +2541,13 @@ impl SandboxManager {
 			},
 			None => EgressNet::User { api_sock: vm.control().path().to_owned() },
 		};
-		self.egress.attach(id, egress_net, policy).await
+		self.egress.attach(id, egress_net, policy).await?;
+		if net.tap().is_none() {
+			// The VMM still filters with what the node process that launched it
+			// compiled, which an upgrade may have changed.
+			self.egress.update(id, policy).await?;
+		}
+		Ok(())
 	}
 
 	/// Retention: prunes metric files and deletes sandbox dirs that ended (or
@@ -2552,13 +2577,15 @@ fn drop_guest_files(files: &GuestFiles) {
 }
 
 /// Whether the sandbox dir `path` is past `retention`: ended that long ago,
-/// or without readable metadata (a create that never finished, or unsynced
+/// or without intact metadata (a create that never finished, or unsynced
 /// metadata lost with the host, see [`meta::save_unsynced`]) and unchanged
 /// that long.
 fn retired(path: &Path, now_ms: u64, retention_ms: u64) -> bool {
 	let since = match meta::load(&path.join("meta.json")) {
-		Some(meta) => meta.ended_at_ms,
-		None => fs::metadata(path)
+		Ok(Some(meta)) => meta.ended_at_ms,
+		// It may be a live sandbox's, and readable the next time.
+		Err(error) if error.kind() != std::io::ErrorKind::InvalidData => None,
+		Ok(None) | Err(_) => fs::metadata(path)
 			.and_then(|meta| meta.modified())
 			.ok()
 			.and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
@@ -2589,6 +2616,7 @@ mod tests {
 		let vms = VmRuntime::new(VmRuntimeConfig {
 			vmon_bin:         dir.join("vmon"),
 			run_dir:          dir.join("run"),
+			node_id:          NodeId(1),
 			boot_concurrency: 1,
 			isolation:        VmmIsolation::Default,
 			net:              NetManager::new(NetMode::Auto, "172.20.0.0/16", None, &[]).unwrap(),
@@ -2767,11 +2795,18 @@ mod tests {
 		assert_eq!(manager.handover_manifest("imac").await.unwrap_err().code, "invalid");
 	}
 
-	/// A VMM serving instance `name` that a previous node process left: this
-	/// process. Agrees to everything and ends once asked to quit.
-	fn leftover_vmm(run_dir: &Path, name: &str) -> JoinHandle<()> {
+	/// A VMM serving instance `name` that a previous process of node `owner`
+	/// left: this process. Agrees to everything, notes it in `requests` and ends
+	/// once asked to quit.
+	fn leftover_vmm(
+		run_dir: &Path,
+		name: &str,
+		owner: NodeId,
+		requests: Arc<Mutex<String>>,
+	) -> JoinHandle<()> {
 		let instance = run_dir.join(name);
 		fs::create_dir_all(&instance).unwrap();
+		crate::vm::record_owner(&instance, owner).unwrap();
 		let listener = UnixListener::bind(instance.join("api.sock")).unwrap();
 		tokio::spawn(async move {
 			loop {
@@ -2785,6 +2820,7 @@ mod tests {
 						.write_all(b"{\"ok\":true,\"result\":{}}\n")
 						.await
 						.unwrap();
+					requests.lock().push_str(&line);
 					if line.contains("\"quit\"") {
 						return;
 					}
@@ -2796,7 +2832,7 @@ mod tests {
 	/// Only a Mac runs such guests, and only its network adopts one.
 	#[cfg(target_os = "macos")]
 	#[tokio::test]
-	async fn a_macos_guest_without_an_agent_is_adopted() {
+	async fn a_macos_guest_without_an_agent_is_adopted_and_gets_the_current_filter() {
 		let dir = tempfile::tempdir().unwrap();
 		let manager = manager(dir.path(), false).await;
 		let paths = manager.paths("irebooting");
@@ -2806,13 +2842,63 @@ mod tests {
 		meta.pid = Some(std::process::id());
 		meta::save(&paths, &meta).unwrap();
 		// Its VMM serves the control socket; `agent.sock` leads nowhere.
-		let vmm = leftover_vmm(&dir.path().join("run"), "irebooting");
+		let requests = Arc::<Mutex<String>>::default();
+		let run_dir = dir.path().join("run");
+		let vmm = leftover_vmm(&run_dir, "irebooting", NodeId(1), Arc::clone(&requests));
 
 		manager.recover().await;
 
 		assert_eq!(manager.get("irebooting").unwrap().state, SandboxState::Running);
 		assert_eq!(fs::read(paths.rootfs()).unwrap(), b"disk");
 		assert!(!vmm.is_finished(), "the VM was ended");
+		let requests = requests.lock();
+		let filter = requests
+			.lines()
+			.find(|line| line.contains("\"set_net_policy\""))
+			.expect("the filter was replaced");
+		assert!(filter.contains("\"10.0.0.0/8\""), "{filter}");
+	}
+
+	#[tokio::test]
+	async fn recovery_leaves_other_nodes_vms_and_unreadable_sandboxes_alone() {
+		let dir = tempfile::tempdir().unwrap();
+		let manager = manager(dir.path(), false).await;
+		// The driver moved a paused sandbox and a failed create to another node.
+		let moved = manager.paths("imoved");
+		fs::create_dir_all(&moved.dir).unwrap();
+		meta::save(&moved, &sandbox_meta("imoved", SandboxState::Paused, GuestOs::Linux)).unwrap();
+		fs::create_dir_all(manager.paths("iretried").dir).unwrap();
+		// Its recorded VMM is gone; the name serves another node's.
+		let gone = manager.paths("igone");
+		fs::create_dir_all(&gone.dir).unwrap();
+		let mut meta = sandbox_meta("igone", SandboxState::Running, GuestOs::Linux);
+		meta.pid = Some(std::process::id() + 1);
+		meta::save(&gone, &meta).unwrap();
+		// Written by a newer node, and a failing read.
+		let (newer, failing) = (manager.paths("inewer"), manager.paths("ifailing"));
+		fs::create_dir_all(&newer.dir).unwrap();
+		fs::write(newer.meta(), b"{\"state\":\"hibernated\"}").unwrap();
+		fs::create_dir_all(failing.meta()).unwrap();
+		for paths in [&newer, &failing] {
+			fs::write(paths.rootfs(), b"disk").unwrap();
+		}
+		let vmms = [
+			("imoved", NodeId(2)),
+			("iretried", NodeId(2)),
+			("igone", NodeId(2)),
+			("inewer", NodeId(1)),
+			("ifailing", NodeId(1)),
+		]
+		.map(|(id, owner)| (id, leftover_vmm(&dir.path().join("run"), id, owner, Arc::default())));
+
+		manager.recover().await;
+
+		for (id, vmm) in vmms {
+			assert!(!vmm.is_finished(), "the VM of {id} was ended");
+		}
+		for paths in [&newer, &failing] {
+			assert_eq!(fs::read(paths.rootfs()).unwrap(), b"disk");
+		}
 	}
 
 	#[tokio::test]
@@ -2832,7 +2918,8 @@ mod tests {
 		let creating = manager.paths("icreating");
 		fs::create_dir_all(&creating.dir).unwrap();
 		fs::write(creating.rootfs(), b"clone").unwrap();
-		let vmms = ["iresuming", "icreating"].map(|id| leftover_vmm(&dir.path().join("run"), id));
+		let vmms = ["iresuming", "icreating"]
+			.map(|id| leftover_vmm(&dir.path().join("run"), id, NodeId(1), Arc::default()));
 
 		manager.recover().await;
 
@@ -2896,6 +2983,10 @@ mod tests {
 		meta::save(&paths, &meta).unwrap();
 		assert!(!retired(&paths.dir, now, DAY_MS));
 		assert!(retired(&paths.dir, now + DAY_MS, DAY_MS));
+
+		let failing = SandboxPaths::new(data.path(), "ifailing");
+		fs::create_dir_all(failing.meta()).unwrap();
+		assert!(!retired(&failing.dir, now + 2 * DAY_MS, DAY_MS), "may be readable the next time");
 	}
 
 	#[test]

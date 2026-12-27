@@ -98,6 +98,7 @@ async fn setup_node(data: PathBuf, cpu_baseline: Option<&str>, vms: Option<&VmRu
 		VmRuntime::new(VmRuntimeConfig {
 			vmon_bin: path_var("VMON_BIN"),
 			run_dir: PathBuf::from(format!("/tmp/vbe-{}", std::process::id())),
+			node_id: NodeId(1),
 			boot_concurrency: 4,
 			isolation: VmmIsolation::Default,
 			net,

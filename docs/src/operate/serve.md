@@ -91,6 +91,8 @@ Each sandbox's guest console and VMM log are kept under `sandboxes/<id>/` in the
 
 ## Shutdown and restart
 
+Only one `vmon serve` can use a data directory. A second one waits up to 15 s for the first to exit, then refuses to start.
+
 `vmon serve` installs its SIGINT and SIGTERM handlers before it starts the roles, so a signal during startup still shuts down cleanly. On either signal:
 
 1. The listeners stop accepting. In-flight public connections get up to 10 s to drain.

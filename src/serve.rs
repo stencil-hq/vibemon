@@ -256,6 +256,46 @@ fn parse_uid_gid(raw: &str) -> Result<(u32, u32), String> {
 	Ok((parse(uid)?, parse(gid)?))
 }
 
+/// How long a start waits for a stopping process on its data directory, which
+/// drains its connections for up to 10 s.
+const DATA_DIR_WAIT: Duration = Duration::from_secs(15);
+
+/// Claims `data_dir` until the returned file closes. A second process on it
+/// would join the cluster under the first one's node ID, and end its VMs as
+/// leftovers. The kernel releases the claim when the process exits; the file is
+/// close-on-exec, so VMMs never hold it.
+///
+/// # Errors
+/// Another process still holds the claim after `wait`, or the lock file cannot
+/// be locked.
+async fn claim_data_dir(data_dir: &Path, wait: Duration) -> anyhow::Result<fs::File> {
+	let path = data_dir.join("lock");
+	let file = fs::OpenOptions::new()
+		.create(true)
+		.truncate(false)
+		.write(true)
+		.open(&path)
+		.with_context(|| format!("opening {}", path.display()))?;
+	let deadline = tokio::time::Instant::now() + wait;
+	loop {
+		match file.try_lock() {
+			Ok(()) => return Ok(file),
+			Err(fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
+				tokio::time::sleep(Duration::from_millis(100)).await;
+			},
+			Err(fs::TryLockError::WouldBlock) => bail!(
+				"another vmon process uses the data directory {} (it holds {}); stop it, or give this \
+				 one its own --data-dir",
+				data_dir.display(),
+				path.display()
+			),
+			Err(fs::TryLockError::Error(error)) => {
+				return Err(error).with_context(|| format!("locking {}", path.display()));
+			},
+		}
+	}
+}
+
 /// Runs `vmon serve` until SIGINT/SIGTERM.
 pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
 	let mut signals = Signals::install()?;
@@ -270,6 +310,8 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
 	let data_dir = std::path::absolute(args.data_dir.clone().unwrap_or_else(default_data_dir))
 		.context("resolving --data-dir")?;
 	fs::create_dir_all(&data_dir).with_context(|| format!("creating {}", data_dir.display()))?;
+	// Never closed: work that outlives this function still uses the directory.
+	std::mem::forget(claim_data_dir(&data_dir, DATA_DIR_WAIT).await?);
 	let id = load_or_create_node_id(&data_dir)?;
 	let secret = match &args.cluster_secret {
 		Some(secret) => secret.clone(),
@@ -664,6 +706,19 @@ mod tests {
 			Ipv4Addr::new(10, 0, 20, 1),
 			Ipv4Addr::new(1, 1, 1, 1)
 		]);
+	}
+
+	#[tokio::test]
+	async fn a_data_dir_serves_one_process_and_its_restart() {
+		let dir = std::env::temp_dir().join(format!("vmon-claim-{}", std::process::id()));
+		fs::create_dir_all(&dir).unwrap();
+		let first = claim_data_dir(&dir, Duration::ZERO).await.unwrap();
+		let refused = claim_data_dir(&dir, Duration::ZERO).await.unwrap_err();
+		assert!(refused.to_string().contains("another vmon process"), "{refused:#}");
+		let (restarted, ()) =
+			tokio::join!(claim_data_dir(&dir, Duration::from_secs(10)), async { drop(first) });
+		fs::remove_dir_all(&dir).unwrap();
+		restarted.expect("the claim of the process that ended is free");
 	}
 
 	#[test]
