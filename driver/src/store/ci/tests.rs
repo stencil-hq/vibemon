@@ -38,10 +38,12 @@ fn job(id: u64, debug: bool) -> CiJobRow {
 		team_id:         None,
 		runner:          None,
 		provisions:      0,
+		idle_runners:    0,
 		runner_name:     None,
 		sandbox_id:      None,
 		node_id:         None,
 		queued_at:       now,
+		waiting_since:   Some(now),
 		started_at:      None,
 		completed_at:    None,
 		held_until:      None,
@@ -63,6 +65,10 @@ fn update(status: GithubStatus, row: CiJobRow, runner: Option<&str>) -> JobUpdat
 
 fn provision() -> Decision {
 	Decision::Provision { team_id: "team".into() }
+}
+
+fn created(sandbox_id: &str, started_at: DateTime<Utc>) -> RunnerStep {
+	RunnerStep::Created { sandbox_id: sandbox_id.into(), node_id: "n1".into(), started_at }
 }
 
 async fn queue(store: &Store, id: u64, debug: bool) -> String {
@@ -295,7 +301,7 @@ async fn runner_steps_commit_only_under_their_claim() {
 		.unwrap()
 		.unwrap();
 	assert_eq!(taken.attempt, 2);
-	let created = RunnerStep::Created { sandbox_id: "isbx".into(), node_id: "n1".into() };
+	let created = created("isbx", now());
 	assert!(
 		store
 			.step_ci_runner(&name, Some(1), &created)
@@ -363,6 +369,117 @@ async fn runner_steps_commit_only_under_their_claim() {
 		(job5.state, job5.reason.as_deref()),
 		(JobState::Refused, Some("template 'x' not found"))
 	);
+	db.finish().await;
+}
+
+const WAIT: Duration = Duration::from_hours(24);
+
+/// Makes job `id` look recorded, or without its last sandbox, `hours` ago.
+async fn waiting_for(store: &Store, id: u64, hours: i64) {
+	let mut row = store.ci_job(id).await.unwrap().unwrap();
+	row.waiting_since = Some(now() - chrono::Duration::hours(hours));
+	let mut tx = store.tx().await.unwrap();
+	tx.put(job_key(id), &row);
+	assert!(tx.commit().await.unwrap());
+}
+
+/// The wait counts from the job: before it has a runner, and across fresh
+/// ones.
+#[tokio::test]
+async fn a_job_without_a_sandbox_expires_whatever_its_runner() {
+	let db = TestStore::start().await;
+	let store = &db.store;
+	let undecided = update(GithubStatus::Queued, job(1, false), None);
+	store.record_ci_job(&undecided).await.unwrap();
+	waiting_for(store, 1, 23).await;
+	assert!(!store.expire_ci_job(1, WAIT, "no capacity").await.unwrap());
+	waiting_for(store, 1, 25).await;
+	assert!(store.expire_ci_job(1, WAIT, "no capacity").await.unwrap());
+	let job1 = store.ci_job(1).await.unwrap().unwrap();
+	assert_eq!((job1.state, job1.reason.as_deref()), (JobState::Failed, Some("no capacity")));
+
+	store
+		.record_ci_job(&update(GithubStatus::Queued, job(2, false), None))
+		.await
+		.unwrap();
+	waiting_for(store, 2, 25).await;
+	let fresh = store.decide_ci_job(2, &provision()).await.unwrap().unwrap();
+	let name = fresh.runner.unwrap();
+	assert!(store.expire_ci_job(2, WAIT, "no capacity").await.unwrap());
+	assert_eq!(store.ci_job(2).await.unwrap().unwrap().state, JobState::Failed);
+	let runner = store.ci_runner(&name).await.unwrap().unwrap();
+	assert_eq!((runner.state, runner.stop), (RunnerState::Stopping, Some(StopReason::Failed)));
+	db.finish().await;
+}
+
+/// The expiry was decided from a listing the create overtook: the job keeps
+/// its sandbox, whose own start the runtime counts from. Losing it later
+/// starts a new wait.
+#[tokio::test]
+async fn a_sandbox_recorded_meanwhile_stops_the_expiry() {
+	let db = TestStore::start().await;
+	let store = &db.store;
+	let name = queue(store, 3, false).await;
+	waiting_for(store, 3, 25).await;
+	assert!(
+		store
+			.ci_job(3)
+			.await
+			.unwrap()
+			.unwrap()
+			.wait_expired(WAIT, now())
+	);
+	store
+		.claim_ci_runner(&name, 1, WAIT)
+		.await
+		.unwrap()
+		.unwrap();
+	let started_at = now() - chrono::Duration::hours(2);
+	store
+		.step_ci_runner(&name, Some(1), &created("isbx", started_at))
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(!store.expire_ci_job(3, WAIT, "no capacity").await.unwrap());
+	let runner = store.ci_runner(&name).await.unwrap().unwrap();
+	assert_eq!((runner.state, runner.created_at), (RunnerState::Registering, started_at));
+	assert_eq!(store.ci_job(3).await.unwrap().unwrap().state, JobState::Starting);
+
+	for step in [RunnerStep::Stop(StopReason::Gone), RunnerStep::Removed] {
+		store.step_ci_runner(&name, None, &step).await.unwrap();
+	}
+	assert!(!store.expire_ci_job(3, WAIT, "no capacity").await.unwrap());
+	assert_eq!(store.ci_job(3).await.unwrap().unwrap().state, JobState::Queued);
+	db.finish().await;
+}
+
+/// Runners lost to other jobs are not idle ones: only the third that no job
+/// reached fails a macOS job.
+#[tokio::test]
+async fn only_idle_runners_count_against_a_macos_job() {
+	let db = TestStore::start().await;
+	let store = &db.store;
+	let mut mac = job(1, false);
+	mac.spec.as_mut().unwrap().size = Size::Macos;
+	store
+		.record_ci_job(&update(GithubStatus::Queued, mac, None))
+		.await
+		.unwrap();
+	let remove = async |stop| {
+		let decided = store.decide_ci_job(1, &provision()).await.unwrap().unwrap();
+		let name = decided.runner.unwrap();
+		for step in [RunnerStep::Stop(stop), RunnerStep::Removed] {
+			store.step_ci_runner(&name, None, &step).await.unwrap();
+		}
+		store.ci_job(1).await.unwrap().unwrap().state
+	};
+	for _ in 0..3 {
+		assert_eq!(remove(StopReason::Gone).await, JobState::Queued);
+	}
+	for _ in 0..2 {
+		assert_eq!(remove(StopReason::Idle).await, JobState::Queued);
+	}
+	assert_eq!(remove(StopReason::Idle).await, JobState::Failed);
 	db.finish().await;
 }
 

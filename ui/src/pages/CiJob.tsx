@@ -146,9 +146,7 @@ export function CiJobPage({ id }: { id: string }) {
             <span className="mono">{sizeLabel(data)}</span>
           </Detail>
           <Detail label="Template">
-            <span className="mono">
-              {data.from ?? (data.size === "vmon-macos" ? "ci-macos" : data.size ? "ci" : "—")}
-            </span>
+            <span className="mono">{data.template ?? "—"}</span>
           </Detail>
           <Detail label="Debug hold">{data.debug ? "On failure, 30 min" : "Off"}</Detail>
           <Detail label="Conclusion">{data.conclusion ?? <span className="faint">—</span>}</Detail>

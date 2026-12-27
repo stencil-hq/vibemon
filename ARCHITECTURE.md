@@ -1940,9 +1940,10 @@ secret" is whichever signs what vmon receives.
   `completed` stops the runner; `debug` + `failure` holds it 30 min (job
   `held`, sandbox timeout extended), a job cancelled before it started
   releases its runner. Idle runners stop after 10 min, every runner 6 h after
-  its sandbox started (a busy job is marked `failed`). A job still without a
-  sandbox after 24 h, GitHub's own queue limit, fails, and so does a macOS job
-  whose third runner stayed idle. Teardown: terminal stops (completed,
+  its sandbox started (a busy job is marked `failed`). A job that has
+  had no sandbox for 24 h (`waiting_since`: since it was recorded or lost its
+  last one, whichever runners it went through) fails, and so does a macOS job
+  after three of its runners were removed as idle. Teardown: terminal stops (completed,
   hold over, 6 h, sandbox gone, stolen, provisioning failed) kill the
   sandbox first, then remove the GitHub registration (by id, or by name when
   the registration reply was lost; retried while GitHub fails, the app

@@ -1,6 +1,7 @@
 //! Leader-only CI controller.
 //!
 //! Every [`TICK`] (and right after a webhook) the raft leader:
+//! - fails jobs that waited [`QUEUE_LIMIT`] for a sandbox;
 //! - decides queued jobs without a runner: refused with a reason, or a runner
 //!   record is created ([`decide`]);
 //! - provisions due runners: sandbox → JIT config → runner process
@@ -24,12 +25,16 @@ use std::{
 };
 
 use axum::http::StatusCode;
-use chrono::Utc;
-use vmon_node::api::{GuestOs, StartProcess};
+use chrono::{DateTime, Utc};
+use vmon_node::{
+	api::{GuestOs, StartProcess},
+	client::START_TIMEOUT,
+};
 
 use super::{
 	cache, gate,
 	github::{Delivery, Github, GithubError},
+	labels::RunnerSpec,
 	webhook,
 };
 use crate::{
@@ -37,7 +42,8 @@ use crate::{
 	lifecycle::{
 		self, CreateSpec, KillReason, LeaderTicks, Resources, limits, network::NetworkConfig, routes,
 	},
-	state::AppState,
+	scheduler::MAX_ATTEMPTS,
+	state::{AppState, DriverConfig},
 	store::{
 		self,
 		ci::{
@@ -56,16 +62,18 @@ const RECONCILE: Duration = Duration::from_mins(1);
 pub(super) const RETRY: Duration = Duration::from_secs(15);
 /// An idle runner (no job) is removed after this long.
 pub(super) const IDLE_LIMIT: Duration = Duration::from_mins(10);
-/// Runtime cap of a runner, counted from when its sandbox exists.
+/// Runtime cap of a runner, counted from its sandbox's start.
 pub(super) const RUNTIME_LIMIT: Duration = Duration::from_hours(6);
-/// A runner still without a sandbox after this long fails its job: GitHub
-/// drops a job queued that long itself.
+/// A job without a sandbox for this long fails, whichever runners it went
+/// through: GitHub drops a job queued that long itself.
 const QUEUE_LIMIT: Duration = Duration::from_hours(24);
 /// Sandbox timeout: the runtime cap plus teardown slack.
 pub(super) const SANDBOX_TIMEOUT: Duration = Duration::from_mins(6 * 60 + 10);
-/// A provisioning claim older than this is taken over (a sandbox create
-/// tries up to three nodes at 5 minutes each).
-const CLAIM_STALE: Duration = Duration::from_mins(16);
+/// A provisioning claim older than this is taken over: a sandbox create may
+/// try every one of its nodes for the full limit.
+const CLAIM_STALE: Duration = START_TIMEOUT
+	.saturating_mul(MAX_ATTEMPTS as u32)
+	.saturating_add(Duration::from_mins(1));
 /// Failed provisioning attempts before a job fails.
 const MAX_FAILURES: u32 = 3;
 /// A CI sandbox no runner record owns is killed once this old.
@@ -173,33 +181,37 @@ pub(super) async fn pass(state: &AppState) -> Result<(), ApiError> {
 			Err(error.message)
 		},
 	};
+	let now = Utc::now();
 	let jobs = state.store.ci_active_jobs().await?;
-	if let Ok(Some(github)) = &github {
-		for job in &jobs {
-			let waits = job.state == JobState::Queued
-				&& job.github == GithubStatus::Queued
-				&& job.runner.is_none()
-				&& job.spec.is_some();
-			if waits {
-				let (task_state, github, job) = (state.clone(), github.clone(), job.clone());
-				spawn_once(state, format!("job:{}", job.job_id), async move {
-					decide(&task_state, &github, &job).await;
-				});
+	for job in &jobs {
+		if job.wait_expired(QUEUE_LIMIT, now) {
+			let reason = "no capacity for the job within 24 hours";
+			if let Err(error) = state
+				.store
+				.expire_ci_job(job.job_id, QUEUE_LIMIT, reason)
+				.await
+			{
+				tracing::warn!(%error, job = job.job_id, "failing an expired CI job failed");
 			}
+			continue;
+		}
+		let waits = job.state == JobState::Queued
+			&& job.github == GithubStatus::Queued
+			&& job.runner.is_none()
+			&& job.spec.is_some();
+		if waits && let Ok(Some(github)) = &github {
+			let (task_state, github, job) = (state.clone(), github.clone(), job.clone());
+			spawn_once(state, format!("job:{}", job.job_id), async move {
+				decide(&task_state, &github, &job).await;
+			});
 		}
 	}
-	let now = Utc::now();
 	let runners = state.store.ci_runners().await?;
 	let cache_github = github.as_ref().ok().and_then(Option::as_ref);
 	cache::sync_grants(state, cache_github, &runners, &jobs).await;
 	for runner in &runners {
 		let name = runner.name.clone();
-		let limit = if runner.sandbox_id.is_some() {
-			RUNTIME_LIMIT
-		} else {
-			QUEUE_LIMIT
-		};
-		let expired = runner.created_at + chrono(limit) <= now;
+		let expired = runner.sandbox_id.is_some() && runner.created_at + RUNTIME_LIMIT <= now;
 		let next = match runner.state {
 			// A surplus or idle runner GitHub keeps refusing to delete must
 			// still go at the runtime cap.
@@ -219,11 +231,6 @@ pub(super) async fn pass(state: &AppState) -> Result<(), ApiError> {
 				});
 				continue;
 			},
-			// It never got a sandbox: a fresh runner would only wait again.
-			RunnerState::Pending | RunnerState::Creating if expired => Some(RunnerStep::Abandon {
-				refuse: false,
-				reason: "no capacity for the job within 24 hours".into(),
-			}),
 			_ if expired => Some(RunnerStep::Stop(StopReason::Expired)),
 			RunnerState::Idle
 				if runner
@@ -383,12 +390,28 @@ async fn decide(state: &AppState, github: &Github, job: &CiJobRow) {
 
 // ---------------------------------------------------------- provisioning
 
+/// The template `spec` boots: its `from=`, else the configured default.
+pub(super) fn template_ref<'a>(config: &'a DriverConfig, spec: &'a RunnerSpec) -> &'a str {
+	match (&spec.template, spec.size.guest_os()) {
+		(Some(template), _) => template,
+		(None, GuestOs::Linux) => &config.ci_template,
+		(None, GuestOs::Macos) => &config.ci_macos_template,
+	}
+}
+
+/// A runner's sandbox.
+struct RunnerSandbox {
+	id:         String,
+	node_id:    String,
+	started_at: DateTime<Utc>,
+}
+
 /// The sandbox an earlier claim created for `runner`, if any. Only in the
 /// runner's team: whoever holds the sandbox receives the job and its secrets.
 async fn find_sandbox(
 	state: &AppState,
 	runner: &CiRunnerRow,
-) -> Result<Option<(String, String)>, ApiError> {
+) -> Result<Option<RunnerSandbox>, ApiError> {
 	let filter = SandboxFilter {
 		team_id: Some(&runner.team_id),
 		states: vec![SandboxState::Running],
@@ -401,7 +424,11 @@ async fn find_sandbox(
 		.await?
 		.into_iter()
 		.next()
-		.map(|row| (row.id, row.node_id)))
+		.map(|row| RunnerSandbox {
+			id:         row.id,
+			node_id:    row.node_id,
+			started_at: row.started_at,
+		}))
 }
 
 /// What a failed provisioning step does next.
@@ -452,7 +479,7 @@ async fn step(state: &AppState, name: &str, attempt: u32, step: &RunnerStep) -> 
 async fn create_sandbox(
 	state: &AppState,
 	runner: &CiRunnerRow,
-) -> Result<(String, String), RunnerStep> {
+) -> Result<RunnerSandbox, RunnerStep> {
 	let team = match state.store.team_by_id(&runner.team_id).await {
 		Ok(Some(team)) => team,
 		Ok(None) => {
@@ -470,16 +497,8 @@ async fn create_sandbox(
 		.unwrap_or(i64::MAX)
 		.min(max_s);
 	let guest_os = runner.spec.size.guest_os();
-	let default_template = match guest_os {
-		GuestOs::Linux => &state.config.ci_template,
-		GuestOs::Macos => &state.config.ci_macos_template,
-	};
 	let spec = CreateSpec {
-		template_ref:          runner
-			.spec
-			.template
-			.clone()
-			.unwrap_or_else(|| default_template.clone()),
+		template_ref:          template_ref(&state.config, &runner.spec).to_owned(),
 		guest_os:              Some(guest_os),
 		timeout_ms:            limits::validate_timeout(timeout_s, team.limits.max_length_hours)
 			.map_err(|error| create_failed(runner, &error))?,
@@ -501,14 +520,16 @@ async fn create_sandbox(
 			all_cores: guest_os == GuestOs::Macos,
 		}),
 	};
+	let requested = store::now();
 	let created = lifecycle::create(state, &team, spec)
 		.await
 		.map_err(|error| create_failed(runner, &error))?;
-	let node = match routes::get_route(&state.cluster.kv, &created.sandbox_id).await {
-		Ok(Some(route)) => route.node_id.to_string(),
-		_ => String::new(),
+	let (node_id, started_at) = match routes::get_route(&state.cluster.kv, &created.sandbox_id).await
+	{
+		Ok(Some(route)) => (route.node_id.to_string(), lifecycle::datetime(route.started_at_ms)),
+		_ => (String::new(), requested),
 	};
-	Ok((created.sandbox_id, node))
+	Ok(RunnerSandbox { id: created.sandbox_id, node_id, started_at })
 }
 
 /// Provisions runner `name` under a fresh claim.
@@ -627,10 +648,11 @@ async fn ensure_sandbox(state: &AppState, runner: &CiRunnerRow) -> Option<String
 			return None;
 		},
 	};
-	let (id, node, fresh) = match found {
-		Some((id, node)) => (id, node, false),
+	let adopted = found.is_some();
+	let RunnerSandbox { id, node_id, started_at } = match found {
+		Some(sandbox) => sandbox,
 		None => match create_sandbox(state, runner).await {
-			Ok((id, node)) => (id, node, true),
+			Ok(sandbox) => sandbox,
 			Err(next) => {
 				tracing::info!(runner = name, ?next, "CI sandbox not created");
 				step(state, name, attempt, &next).await;
@@ -638,7 +660,7 @@ async fn ensure_sandbox(state: &AppState, runner: &CiRunnerRow) -> Option<String
 			},
 		},
 	};
-	let created = RunnerStep::Created { sandbox_id: id.clone(), node_id: node };
+	let created = RunnerStep::Created { sandbox_id: id.clone(), node_id, started_at };
 	if !step(state, name, attempt, &created).await {
 		// The claim was lost or the runner is gone. A newer claim may adopt
 		// this sandbox, so it is left to it (the orphan reaper kills it once no
@@ -658,7 +680,7 @@ async fn ensure_sandbox(state: &AppState, runner: &CiRunnerRow) -> Option<String
 		}
 		return None;
 	}
-	tracing::info!(runner = name, sandbox = %id, adopted = !fresh, "CI runner sandbox ready");
+	tracing::info!(runner = name, sandbox = %id, adopted, "CI runner sandbox ready");
 	Some(id)
 }
 

@@ -381,6 +381,7 @@ export interface CiJob {
   labels: string[];
   size: CiSize | null;
   from: string | null;
+  template: string | null;
   debug: boolean;
   state: CiJobState;
   conclusion: string | null;

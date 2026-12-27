@@ -261,6 +261,9 @@ pub struct CiJobRow {
 	/// Runners provisioned for the job so far (names `vmon-<job>-<n>`).
 	#[serde(default)]
 	pub provisions:      u32,
+	/// Runners of the job removed because no job ever reached them.
+	#[serde(default)]
+	pub idle_runners:    u32,
 	/// Runner GitHub reported running the job (vmon's or not).
 	#[serde(default)]
 	pub runner_name:     Option<String>,
@@ -269,6 +272,11 @@ pub struct CiJobRow {
 	#[serde(default)]
 	pub node_id:         Option<String>,
 	pub queued_at:       DateTime<Utc>,
+	/// Since when the job has had no sandbox: when it was recorded, or lost
+	/// its last one. Not `queued_at`, GitHub's creation time: a job held by a
+	/// deployment approval is days old when it may start.
+	#[serde(default)]
+	pub waiting_since:   Option<DateTime<Utc>>,
 	#[serde(default)]
 	pub started_at:      Option<DateTime<Utc>>,
 	#[serde(default)]
@@ -276,6 +284,16 @@ pub struct CiJobRow {
 	#[serde(default)]
 	pub held_until:      Option<DateTime<Utc>>,
 	pub updated_at:      DateTime<Utc>,
+}
+
+impl CiJobRow {
+	/// Whether the job has waited `limit` for a sandbox (`false` once it has
+	/// one or no longer waits).
+	pub fn wait_expired(&self, limit: Duration, now: DateTime<Utc>) -> bool {
+		self.state.awaits_runner()
+			&& self.sandbox_id.is_none()
+			&& self.waiting_since.unwrap_or(self.queued_at) + limit <= now
+	}
 }
 
 /// Runner states.
@@ -383,8 +401,8 @@ pub struct CiRunnerRow {
 	/// GitHub's runner id once registered.
 	#[serde(default)]
 	pub runner_id:       Option<u64>,
-	/// When the record was made; reset once the sandbox exists, from when the
-	/// runtime limit counts.
+	/// When the record was made; once the sandbox exists, when that started
+	/// (the runtime limit counts from it).
 	pub created_at:      DateTime<Utc>,
 	#[serde(default)]
 	pub idle_since:      Option<DateTime<Utc>>,
@@ -457,8 +475,8 @@ pub enum Decision {
 /// One step of a runner ([`Store::step_ci_runner`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunnerStep {
-	/// The sandbox exists.
-	Created { sandbox_id: String, node_id: String },
+	/// The sandbox exists, running since `started_at`.
+	Created { sandbox_id: String, node_id: String, started_at: DateTime<Utc> },
 	/// GitHub registered the JIT runner.
 	Registered { runner_id: u64 },
 	/// The runner process runs.
@@ -518,8 +536,12 @@ pub fn runner_name(job_id: u64, n: u32) -> String {
 }
 
 /// Stages `job` (TTL once finished, active index otherwise) and its history
-/// record when its state or reason changed.
-fn stage_job(tx: &mut Tx<'_>, before: Option<&CiJobRow>, job: &CiJobRow) {
+/// record when its state or reason changed. A job that lost its sandbox waits
+/// anew.
+fn stage_job(tx: &mut Tx<'_>, before: Option<&CiJobRow>, job: &mut CiJobRow) {
+	if job.sandbox_id.is_none() && before.is_some_and(|before| before.sandbox_id.is_some()) {
+		job.waiting_since = Some(now());
+	}
 	if job.state.is_finished() {
 		tx.put_ttl(job_key(job.job_id), job, JOB_RETENTION);
 		tx.delete(active_key(job.job_id));
@@ -562,6 +584,14 @@ fn follow(job: &mut CiJobRow, runner: &CiRunnerRow) {
 		_ => JobState::Starting,
 	};
 	job.reason.clone_from(&runner.reason);
+}
+
+/// Provisioning gave up on `runner`: tear it down.
+fn abandon(runner: &mut CiRunnerRow, reason: &str) {
+	runner.for_job = None;
+	runner.state = RunnerState::Stopping;
+	runner.stop = Some(StopReason::Failed);
+	runner.reason = Some(reason.to_owned());
 }
 
 /// A runner nobody waits for any more: tear it down (a busy GitHub runner
@@ -1022,11 +1052,11 @@ impl Store {
 					t.job.node_id = None;
 				}
 			}
-			stage_job(&mut tx, before.as_ref(), &t.job);
+			stage_job(&mut tx, before.as_ref(), &mut t.job);
 			for runner in [&t.ran_on, &t.own].into_iter().flatten() {
 				tx.put(runner_key(&runner.name), runner);
 			}
-			if let Some(orphan) = &t.orphan {
+			if let Some(orphan) = &mut t.orphan {
 				stage_job(&mut tx, t.orphan_0.as_ref(), orphan);
 			}
 			if tx.commit().await? {
@@ -1103,9 +1133,40 @@ impl Store {
 					tx.put(runner_key(&name), &runner);
 				},
 			}
-			stage_job(&mut tx, Some(&before), &job);
+			stage_job(&mut tx, Some(&before), &mut job);
 			if tx.commit().await? {
 				return Ok(Some(job));
+			}
+		}
+	}
+
+	/// Fails a job that has waited `limit` for a sandbox and gives up its
+	/// runner. `false`: it got a sandbox meanwhile, or no longer waits.
+	pub async fn expire_ci_job(&self, job_id: u64, limit: Duration, reason: &str) -> Result<bool> {
+		let mut tx = self.tx().await?;
+		loop {
+			let now = now();
+			let Some(before) = tx
+				.get::<CiJobRow>(&job_key(job_id))
+				.await?
+				.filter(|job| job.wait_expired(limit, now))
+			else {
+				return Ok(false);
+			};
+			if let Some(name) = &before.runner
+				&& let Some(mut runner) = tx.get::<CiRunnerRow>(&runner_key(name)).await?
+			{
+				abandon(&mut runner, reason);
+				runner.updated_at = now;
+				tx.put(runner_key(name), &runner);
+			}
+			let mut job = before.clone();
+			job.state = JobState::Failed;
+			job.reason = Some(reason.to_owned());
+			job.updated_at = now;
+			stage_job(&mut tx, Some(&before), &mut job);
+			if tx.commit().await? {
+				return Ok(true);
 			}
 		}
 	}
@@ -1123,7 +1184,7 @@ impl Store {
 			}
 			let mut job = before.clone();
 			job.cache_scope = Some(scope.clone());
-			stage_job(&mut tx, Some(&before), &job);
+			stage_job(&mut tx, Some(&before), &mut job);
 			if tx.commit().await? {
 				return Ok(true);
 			}
@@ -1213,7 +1274,7 @@ impl Store {
 			runner.updated_at = now;
 			let mut removed = false;
 			match step {
-				RunnerStep::Created { sandbox_id, node_id } => {
+				RunnerStep::Created { sandbox_id, node_id, started_at } => {
 					if runner.state != RunnerState::Creating {
 						return Ok(None);
 					}
@@ -1221,7 +1282,7 @@ impl Store {
 					runner.sandbox_id = Some(sandbox_id.clone());
 					runner.node_id = Some(node_id.clone());
 					// Time spent waiting for capacity is not runtime.
-					runner.created_at = now;
+					runner.created_at = *started_at;
 					runner.reason = None;
 					runner.next_try_at = None;
 				},
@@ -1257,10 +1318,7 @@ impl Store {
 						job.reason = Some(reason.clone());
 						job.decided = true;
 					}
-					runner.for_job = None;
-					runner.state = RunnerState::Stopping;
-					runner.stop = Some(StopReason::Failed);
-					runner.reason = Some(reason.clone());
+					abandon(&mut runner, reason);
 				},
 				RunnerStep::Stop(stop) => {
 					// A stopping runner only moves from a surplus/idle stop to
@@ -1306,11 +1364,13 @@ impl Store {
 						} else if job.state.awaits_runner() && job.runner.as_deref() == Some(name) {
 							job.sandbox_id = None;
 							job.node_id = None;
+							let idle = runner.stop == Some(StopReason::Idle);
+							job.idle_runners += u32::from(idle);
 							// A template whose runner never connects would otherwise
 							// hold one of a Mac's few slots forever.
-							if runner.stop == Some(StopReason::Idle)
+							if idle
 								&& !runner.spec.size.guest_os().is_linux()
-								&& job.provisions >= MAX_IDLE_RUNNERS
+								&& job.idle_runners >= MAX_IDLE_RUNNERS
 							{
 								job.state = JobState::Failed;
 								job.reason = Some(

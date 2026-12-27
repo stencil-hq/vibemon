@@ -777,6 +777,13 @@ async fn macos_jobs_run_only_on_macos_templates() {
 	let labels = ["self-hosted", "macos", "arm64", "vmon-macos"];
 	deliver(&h, "workflow_job", &payload("queued", 32, &labels, None, true)).await;
 	eventually("the macOS runner started", || async { !h.fake.lock().processes.is_empty() }).await;
+	for (job_id, from, template) in [(31, json!("mac-tpl"), "mac-tpl"), (32, Value::Null, "mac-tpl")]
+	{
+		let path = format!("/admin/ci/jobs/{job_id}");
+		let headers = [("x-admin-token", ADMIN)];
+		let (_, job, _) = h.api.call_with_headers("GET", &path, &headers, None).await;
+		assert_eq!((&job["from"], &job["template"]), (&from, &json!(template)), "{job}");
+	}
 	{
 		let fake = h.fake.lock();
 		assert_eq!(fake.creates.len(), 1);
@@ -884,7 +891,8 @@ fn hours_ago(hours: i64) -> Value {
 }
 
 /// The 6 hours of a job start with its sandbox, not while it waits for a
-/// Mac's slot; a runner that never gets one fails its job after 24 hours.
+/// Mac's slot, nor when a later claim adopts it; a job that never gets one
+/// fails after 24 hours.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn waiting_for_a_slot_is_not_runtime() {
 	let (github_url, _github) = fake_github().await;
@@ -907,14 +915,32 @@ async fn waiting_for_a_slot_is_not_runtime() {
 	})
 	.await;
 	eventually("the runner started", || async { !h.fake.lock().processes.is_empty() }).await;
+	eventually("the runner idle", || async {
+		let runner = h.store.ci_runner("vmon-40-1").await.unwrap().unwrap();
+		runner.state == RunnerState::Idle
+	})
+	.await;
 	let runner = h.store.ci_runner("vmon-40-1").await.unwrap().unwrap();
-	assert!(runner.created_at > store::now() - chrono::Duration::hours(1), "the limit starts now");
+	let sandbox = runner.sandbox_id.unwrap();
+	let started_at = h.store.sandbox(&sandbox).await.unwrap().unwrap().started_at;
+	assert_eq!(runner.created_at, started_at);
+	// The leader failed between the create and recording it.
+	edit_record(&h, "db/ci_runner/vmon-40-1", |runner| {
+		runner["state"] = json!("creating");
+		runner["sandbox_id"] = Value::Null;
+		runner["created_at"] = hours_ago(7);
+	})
+	.await;
+	eventually("the sandbox adopted", || async { h.fake.lock().processes.len() == 2 }).await;
+	let runner = h.store.ci_runner("vmon-40-1").await.unwrap().unwrap();
+	assert_eq!((runner.sandbox_id, runner.created_at), (Some(sandbox), started_at));
 	assert_eq!(h.fake.lock().kills, [] as [String; 0]);
 
 	use_macos_slots(&h, 2).await;
 	deliver(&h, "workflow_job", &payload("queued", 41, &["vmon-macos"], None, true)).await;
 	eventually("the job waiting", || async { job_state(&h, 41).await == JobState::Waiting }).await;
-	edit_record(&h, "db/ci_runner/vmon-41-1", |runner| runner["created_at"] = hours_ago(25)).await;
+	edit_record(&h, &format!("db/ci_job/{:020}", 41), |job| job["waiting_since"] = hours_ago(25))
+		.await;
 	eventually("the job failed", || async { job_state(&h, 41).await == JobState::Failed }).await;
 	let job = h.store.ci_job(41).await.unwrap().unwrap();
 	assert_eq!(job.reason.as_deref(), Some("no capacity for the job within 24 hours"));

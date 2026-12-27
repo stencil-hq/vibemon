@@ -20,13 +20,13 @@ use vmon_node::ci_cache::{
 };
 
 use super::{
-	controller::RUNTIME_LIMIT,
+	controller::{RUNTIME_LIMIT, template_ref},
 	github::{self, Github},
 	labels::Size,
 };
 use crate::{
 	error::{ApiError, ApiResult},
-	state::AppState,
+	state::{AppState, DriverConfig},
 	store::{
 		self, Team,
 		ci::{
@@ -158,6 +158,8 @@ pub struct Job {
 	pub labels:       Vec<String>,
 	pub size:         Option<String>,
 	pub from:         Option<String>,
+	/// Template the runner boots: `from`, else the configured default.
+	pub template:     Option<String>,
 	pub debug:        bool,
 	pub state:        String,
 	pub conclusion:   Option<String>,
@@ -188,8 +190,8 @@ fn run_ms(row: &CiJobRow) -> Option<i64> {
 	}
 }
 
-impl From<&CiJobRow> for Job {
-	fn from(row: &CiJobRow) -> Self {
+impl Job {
+	fn new(row: &CiJobRow, config: &DriverConfig) -> Self {
 		Self {
 			job_id:       row.job_id,
 			run_id:       row.run_id,
@@ -205,6 +207,10 @@ impl From<&CiJobRow> for Job {
 			labels:       row.labels.clone(),
 			size:         row.spec.as_ref().map(|spec| spec.size.label().to_owned()),
 			from:         row.spec.as_ref().and_then(|spec| spec.template.clone()),
+			template:     row
+				.spec
+				.as_ref()
+				.map(|spec| template_ref(config, spec).to_owned()),
 			debug:        row.spec.as_ref().is_some_and(|spec| spec.debug),
 			state:        row.state.as_str().to_owned(),
 			conclusion:   row.conclusion.clone(),
@@ -662,7 +668,11 @@ async fn overview(State(state): State<AppState>) -> ApiResult<Json<Overview>> {
 		accounts:      account_dtos,
 		problems:      problems(&state, app.as_ref(), &accounts).await?,
 		stats:         stats(&rows, since),
-		jobs:          rows.iter().take(20).map(Job::from).collect(),
+		jobs:          rows
+			.iter()
+			.take(20)
+			.map(|row| Job::new(row, &state.config))
+			.collect(),
 	}))
 }
 
@@ -730,8 +740,13 @@ async fn jobs(
 		rows.last().map(|job| job.job_id.to_string())
 	});
 	let next = next.flatten();
-	let page =
-		JobPage { jobs: rows.iter().map(Job::from).collect(), next_token: next.clone() };
+	let page = JobPage {
+		jobs:       rows
+			.iter()
+			.map(|row| Job::new(row, &state.config))
+			.collect(),
+		next_token: next.clone(),
+	};
 	let mut response = Json(page).into_response();
 	if let Some(next) = next
 		&& let Ok(value) = next.parse()
@@ -753,7 +768,7 @@ async fn job_row(state: &AppState, job_id: u64) -> ApiResult<CiJobRow> {
 
 async fn job(State(state): State<AppState>, Path(job_id): Path<u64>) -> ApiResult<Json<Job>> {
 	let row = job_row(&state, job_id).await?;
-	let mut job = Job::from(&row);
+	let mut job = Job::new(&row, &state.config);
 	job.events = Some(
 		state
 			.store
