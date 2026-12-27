@@ -1,13 +1,13 @@
 //! `vmon vmm --macos-guest …`: the process around one macOS guest.
 
 use std::{
-	fs,
+	fs, io,
 	path::{Path, PathBuf},
 	sync::{
 		Arc,
 		atomic::{AtomicBool, Ordering},
 	},
-	thread,
+	thread::{self, JoinHandle},
 	time::{Duration, Instant},
 };
 
@@ -19,12 +19,13 @@ use vmon_agent::proto::AGENT_VSOCK_PORT;
 
 use super::{
 	bridge::Bridge,
-	machine::{GuestStop, Machine, Share, Spec},
+	machine::{GuestStop, Machine, PermissionDenied, Share, Spec},
 	net,
 };
 use crate::{
 	config::{LogFormat, parse_log_format},
 	control::{self, ApiError, ControlCmd, ControlKind, ControlReply, ControlServer, RunState},
+	metrics,
 	result::{Result, err},
 	virtio::net::user::{SharedFilter, UserNet, filter::Policy},
 	vmm::{
@@ -192,10 +193,19 @@ fn serve(args: &Args, control: ControlServer, agent: &AgentSocket) -> Result<Vmm
 		shares:   &args.volumes,
 	})?);
 	if let Some(dir) = &args.restore {
-		machine.restore(&dir.join(STATE_FILE))?;
+		machine.restore(&dir.join(STATE_FILE)).map_err(|e| {
+			// The node reads the code from this process's last log line.
+			if e.is::<PermissionDenied>() {
+				err(format!("{}: {e}", PermissionDenied::CODE))
+			} else {
+				e
+			}
+		})?;
 		machine.resume()?;
+		metrics::record_restore_duration(started.elapsed());
 	} else {
 		machine.start()?;
+		metrics::record_boot_duration(started.elapsed());
 	}
 	info!(restored = args.restore.is_some(), elapsed = ?started.elapsed(), "macOS guest running");
 
@@ -210,33 +220,35 @@ fn serve(args: &Args, control: ControlServer, agent: &AgentSocket) -> Result<Vmm
 	};
 	let bridge = thread::Builder::new()
 		.name("vmon-agent-bridge".to_owned())
-		.spawn(move || {
-			if let Err(error) = bridge.run() {
-				warn!("agent bridge exited: {error}");
-			}
-		})
+		.spawn(move || bridge.run())
 		.map_err(|e| err(format!("spawning the agent bridge thread: {e}")))?;
 
 	let (tx, commands) = flume::unbounded();
 	control.start(tx, None);
 	let mut guest =
 		Guest { args, machine: Arc::clone(&machine), net, filter, paused: false, started, deadline };
-	let exit = guest.control_loop(&commands);
+	let exit = guest.control_loop(&commands, &[&bridge, &net_thread]);
 
 	stop.store(true, Ordering::Relaxed);
-	let bridge = bridge.join();
+	let ended = [("agent bridge", bridge.join()), ("guest network", net_thread.join())];
 	let stopped = machine.stop();
-	let network = net_thread.join();
-	if bridge.is_err() || network.is_err() {
-		return Err(err("a macOS guest thread panicked"));
+	for (what, ended) in ended {
+		ended
+			.map_err(|_| err(format!("the {what} panicked")))?
+			.map_err(|e| err(format!("the {what} failed: {e}")))?;
 	}
 	stopped.map(|()| exit)
 }
 
 impl Guest<'_> {
-	/// Serves control commands until the guest ends, someone ends it, or its
-	/// deadline passes.
-	fn control_loop(&mut self, commands: &Receiver<ControlCmd>) -> VmmExit {
+	/// Serves control commands until the guest ends, someone ends it, its
+	/// deadline passes, or it loses one of `workers`: a guest without its
+	/// network or agent channel must not look like a running one.
+	fn control_loop(
+		&mut self,
+		commands: &Receiver<ControlCmd>,
+		workers: &[&JoinHandle<io::Result<()>>],
+	) -> VmmExit {
 		loop {
 			let wait = self
 				.deadline
@@ -269,13 +281,17 @@ impl Guest<'_> {
 			{
 				return VmmExit::Timeout;
 			}
+			if workers.iter().any(|worker| worker.is_finished()) {
+				return VmmExit::Killed;
+			}
 		}
 	}
 
 	fn handle(&mut self, kind: ControlKind) -> ControlReply {
 		match kind {
 			ControlKind::Ping | ControlKind::Quit => Ok(json!({})),
-			ControlKind::Info | ControlKind::Metrics => Ok(self.info()),
+			ControlKind::Info => Ok(self.info()),
+			ControlKind::Metrics => Ok(self.metrics()),
 			ControlKind::Pause => {
 				if !self.paused {
 					self.machine.pause().map_err(internal)?;
@@ -298,7 +314,15 @@ impl Guest<'_> {
 				if !self.paused {
 					return Err(ApiError::not_paused("snapshot requires a paused VM"));
 				}
-				self.snapshot(&dir).map_err(internal)?;
+				let started = Instant::now();
+				self.snapshot(&dir).map_err(|e| {
+					if e.is::<PermissionDenied>() {
+						ApiError::new(PermissionDenied::CODE, e.to_string())
+					} else {
+						internal(e)
+					}
+				})?;
+				metrics::record_snapshot(started.elapsed());
 				Ok(json!({}))
 			},
 			ControlKind::DiskSnapshot { .. } => {
@@ -322,6 +346,24 @@ impl Guest<'_> {
 		}
 	}
 
+	/// Virtio devices of the guest, by the Linux VMM's names for them.
+	fn devices(&self) -> Vec<&'static str> {
+		let mut devices = vec!["block", "net", "vsock"];
+		devices.extend(self.args.volumes.iter().map(|_| "fs"));
+		devices
+	}
+
+	/// The process counters with the fields of [`Self::info`] on top. The
+	/// framework runs the vCPUs, so their counters stay zero.
+	fn metrics(&self) -> Value {
+		let mut metrics = metrics::snapshot_json();
+		if let (Value::Object(metrics), Value::Object(info)) = (&mut metrics, self.info()) {
+			metrics.extend(info);
+			metrics.insert("device_count".to_owned(), json!(self.devices().len()));
+		}
+		metrics
+	}
+
 	fn info(&self) -> Value {
 		let state = if self.paused {
 			RunState::Paused
@@ -332,14 +374,16 @@ impl Guest<'_> {
 			"cpus": self.args.cpus,
 			"mem_mib": self.args.mem,
 			"state": run_state_name(state),
-			"devices": [],
+			"devices": self.devices(),
 			"deadline_unix": self.deadline.map(deadline_to_unix),
 			"uptime_ms": self.started.elapsed().as_millis() as u64,
 		})
 	}
 
 	/// Saves the paused guest into `dir`, durably. The disk is not part of it:
-	/// the node keeps the guest's disk beside its snapshot.
+	/// the node keeps the guest's disk beside its snapshot. An older state in
+	/// `dir` is deleted first: the guest has written to its disk since, so
+	/// resuming that state would corrupt it.
 	fn snapshot(&self, dir: &Path) -> Result<()> {
 		fs::create_dir_all(dir)?;
 		let state = dir.join(STATE_FILE);
@@ -354,14 +398,8 @@ impl Guest<'_> {
 		let net_state = dir.join(NET_STATE_FILE);
 		fs::write(&net_state, self.net.save_state()?)?;
 		sync(&net_state)?;
-		// The framework encrypts the state with a key macOS only hands out to an
-		// unlocked session, and reports a refusal as a bare "permission denied".
 		let save = || -> Result<()> {
-			self.machine.save(&partial).map_err(|e| {
-				err(format!(
-					"{e}; saving needs this user logged in on the Mac with the screen unlocked"
-				))
-			})?;
+			self.machine.save(&partial)?;
 			sync(&partial)?;
 			fs::rename(&partial, &state)?;
 			Ok(())

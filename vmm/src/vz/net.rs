@@ -14,7 +14,7 @@ use std::{
 	thread::{self, JoinHandle},
 };
 
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::{
 	result::{Result, err},
@@ -56,8 +56,11 @@ fn set_buffer(socket: &UnixDatagram, option: libc::c_int, bytes: libc::c_int) ->
 }
 
 /// Starts moving frames; returns the guest's end of the wire and the thread,
-/// which ends once `stop` is set.
-pub fn start(user: Arc<UserNet>, stop: Arc<AtomicBool>) -> Result<(OwnedFd, JoinHandle<()>)> {
+/// which ends once `stop` is set, or early if the network failed for good.
+pub fn start(
+	user: Arc<UserNet>,
+	stop: Arc<AtomicBool>,
+) -> Result<(OwnedFd, JoinHandle<io::Result<()>>)> {
 	let (ours, guest) = UnixDatagram::pair()?;
 	for socket in [&ours, &guest] {
 		set_buffer(socket, libc::SO_SNDBUF, SEND_BUFFER)?;
@@ -66,11 +69,7 @@ pub fn start(user: Arc<UserNet>, stop: Arc<AtomicBool>) -> Result<(OwnedFd, Join
 	ours.set_nonblocking(true)?;
 	let thread = thread::Builder::new()
 		.name("vmon-vz-net".to_owned())
-		.spawn(move || {
-			if let Err(error) = pump(&user, &ours, &stop) {
-				warn!("guest network stopped: {error}");
-			}
-		})
+		.spawn(move || pump(&user, &ours, &stop))
 		.map_err(|e| err(format!("spawning the guest network thread: {e}")))?;
 	Ok((guest.into(), thread))
 }

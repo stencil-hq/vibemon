@@ -487,7 +487,7 @@ async fn macos_template_and_sandbox_lifecycle() {
 			}
 		},
 		Err(error) => {
-			assert!(error.to_string().contains("screen unlocked"), "pause failed: {error}");
+			assert!(error.to_string().contains("macos_permission_denied"), "pause failed: {error}");
 			eprintln!("SKIPPED the memory pause: this Mac's screen is locked");
 			let vm = manager.live_vm(&id).unwrap();
 			assert_eq!(sh(&vm, "true").await.0, 0, "a refused pause must leave the guest running");

@@ -2,15 +2,17 @@
 //! guest agent's stream.
 //!
 //! Same rules as the Linux VMM's bridge: clients are accepted only after the
-//! agent's `SYNC` marker, guest output without a client is discarded, and a
-//! client that leaves does not disturb the guest side. Unlike a virtio-console
-//! port the guest stream can end (agent restart, restore), so it is redialed.
+//! agent's `SYNC` marker, and guest output without a client is discarded.
+//! Unlike a virtio-console port the guest stream can end (agent restart,
+//! restore) and is redialed. Every client gets a stream of its own: one that
+//! left in the middle of a frame would otherwise have the next one's first
+//! bytes read as the rest of it. The agent's sessions outlive the stream.
 
 use std::{
 	fs::File,
 	io::{self, Read, Write},
 	os::{
-		fd::{AsRawFd, OwnedFd},
+		fd::{AsRawFd, OwnedFd, RawFd},
 		unix::net::{UnixListener, UnixStream},
 	},
 	sync::{
@@ -98,6 +100,25 @@ fn set_nonblocking(fd: &OwnedFd) -> io::Result<()> {
 	}
 }
 
+/// An entry for [`poll`]; without `events` the descriptor is left out, because
+/// a hang-up nobody handles yet would end every wait at once.
+const fn interest(fd: RawFd, events: libc::c_short) -> libc::pollfd {
+	libc::pollfd { fd: if events == 0 { -1 } else { fd }, events, revents: 0 }
+}
+
+/// Waits up to [`POLL_MS`]; whether any entry is ready.
+fn poll(fds: &mut [libc::pollfd]) -> io::Result<bool> {
+	// SAFETY: `fds` is an initialized slice that outlives the call.
+	let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, POLL_MS) };
+	if ready < 0 {
+		let error = io::Error::last_os_error();
+		if error.kind() != io::ErrorKind::Interrupted {
+			return Err(error);
+		}
+	}
+	Ok(ready > 0)
+}
+
 /// The relay between `agent.sock` and the guest agent.
 pub struct Bridge<D> {
 	pub listener:   UnixListener,
@@ -123,15 +144,25 @@ impl<D: FnMut() -> Option<OwnedFd>> Bridge<D> {
 		Ok(())
 	}
 
-	/// Relays over one guest stream until it ends or `stop` is set.
+	/// Relays one client over one guest stream until either ends or `stop` is
+	/// set. What the side that ended sent before is still delivered.
 	fn serve(&self, guest: &mut File) -> io::Result<()> {
 		let mut scan = SyncScan::new(false);
 		let mut client: Option<UnixStream> = None;
+		let mut client_left = false;
 		let mut to_guest = Queue::default();
 		let mut to_client = Queue::default();
 		let mut chunk = vec![0u8; CHUNK];
 
 		while !self.stop.load(Ordering::Relaxed) {
+			if client_left {
+				// Makes room, too: an agent stuck on its output reads nothing.
+				to_client.clear();
+				if to_guest.is_empty() {
+					crate::metrics::record_agent_bridge_disconnect();
+					return Ok(());
+				}
+			}
 			let mut guest_events = 0;
 			if to_client.has_room() {
 				guest_events |= libc::POLLIN;
@@ -140,7 +171,10 @@ impl<D: FnMut() -> Option<OwnedFd>> Bridge<D> {
 				guest_events |= libc::POLLOUT;
 			}
 			let (host_fd, host_events) = client.as_ref().map_or_else(
-				|| (self.listener.as_raw_fd(), if scan.seen { libc::POLLIN } else { 0 }),
+				|| {
+					let accepts = scan.seen && !client_left;
+					(self.listener.as_raw_fd(), if accepts { libc::POLLIN } else { 0 })
+				},
 				|stream| {
 					let mut events = 0;
 					if to_guest.has_room() {
@@ -152,21 +186,8 @@ impl<D: FnMut() -> Option<OwnedFd>> Bridge<D> {
 					(stream.as_raw_fd(), events)
 				},
 			);
-			let mut fds = [
-				libc::pollfd { fd: guest.as_raw_fd(), events: guest_events, revents: 0 },
-				libc::pollfd { fd: host_fd, events: host_events, revents: 0 },
-			];
-			// SAFETY: `fds` is an array of two initialized entries that outlives
-			// the call.
-			let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, POLL_MS) };
-			if ready < 0 {
-				let error = io::Error::last_os_error();
-				if error.kind() == io::ErrorKind::Interrupted {
-					continue;
-				}
-				return Err(error);
-			}
-			if ready == 0 {
+			let mut fds = [interest(guest.as_raw_fd(), guest_events), interest(host_fd, host_events)];
+			if !poll(&mut fds)? {
 				continue;
 			}
 
@@ -186,9 +207,9 @@ impl<D: FnMut() -> Option<OwnedFd>> Bridge<D> {
 					};
 					if !alive {
 						client = None;
-						to_client.clear();
+						client_left = true;
 					}
-				} else if scan.seen {
+				} else {
 					match accept_agent_client(&self.listener, self.launch_uid) {
 						Ok(accepted) => client = accepted,
 						// Out of descriptors, say, which the guest's own connections can
@@ -204,7 +225,7 @@ impl<D: FnMut() -> Option<OwnedFd>> Bridge<D> {
 			if fds[0].revents & !libc::POLLOUT != 0 && to_client.has_room() {
 				match read_some(guest, &mut chunk) {
 					// The agent is gone: the host client ends with its stream.
-					Ok(Some(0)) | Err(_) => return Ok(()),
+					Ok(Some(0)) | Err(_) => break,
 					Ok(Some(n)) => {
 						scan.feed(&chunk[..n]);
 						if client.is_some() {
@@ -215,14 +236,25 @@ impl<D: FnMut() -> Option<OwnedFd>> Bridge<D> {
 				}
 			}
 
+			// A guest that takes nothing more may have output left to read: the
+			// end of its stream is what counts.
 			if to_guest.flush(guest).is_err() {
-				return Ok(());
+				to_guest.clear();
 			}
 			if let Some(stream) = &mut client
 				&& to_client.flush(stream).is_err()
 			{
 				client = None;
-				to_client.clear();
+				client_left = true;
+			}
+		}
+
+		if let Some(stream) = &mut client {
+			while !self.stop.load(Ordering::Relaxed)
+				&& to_client.flush(stream).is_ok()
+				&& !to_client.is_empty()
+			{
+				poll(&mut [interest(stream.as_raw_fd(), libc::POLLOUT)])?;
 			}
 		}
 		Ok(())
@@ -231,9 +263,7 @@ impl<D: FnMut() -> Option<OwnedFd>> Bridge<D> {
 
 #[cfg(test)]
 mod tests {
-	use std::{
-		os::fd::RawFd, path::PathBuf, sync::atomic::AtomicU32, thread::JoinHandle, time::Instant,
-	};
+	use std::{path::PathBuf, sync::atomic::AtomicU32, thread::JoinHandle, time::Instant};
 
 	use vmon_agent::proto::SYNC;
 
@@ -276,6 +306,15 @@ mod tests {
 			Self { sock, guests, stop, thread, listener: kept, listener_fd }
 		}
 
+		/// Waits until the bridge has dialed every guest stream handed out.
+		fn wait_until_dialed(&self) {
+			let deadline = Instant::now() + TIMEOUT;
+			while !self.guests.is_empty() {
+				assert!(Instant::now() < deadline, "the bridge stopped dialing");
+				thread::sleep(Duration::from_millis(5));
+			}
+		}
+
 		/// Puts `with` under the descriptor the bridge accepts on.
 		fn replace_listener(&self, with: &impl AsRawFd) {
 			// SAFETY: both descriptors are open; `dup2` replaces one atomically
@@ -288,6 +327,7 @@ mod tests {
 		fn guest(&self) -> UnixStream {
 			let (ours, theirs) = UnixStream::pair().unwrap();
 			ours.set_read_timeout(Some(TIMEOUT)).unwrap();
+			ours.set_write_timeout(Some(TIMEOUT)).unwrap();
 			self.guests.send(theirs.into()).unwrap();
 			ours
 		}
@@ -336,17 +376,30 @@ mod tests {
 	}
 
 	#[test]
-	fn next_client_is_served_on_the_same_guest_stream() {
+	fn next_client_gets_a_guest_stream_of_its_own() {
 		let rig = Rig::new();
 		let mut guest = rig.guest();
 		guest.write_all(&SYNC).unwrap();
 		let mut first = rig.client();
-		first.write_all(b"one").unwrap();
-		expect(&mut guest, b"one");
+		// Both ways are full when the client leaves: the agent reads only after
+		// its own output is out.
+		let cut_off = vec![7; MAX_QUEUED];
+		let agent = thread::spawn(move || {
+			guest.write_all(&vec![1; 4 * MAX_QUEUED]).unwrap();
+			let mut got = Vec::new();
+			guest.read_to_end(&mut got).unwrap();
+			got
+		});
+		first.write_all(&cut_off).unwrap();
+		thread::sleep(Duration::from_millis(300));
 		drop(first);
-
 		let mut second = rig.client();
 		second.write_all(b"two").unwrap();
+		let got = agent.join().unwrap();
+		assert!(got == cut_off, "the guest got {} bytes", got.len());
+
+		let mut guest = rig.guest();
+		guest.write_all(&SYNC).unwrap();
 		expect(&mut guest, b"two");
 		guest.write_all(b"for two").unwrap();
 		expect(&mut second, b"for two");
@@ -358,17 +411,18 @@ mod tests {
 		// Polls readable like a listener with a client, but `accept` fails on it.
 		let (broken, mut other) = UnixStream::pair().unwrap();
 		other.write_all(b"x").unwrap();
+		// Not before the bridge has set its listener up: on macOS a descriptor
+		// is invalid for a moment while `dup2` replaces it.
+		let mut first = rig.guest();
+		rig.wait_until_dialed();
 		rig.replace_listener(&broken);
-		rig.guest().write_all(&SYNC).unwrap();
+		first.write_all(&SYNC).unwrap();
+		drop(first);
 
 		// The next stream is dialed only once that one, which ended after its
 		// marker and so after a failed accept, is done with.
 		let mut guest = rig.guest();
-		let deadline = Instant::now() + TIMEOUT;
-		while !rig.guests.is_empty() {
-			assert!(Instant::now() < deadline, "the bridge stopped dialing");
-			thread::sleep(DIAL_RETRY);
-		}
+		rig.wait_until_dialed();
 		rig.replace_listener(&rig.listener);
 		guest.write_all(&SYNC).unwrap();
 		let mut client = rig.client();
@@ -392,6 +446,25 @@ mod tests {
 		client.write_all(b"two").unwrap();
 		guest.write_all(&SYNC).unwrap();
 		expect(&mut guest, b"two");
+	}
+
+	#[test]
+	fn a_slow_reader_gets_everything_a_lost_agent_sent() {
+		let rig = Rig::new();
+		let mut guest = rig.guest();
+		guest.write_all(&SYNC).unwrap();
+		let mut client = rig.client();
+		client.write_all(b"go").unwrap();
+		expect(&mut guest, b"go");
+
+		let sent = vec![7; MAX_QUEUED / 2];
+		guest.write_all(&sent).unwrap();
+		drop(guest);
+		// The bridge sees the end of the stream before the client reads.
+		thread::sleep(Duration::from_millis(300));
+		let mut got = Vec::new();
+		client.read_to_end(&mut got).unwrap();
+		assert!(got == sent, "the client got {} bytes", got.len());
 	}
 
 	#[test]

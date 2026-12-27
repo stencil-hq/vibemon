@@ -1439,7 +1439,12 @@ Apple's platform device model, which only the framework provides.
   created and saved before the first boot, so every guest gets its own.
 - **Agent channel**: the guest agent listens on vsock port 4904
   (`proto::AGENT_VSOCK_PORT`) and the VMM connects, again whenever the stream
-  ends. Host clients see the same single-client channel as on Linux.
+  ends. It ends the stream when its host client leaves, so every client starts
+  on a clean frame boundary; the agent's sessions outlive the stream. The agent
+  sends SYNC only once envd owns port 49983, on loopback too; otherwise it exits
+  and launchd restarts it. Host clients see the same single-client channel as on
+  Linux. A VMM whose network or agent bridge fails for good ends with reason
+  `killed`.
 - **Network**: the NIC is a datagram socket pair whose host end feeds
   `UserNet`, so the user-mode NAT and egress filter of §8.4 apply unchanged.
 - **Saved state**: `snapshot` writes `net.state`, then `state.vzvmsave` (its
@@ -1449,7 +1454,8 @@ Apple's platform device model, which only the framework provides.
 - **Host requirements**: the binary needs the
   `com.apple.security.virtualization` entitlement (`hvf.entitlements`). The
   user must be logged in on the Mac. Restoring saved memory also needs that
-  session's screen unlocked: macOS answers "permission denied" otherwise. Saving
+  session's screen unlocked: macOS answers "permission denied" otherwise, which
+  the VMM reports as `macos_permission_denied`. Saving
   may still succeed while it is locked, and the lock state cannot be read
   reliably (a sleeping display counts as locked even with the lock off), so the
   operator decides: only a node with `--macos-memory-pause` saves memory. Others

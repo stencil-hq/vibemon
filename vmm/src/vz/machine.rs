@@ -4,7 +4,7 @@
 //! [`Machine`] owns that queue and is the only code that touches the object.
 
 use std::{
-	fs,
+	fmt, fs,
 	os::fd::{FromRawFd, IntoRawFd, OwnedFd},
 	path::{Path, PathBuf},
 	time::Duration,
@@ -15,7 +15,7 @@ use dispatch2::{DispatchQueue, DispatchRetained};
 use flume::{Receiver, Sender};
 use objc2::{
 	AnyThread, DefinedClass, define_class, msg_send,
-	rc::Retained,
+	rc::{Retained, autoreleasepool},
 	runtime::{NSObject, NSObjectProtocol, ProtocolObject},
 };
 use objc2_foundation::{
@@ -24,7 +24,7 @@ use objc2_foundation::{
 };
 use objc2_virtualization::{
 	VZDiskImageCachingMode, VZDiskImageStorageDeviceAttachment, VZDiskImageSynchronizationMode,
-	VZFileHandleNetworkDeviceAttachment, VZMACAddress, VZMacAuxiliaryStorage,
+	VZErrorCode, VZFileHandleNetworkDeviceAttachment, VZMACAddress, VZMacAuxiliaryStorage,
 	VZMacGraphicsDeviceConfiguration, VZMacGraphicsDisplayConfiguration, VZMacHardwareModel,
 	VZMacKeyboardConfiguration, VZMacMachineIdentifier, VZMacOSBootLoader,
 	VZMacPlatformConfiguration, VZMacTrackpadConfiguration, VZSharedDirectory,
@@ -35,7 +35,7 @@ use objc2_virtualization::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::result::{Result, err};
+use crate::result::{Error, Result, err};
 
 /// Longest wait for the framework to answer one vsock connect.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -90,6 +90,40 @@ fn describe(error: &NSError) -> String {
 		text.push_str(&reason.to_string());
 	}
 	format!("{text} ({} {})", error.domain(), error.code())
+}
+
+/// macOS would not save or restore a guest's memory: it hands out the key only
+/// to a logged-in session, and to restore only while its screen is unlocked.
+#[derive(Debug)]
+pub struct PermissionDenied(String);
+
+impl PermissionDenied {
+	/// Stable code for the node, which reads it from a control reply (save) or
+	/// the VMM log (restore).
+	pub const CODE: &str = "macos_permission_denied";
+}
+
+impl fmt::Display for PermissionDenied {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(f, "{}; this user must be logged in on the Mac with the screen unlocked", self.0)
+	}
+}
+
+impl std::error::Error for PermissionDenied {}
+
+/// The error of a failed operation, `what`.
+fn failure(what: &str, error: &NSError) -> Error {
+	let reason = describe(error);
+	let text = format!("{what} the macOS guest failed: {reason}");
+	// The framework has no code for the refusal, only this phrase. An
+	// unwritable file is the system's "Permission denied".
+	if matches!(VZErrorCode(error.code()), VZErrorCode::Save | VZErrorCode::Restore)
+		&& reason.contains("permission denied")
+	{
+		PermissionDenied(text).into()
+	} else {
+		err(text)
+	}
 }
 
 fn file_url(path: &Path) -> Result<Retained<NSURL>> {
@@ -155,6 +189,15 @@ fn load_identity(
 	Ok((model, machine_id))
 }
 
+/// A device tag the framework takes; its initializer aborts on any other.
+fn share_tag(tag: &str) -> Result<Retained<NSString>> {
+	let name = NSString::from_str(tag);
+	// SAFETY: a class method that only looks at the string.
+	unsafe { VZVirtioFileSystemDeviceConfiguration::validateTag_error(&name) }
+		.map_err(|e| err(format!("share tag {tag:?}: {}", describe(&e))))?;
+	Ok(name)
+}
+
 fn configure(spec: Spec<'_>) -> Result<Retained<VZVirtualMachineConfiguration>> {
 	let (model, machine_id) = load_identity(spec.identity)?;
 	let disk = file_url(spec.disk)?;
@@ -164,7 +207,7 @@ fn configure(spec: Spec<'_>) -> Result<Retained<VZVirtualMachineConfiguration>> 
 	let shares = spec
 		.shares
 		.iter()
-		.map(|share| Ok((NSString::from_str(&share.tag), file_url(&share.dir)?, share.read_only)))
+		.map(|share| Ok((share_tag(&share.tag)?, file_url(&share.dir)?, share.read_only)))
 		.collect::<Result<Vec<_>>>()?;
 
 	// SAFETY: configuration objects are plain values owned by this thread until
@@ -315,6 +358,15 @@ impl<T> Confined<T> {
 	}
 }
 
+/// Runs `work` on `queue` and returns its result.
+fn run_on<R: Send>(queue: &DispatchQueue, work: impl FnOnce() -> R + Send) -> R {
+	let mut result = None;
+	// A synchronous block runs on the calling thread. Those here live as long as
+	// the guest and have no pool, so that nothing autoreleased would be freed.
+	queue.exec_sync(|| result = Some(autoreleasepool(|_| work())));
+	result.expect("exec_sync returns after the work ran")
+}
+
 /// A configured macOS guest.
 pub struct Machine {
 	vm:       Confined<Retained<VZVirtualMachine>>,
@@ -351,30 +403,28 @@ impl Machine {
 	}
 
 	fn on_queue<R: Send>(&self, work: impl FnOnce(&VZVirtualMachine) -> R + Send) -> R {
-		let mut result = None;
 		let vm = &self.vm;
-		self.queue.exec_sync(|| result = Some(work(vm.get())));
-		result.expect("exec_sync returns after the work ran")
+		run_on(&self.queue, move || work(vm.get()))
 	}
 
 	/// Runs one asynchronous machine operation to its end.
 	fn finish(
 		&self,
-		what: &str,
+		what: &'static str,
 		begin: impl FnOnce(&VZVirtualMachine, &DynBlock<dyn Fn(*mut NSError)>) + Send,
 	) -> Result<()> {
 		let (tx, rx) = flume::bounded(1);
 		self.on_queue(move |vm| {
 			let done = RcBlock::new(move |error: *mut NSError| {
 				// SAFETY: the framework passes null or an error valid for the call.
-				let failure = unsafe { error.as_ref() }.map(describe);
-				let _ = tx.send(failure);
+				let failed = unsafe { error.as_ref() }.map(|error| failure(what, error));
+				let _ = tx.send(failed);
 			});
 			begin(vm, &done);
 		});
 		match rx.recv() {
 			Ok(None) => Ok(()),
-			Ok(Some(failure)) => Err(err(format!("{what} the macOS guest failed: {failure}"))),
+			Ok(Some(error)) => Err(error),
 			Err(_) => Err(err(format!("{what} the macOS guest was abandoned by the framework"))),
 		}
 	}
@@ -459,5 +509,62 @@ impl Machine {
 			unsafe { device.connectToPort_completionHandler(port, &done) };
 		});
 		rx.recv_timeout(DIAL_TIMEOUT).ok().flatten()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use objc2::rc::Weak;
+	use objc2_foundation::{NSDictionary, NSLocalizedFailureReasonErrorKey};
+
+	use super::*;
+
+	fn framework_error(code: VZErrorCode, reason: &str) -> Retained<NSError> {
+		let reason = NSString::from_str(reason);
+		// SAFETY: the key is a constant, and its value a string as documented.
+		unsafe {
+			let info =
+				NSDictionary::from_slices(&[NSLocalizedFailureReasonErrorKey], &[reason.as_ref()]);
+			NSError::initWithDomain_code_userInfo(
+				NSError::alloc(),
+				&NSString::from_str("VZErrorDomain"),
+				code.0,
+				Some(&info),
+			)
+		}
+	}
+
+	#[test]
+	fn only_macos_own_refusal_is_a_permission_problem() {
+		let refused =
+			|code, reason| failure("saving", &framework_error(code, reason)).is::<PermissionDenied>();
+		let denied = "The virtual machine failed to save with error “permission denied”.";
+		assert!(refused(VZErrorCode::Save, denied));
+		assert!(refused(VZErrorCode::Restore, denied));
+		assert!(!refused(
+			VZErrorCode::Save,
+			"The save file could not be created at URL file:///x. Creating the file failed with \
+			 error “Permission denied”."
+		));
+		assert!(!refused(VZErrorCode::Save, "The virtual machine failed to save."));
+	}
+
+	#[test]
+	fn a_tag_the_framework_would_abort_on_is_an_error() {
+		assert!(share_tag("").is_err());
+		assert!(share_tag(&"x".repeat(37)).is_err());
+		assert_eq!(share_tag("context").unwrap().to_string(), "context");
+	}
+
+	#[test]
+	fn work_on_the_queue_leaves_nothing_autoreleased() {
+		let queue = DispatchQueue::new("vmon.test", None);
+		let left = run_on(&queue, || {
+			let object = NSObject::new();
+			let left = Weak::from_retained(&object);
+			let _ = Retained::autorelease_ptr(object);
+			Confined(left)
+		});
+		assert!(left.get().load().is_none(), "the object outlived the call");
 	}
 }

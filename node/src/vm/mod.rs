@@ -50,6 +50,10 @@ const ADOPT_BUDGET: Duration = Duration::from_mins(10);
 #[error("macOS refused to restore the saved guest; the Mac's screen has to be unlocked")]
 pub struct RestoreRefused;
 
+/// VMM error code of a save or restore that macOS refused. A refused restore
+/// ends the VMM before it can reply, so the code is then in its log.
+const MACOS_PERMISSION_DENIED: &str = "macos_permission_denied";
+
 /// How the VM boots.
 #[derive(Clone, Debug)]
 pub enum Boot {
@@ -346,9 +350,7 @@ fn restore_refused(vmm_log: &Path, from: u64) -> bool {
 		file.seek(SeekFrom::Start(from))?;
 		file.read_to_string(&mut text)
 	});
-	read.is_ok()
-		&& text.contains("restoring the macOS guest failed")
-		&& text.contains("permission denied")
+	read.is_ok() && text.contains(MACOS_PERMISSION_DENIED)
 }
 
 /// The process serving the control socket at `api_sock`, which is that
@@ -910,12 +912,13 @@ mod tests {
 	fn a_refused_restore_is_read_from_this_launchs_log() {
 		let dir = tempfile::tempdir().unwrap();
 		let log = dir.path().join("console.vmm.log");
-		let refused = "vmon: error: restoring the macOS guest failed: The virtual machine failed to \
-		               restore with error \"permission denied\" (VZErrorDomain 12)\n";
+		let refused = "vmon: error: macos_permission_denied: restoring the macOS guest failed\n";
 		fs::write(&log, refused).unwrap();
 		assert!(restore_refused(&log, 0));
 		let earlier = refused.len() as u64;
-		fs::write(&log, format!("{refused}vmon: error: starting the macOS guest failed\n")).unwrap();
+		let other = "vmon: error: restoring the macOS guest failed: Creating the file failed with \
+		             error “Permission denied”. (VZErrorDomain 12)\n";
+		fs::write(&log, format!("{refused}{other}")).unwrap();
 		assert!(!restore_refused(&log, earlier));
 	}
 
