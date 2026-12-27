@@ -1,7 +1,7 @@
-//! envd HTTP server: listener + tokio runtime lifecycle ([`spawn`],
-//! [`run_standalone`]), request routing, access-token enforcement, CORS, and
-//! the Connect RPC dispatcher for `process.Process` and
-//! `filesystem.Filesystem` (unary, server-streaming, client-streaming).
+//! envd HTTP server: listener + tokio runtime lifecycle ([`spawn`]), request
+//! routing, access-token enforcement, CORS, and the Connect RPC dispatcher for
+//! `process.Process` and `filesystem.Filesystem` (unary, server-streaming,
+//! client-streaming).
 
 use std::{
 	future::Future,
@@ -162,23 +162,16 @@ pub fn spawn(config: EnvdConfig) -> std::io::Result<EnvdHandle> {
 		.enable_all()
 		.thread_name("envd")
 		.build()?;
+	let listener = {
+		let _entered = runtime.enter();
+		tokio::net::TcpListener::from_std(listener)?
+	};
 	let (tx, rx) = tokio::sync::oneshot::channel();
 	let thread = std::thread::Builder::new()
 		.name("envd".into())
 		.spawn(move || {
 			runtime.block_on(async move {
 				let state = build_state(&config);
-				let listener = match tokio::net::TcpListener::from_std(listener) {
-					Ok(l) => l,
-					Err(e) => {
-						crate::logging::emit(
-							crate::logging::Level::Error,
-							"envd: listener failed",
-							serde_json::json!({"error": e.to_string()}),
-						);
-						return;
-					},
-				};
 				crate::logging::emit(
 					crate::logging::Level::Info,
 					"envd: listening",
@@ -192,36 +185,6 @@ pub fn spawn(config: EnvdConfig) -> std::io::Result<EnvdHandle> {
 			runtime.shutdown_background();
 		})?;
 	Ok(EnvdHandle { addr, shutdown: Some(tx), thread: Some(thread) })
-}
-
-/// `vmon-agent envd [--port N]`: serve in the foreground until killed.
-pub fn run_standalone(args: &[String]) -> std::io::Result<()> {
-	// Like upstream envd, only PATH is inherited: HOME/USER/... are per request
-	// user.
-	let env = std::env::var("PATH")
-		.map(|p| vec![("PATH".to_owned(), p)])
-		.unwrap_or_default();
-	let mut config = EnvdConfig { env, ..EnvdConfig::default() };
-	let mut it = args.iter();
-	while let Some(arg) = it.next() {
-		let value = if let Some(v) = arg.strip_prefix("--port=") {
-			v.to_owned()
-		} else if arg == "--port" {
-			it.next().cloned().unwrap_or_default()
-		} else {
-			return Err(std::io::Error::new(
-				std::io::ErrorKind::InvalidInput,
-				format!("unknown envd argument {arg:?} (usage: vmon-agent envd [--port N])"),
-			));
-		};
-		config.port = value.parse().map_err(|_| {
-			std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("invalid port {value:?}"))
-		})?;
-	}
-	// The standalone server must reap orphans of the processes it spawns.
-	crate::os::adopt_orphans();
-	spawn(config)?.join();
-	Ok(())
 }
 
 async fn accept_loop(listener: tokio::net::TcpListener, state: Arc<EnvdState>) {
@@ -850,11 +813,19 @@ async fn server_stream(
 			let req: fspb::WatchDirRequest = call.codec.decode(message)?;
 			let user = call.user()?;
 			let path = call.resolve(&user, &req.path)?;
-			let watcher = blocking(move || {
-				watch::Watcher::new(&path, req.recursive, req.include_entry, req.allow_network_mounts)
+			within(call.deadline, async {
+				let watcher = blocking(move || {
+					watch::Watcher::new(
+						&path,
+						req.recursive,
+						req.include_entry,
+						req.allow_network_mounts,
+					)
+				})
+				.await?;
+				watch::stream(watcher, sink, keepalive).await
 			})
-			.await?;
-			within(call.deadline, watch::stream(watcher, sink, keepalive)).await
+			.await
 		},
 		_ => Err(RpcError::new(
 			Code::Unimplemented,
@@ -922,6 +893,34 @@ mod tests {
 		assert!(matches!(rpc_kind(Service::Filesystem, "GetWatcherEvents"), Some(Kind::Unary)));
 		assert!(rpc_kind(Service::Filesystem, "Start").is_none());
 		assert!(rpc_kind(Service::Process, "Stat").is_none());
+	}
+
+	#[test]
+	fn a_watch_that_waits_for_a_thread_still_meets_its_deadline() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.max_blocking_threads(1)
+			.build()
+			.unwrap();
+		let (release, held) = std::sync::mpsc::channel::<()>();
+		runtime.block_on(async {
+			tokio::task::spawn_blocking(move || held.recv());
+			let call = Call {
+				state:     build_state(&EnvdConfig::default()),
+				headers:   HeaderMap::new(),
+				codec:     Codec::Json,
+				deadline:  Some(Duration::from_millis(20)),
+				user_name: None,
+			};
+			let (tx, _body) = h::channel(1);
+			let sink = StreamSink::new(tx, call.codec);
+			let watch = server_stream(&call, "WatchDir", br#"{"path":"/"}"#, &sink);
+			let result = tokio::time::timeout(Duration::from_secs(5), watch)
+				.await
+				.expect("waited past the deadline");
+			assert_eq!(result.unwrap_err().code, Code::DeadlineExceeded);
+		});
+		drop(release);
 	}
 
 	#[test]

@@ -1,15 +1,24 @@
 //! CPU ticks and VM statistics from Mach, memory size from sysctl.
 
+use std::sync::LazyLock;
+
+/// The host port. Every `mach_host_self` adds a reference to the send right
+/// that nothing releases, so the process asks for it once.
+#[allow(deprecated, reason = "libc's mach bindings are stable; no mach2 dependency")]
+static HOST: LazyLock<libc::mach_port_t> = LazyLock::new(|| {
+	// SAFETY: mach_host_self has no preconditions.
+	unsafe { libc::mach_host_self() }
+});
+
 /// (busy, total) ticks (100 Hz) summed over all CPUs.
 pub fn cpu_ticks() -> Result<Option<(u64, u64)>, String> {
 	// SAFETY: plain data; zero is a valid value.
 	let mut load: libc::host_cpu_load_info = unsafe { std::mem::zeroed() };
 	let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
 	// SAFETY: `load` holds `count` integers, which the call may fill.
-	#[allow(deprecated, reason = "libc's mach bindings are stable; no mach2 dependency")]
 	let rc = unsafe {
 		libc::host_statistics(
-			libc::mach_host_self(),
+			*HOST,
 			libc::HOST_CPU_LOAD_INFO,
 			std::ptr::from_mut(&mut load).cast(),
 			&mut count,
@@ -33,10 +42,9 @@ pub fn memory() -> Result<(u64, u64, u64), String> {
 	let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
 	let mut count = libc::HOST_VM_INFO64_COUNT;
 	// SAFETY: `vm` holds `count` integers, which the call may fill.
-	#[allow(deprecated, reason = "libc's mach bindings are stable; no mach2 dependency")]
 	let rc = unsafe {
 		libc::host_statistics64(
-			libc::mach_host_self(),
+			*HOST,
 			libc::HOST_VM_INFO64,
 			std::ptr::from_mut(&mut vm).cast(),
 			&mut count,

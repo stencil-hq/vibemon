@@ -6,7 +6,7 @@ use std::{
 	io::{self, Write},
 	net::Shutdown,
 	os::unix::net::UnixStream,
-	sync::mpsc,
+	sync::{Arc, mpsc},
 	thread,
 	time::Duration,
 };
@@ -23,12 +23,12 @@ use crate::gc4::{Agent, lock};
 /// as a virtio-console port's is without a host, so writers never fail and
 /// their sessions keep running.
 #[derive(Default)]
-pub struct Port(Option<UnixStream>);
+pub struct Port(Option<Arc<UnixStream>>);
 
 impl Write for Port {
 	fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-		if let Some(stream) = &mut self.0 {
-			match stream.write(bytes) {
+		if let Some(stream) = &self.0 {
+			match (&**stream).write(bytes) {
 				Ok(written) if written > 0 => return Ok(written),
 				Err(err) if err.kind() == io::ErrorKind::Interrupted => return Err(err),
 				// The connection is gone; its reader ends and the next one starts.
@@ -43,18 +43,18 @@ impl Write for Port {
 	}
 }
 
-/// Serve the connections `accept` yields, for as long as the process lives.
+/// Serve the connections `incoming` yields, until it ends.
 pub fn serve(
 	agent: &Agent<Port>,
-	mut accept: impl FnMut() -> io::Result<UnixStream> + Send + 'static,
+	incoming: impl Iterator<Item = io::Result<UnixStream>> + Send + 'static,
 ) -> Result<(), String> {
 	let (tx, connections) = mpsc::channel();
 	// Accepting never waits for the serving side: a new connection is how a
 	// dead one is detected.
 	thread::spawn(move || {
-		let mut previous: Option<UnixStream> = None;
-		loop {
-			match accept() {
+		let mut previous: Option<Arc<UnixStream>> = None;
+		for accepted in incoming {
+			match accepted {
 				Ok(stream) => {
 					// The VMM holds one stream at a time, so the last one is dead
 					// even if it never ended here (a restored VM). Shutting it
@@ -62,7 +62,8 @@ pub fn serve(
 					if let Some(old) = previous.take() {
 						let _ = old.shutdown(Shutdown::Both);
 					}
-					previous = stream.try_clone().ok();
+					let stream = Arc::new(stream);
+					previous = Some(Arc::clone(&stream));
 					if tx.send(stream).is_err() {
 						return;
 					}
@@ -75,9 +76,13 @@ pub fn serve(
 		}
 	});
 	for stream in connections {
-		if let Err(err) = connection(agent, stream) {
+		if let Err(err) = connection(agent, &stream) {
 			logging::emit(Level::Warn, "host connection failed", json!({"error": err}));
 		}
+		// The accept thread still holds the stream, so dropping it here would
+		// leave the host waiting on a connection nobody serves. Not `Both`:
+		// macOS refuses that once the host has closed its half.
+		let _ = stream.shutdown(Shutdown::Write);
 		*lock(&agent.writer) = Port::default();
 		// Tunnel streams belong to the host side of the connection that ended.
 		agent.tunnels.abort_all();
@@ -85,20 +90,17 @@ pub fn serve(
 	Err("the listener stopped".to_owned())
 }
 
-fn connection(agent: &Agent<Port>, stream: UnixStream) -> Result<(), String> {
-	let reader = stream
-		.try_clone()
-		.map_err(|err| format!("clone the connection: {err}"))?;
+fn connection(agent: &Agent<Port>, stream: &Arc<UnixStream>) -> Result<(), String> {
 	{
 		// Installed and announced under one lock: the marker is the first thing
 		// on the new connection.
 		let mut port = lock(&agent.writer);
-		*port = Port(Some(stream));
+		*port = Port(Some(Arc::clone(stream)));
 		port
 			.write_all(&proto::SYNC)
 			.map_err(|err| format!("write ready marker: {err}"))?;
 	}
-	agent.serve(reader)
+	agent.serve(&**stream)
 }
 
 #[cfg(test)]
@@ -106,8 +108,7 @@ mod tests {
 	use std::{
 		io::{BufReader, Read},
 		os::unix::net::UnixListener,
-		path::Path,
-		sync::Arc,
+		path::{Path, PathBuf},
 	};
 
 	use serde_json::Value;
@@ -165,18 +166,23 @@ mod tests {
 		}
 	}
 
+	/// Serve the first `count` connections to a new socket.
+	fn listen(name: &str, count: usize) -> (PathBuf, thread::JoinHandle<Result<(), String>>) {
+		let path = std::env::temp_dir().join(format!("vmon-{name}-{}.sock", std::process::id()));
+		let _ = std::fs::remove_file(&path);
+		let listener = UnixListener::bind(&path).unwrap();
+		let incoming = (0..count).map(move |_| listener.accept().map(|(stream, _)| stream));
+		let server = thread::spawn(move || serve(&Agent::new(Port::default()), incoming));
+		(path, server)
+	}
+
 	fn exit_code(frame: &Frame) -> Value {
 		serde_json::from_slice::<Value>(&frame.payload).unwrap()["code"].clone()
 	}
 
 	#[test]
 	fn a_new_connection_takes_over_while_sessions_keep_running() {
-		let path = std::env::temp_dir().join(format!("vmon-listen-{}.sock", std::process::id()));
-		let _ = std::fs::remove_file(&path);
-		let listener = UnixListener::bind(&path).unwrap();
-		let agent = Arc::new(Agent::new(Port::default()));
-		thread::spawn(move || serve(&agent, move || listener.accept().map(|(stream, _)| stream)));
-
+		let (path, server) = listen("takeover", 2);
 		let mut first = Host::connect(&path);
 		first.request(1, json!({"op": "exec", "cmd": ["cat"]}));
 		first.send(proto::FRAME_STDIN, 1, b"before");
@@ -203,6 +209,24 @@ mod tests {
 		assert!(output.contains("got:hi"), "{output:?}");
 		assert_eq!(exit_code(&exit), 0);
 
+		drop(second);
+		server.join().unwrap().unwrap_err();
+		std::fs::remove_file(&path).unwrap();
+	}
+
+	#[test]
+	fn a_connection_no_longer_served_ends_for_the_host() {
+		let (path, server) = listen("ended", 2);
+
+		let mut host = Host::connect(&path);
+		host.writer.shutdown(Shutdown::Write).unwrap();
+		host
+			.reader
+			.read_to_end(&mut Vec::new())
+			.expect("the agent kept the connection open");
+
+		drop(Host::connect(&path));
+		server.join().unwrap().unwrap_err();
 		std::fs::remove_file(&path).unwrap();
 	}
 }

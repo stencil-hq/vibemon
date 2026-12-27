@@ -12,9 +12,6 @@ const NGROUPS_MAX: usize = 16;
 /// `initgroups(ngroups, gidset, gmuid)` in xnu's `syscalls.master`.
 const SYS_INITGROUPS: libc::c_int = 243;
 
-/// Orphans go to `launchd`, which reaps them.
-pub const fn adopt_orphans() {}
-
 /// Mark every descriptor above standard error close-on-exec.
 ///
 /// Darwin creates pipes, accepted sockets, and ptys without the flag and sets

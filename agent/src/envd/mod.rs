@@ -3,8 +3,8 @@
 //! Serves the Connect v1 `process.Process` / `filesystem.Filesystem` services
 //! and envd's REST surface (`/health`, `/metrics`, `/init`, `/envs`,
 //! `/files`, pause hooks) so the unmodified E2B SDKs can drive the sandbox.
-//! Started by the agent's init path via [`spawn`] and, for testing, as
-//! `vmon-agent envd [--port N]` via [`run_standalone`].
+//! Started by the agent through [`spawn`]; on Linux also alone, for testing, as
+//! `vmon-agent envd [--port N]`.
 
 /// envd version this server reports (`X-Envd-Version` on `/init`; the node
 /// records it as the sandbox's `envdVersion`).
@@ -67,4 +67,4 @@ mod users;
 mod watch;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use server::{EnvdConfig, EnvdHandle, run_standalone, spawn};
+pub use server::{EnvdConfig, EnvdHandle, spawn};

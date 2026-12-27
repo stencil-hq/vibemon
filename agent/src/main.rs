@@ -1,6 +1,6 @@
 //! `vmon-agent`: guest PID 1 on Linux, a root `LaunchDaemon` on macOS, and the
-//! `envd` service on both. Dispatch: `envd [--port N]` runs only the envd
-//! server; anything else serves GC4 to the host (plus envd).
+//! `envd` service on both. It serves GC4 to the host (plus envd); on Linux,
+//! `envd [--port N]` runs only the envd server.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod gc4;

@@ -217,6 +217,8 @@ async fn apply(
 	if let Some(ip) = req.hyperloop_ip.as_deref().filter(|ip| !ip.is_empty()) {
 		let _ = set_events_host(ip);
 	}
+	let sandbox_id = req.sandbox_id.filter(|s| !s.is_empty());
+	let template_id = req.template_id.filter(|s| !s.is_empty());
 	let mut d = state.defaults.write();
 	if let Some(env) = req.env_vars {
 		d.init_env = env;
@@ -229,13 +231,11 @@ async fn apply(
 	if let Some(workdir) = req.default_workdir.filter(|w| !w.is_empty()) {
 		d.workdir = Some(workdir);
 	}
-	if let Some(id) = req.sandbox_id.filter(|s| !s.is_empty()) {
-		write_run_file(".E2B_SANDBOX_ID", &id);
-		d.sandbox_id = Some(id);
+	if sandbox_id.is_some() {
+		d.sandbox_id.clone_from(&sandbox_id);
 	}
-	if let Some(id) = req.template_id.filter(|s| !s.is_empty()) {
-		write_run_file(".E2B_TEMPLATE_ID", &id);
-		d.template_id = Some(id);
+	if template_id.is_some() {
+		d.template_id.clone_from(&template_id);
 	}
 	if let Some(ip) = req.hyperloop_ip.filter(|ip| !ip.is_empty()) {
 		d.events_address = Some(format!("http://{ip}"));
@@ -244,6 +244,14 @@ async fn apply(
 		d.last_init_ns = host_ns;
 	}
 	drop(d);
+	// Without the lock, which every request takes: the guest can make these
+	// writes block (a FIFO at the path).
+	if let Some(id) = &sandbox_id {
+		write_run_file(".E2B_SANDBOX_ID", id);
+	}
+	if let Some(id) = &template_id {
+		write_run_file(".E2B_TEMPLATE_ID", id);
+	}
 	if let Some(target) = req.cpu_count.filter(|&n| n > 0) {
 		*state.cpu_target.lock() = (target, 0);
 		let st = state.clone();

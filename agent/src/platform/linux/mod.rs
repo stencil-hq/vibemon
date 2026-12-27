@@ -40,7 +40,7 @@ pub fn main() {
 	// SAFETY: `getpid` has no preconditions.
 	let pid1 = unsafe { libc::getpid() } == 1;
 	let result = if !pid1 && args.get(1).map(String::as_str) == Some("envd") {
-		envd::run_standalone(&args[2..]).map_err(|err| format!("envd: {err}"))
+		run_envd(&args[2..]).map_err(|err| format!("envd: {err}"))
 	} else {
 		run(pid1)
 	};
@@ -77,6 +77,34 @@ fn run(pid1: bool) -> Result<(), String> {
 		Some("run") => run_one_shot(&cmdline),
 		_ => serve(pid1),
 	}
+}
+
+/// `vmon-agent envd [--port N]`: serve envd alone, in the foreground until
+/// killed.
+fn run_envd(args: &[String]) -> Result<(), String> {
+	// Like upstream envd, only PATH is inherited: HOME/USER/... are per request
+	// user.
+	let env = std::env::var("PATH")
+		.map(|path| vec![("PATH".to_owned(), path)])
+		.unwrap_or_default();
+	let mut config = envd::EnvdConfig { env, ..envd::EnvdConfig::default() };
+	let mut args = args.iter();
+	while let Some(arg) = args.next() {
+		let value = if let Some(value) = arg.strip_prefix("--port=") {
+			value
+		} else if arg == "--port" {
+			args.next().map_or("", String::as_str)
+		} else {
+			return Err(format!("unknown envd argument {arg:?} (usage: vmon-agent envd [--port N])"));
+		};
+		config.port = value
+			.parse()
+			.map_err(|_| format!("invalid port {value:?}"))?;
+	}
+	// Nothing else reaps the orphans of the processes envd spawns.
+	os::adopt_orphans();
+	envd::spawn(config).map_err(|err| err.to_string())?.join();
+	Ok(())
 }
 
 fn enable_swap() {
@@ -189,6 +217,12 @@ pub fn random_uuid() -> Option<String> {
 	fs::read_to_string("/proc/sys/kernel/random/uuid")
 		.ok()
 		.map(|value| value.trim().to_owned())
+}
+
+/// What a PTY session keeps of the `env` it was opened with: nothing, since
+/// [`session_context`] reads the shell's own from `/proc`.
+pub fn session_env(_env: Vec<(String, String)>) -> Vec<(String, String)> {
+	Vec::new()
 }
 
 /// Working directory and environment of the shell of PTY session `pid`.

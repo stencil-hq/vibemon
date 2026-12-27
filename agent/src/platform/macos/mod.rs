@@ -8,6 +8,7 @@ use std::{
 	ffi::{CStr, OsString},
 	io::{self, Write},
 	mem::size_of,
+	net::{Ipv4Addr, TcpListener},
 	os::{
 		fd::{AsRawFd, FromRawFd, OwnedFd},
 		unix::{ffi::OsStringExt, net::UnixStream},
@@ -32,13 +33,7 @@ use crate::{
 
 /// Run the agent; `launchd` restarts it after a failure.
 pub fn main() {
-	let args: Vec<String> = std::env::args().collect();
-	let result = if args.get(1).map(String::as_str) == Some("envd") {
-		envd::run_standalone(&args[2..]).map_err(|err| format!("envd: {err}"))
-	} else {
-		run()
-	};
-	if let Err(err) = result {
+	if let Err(err) = run() {
 		logging::emit(Level::Error, "agent exited", json!({"error": err}));
 		std::process::exit(1);
 	}
@@ -60,18 +55,22 @@ fn run() -> Result<(), String> {
 	let listener = vsock_listen(proto::AGENT_VSOCK_PORT)
 		.map_err(|err| format!("listen on vsock port {}: {err}", proto::AGENT_VSOCK_PORT))?;
 	// envd listens before the first connection is accepted, so the host may
-	// tunnel to 49983 as soon as it sees SYNC. A failed envd is logged, not
-	// fatal: GC4 stays usable for diagnosis.
-	let _envd = match envd::spawn(envd::EnvdConfig::default()) {
-		Ok(handle) => Some(handle),
-		Err(err) => {
-			logging::emit(Level::Error, "envd failed to start", json!({"error": err.to_string()}));
-			None
-		},
-	};
+	// tunnel to 49983 as soon as it sees SYNC. Without envd there is no SYNC:
+	// the host would hand its token to whatever has the port instead.
+	let _envd =
+		start_envd(envd::EnvdConfig::default()).map_err(|err| format!("start envd: {err}"))?;
 	let agent = Agent::new(Port::default());
 	logging::emit(Level::Info, "agent ready", json!({"version": env!("CARGO_PKG_VERSION")}));
-	listen::serve(&agent, move || vsock_accept(&listener))
+	listen::serve(&agent, std::iter::repeat_with(move || vsock_accept(&listener)))
+}
+
+/// Start envd, or fail if another process would get the host's tunnels.
+fn start_envd(config: envd::EnvdConfig) -> io::Result<envd::EnvdHandle> {
+	// std sets SO_REUSEADDR, with which macOS grants the wildcard address even
+	// while another process listens on 127.0.0.1 and takes every connection to
+	// it. So take 127.0.0.1 first; once envd listens, only root still could.
+	let _loopback = TcpListener::bind((Ipv4Addr::LOCALHOST, config.port))?;
+	envd::spawn(config)
 }
 
 fn set_cloexec(fd: &OwnedFd) -> io::Result<()> {
@@ -154,6 +153,12 @@ pub fn random_uuid() -> Option<String> {
 	b[8] = (b[8] & 0x3f) | 0x80;
 	let hex = format!("{:032x}", u128::from_be_bytes(b));
 	Some(format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]))
+}
+
+/// What a PTY session keeps of the `env` it was opened with, for
+/// [`session_context`].
+pub const fn session_env(env: Vec<(String, String)>) -> Vec<(String, String)> {
+	env
 }
 
 /// Working directory and environment of the shell of PTY session `pid`. The
@@ -297,5 +302,21 @@ impl<W: Write + Send + 'static> Agent<W> {
 			),
 			Err(err) => self.send_io_error(id, format!("mount {tag} -> {path}: {err}"), &err),
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn envd_does_not_share_its_port_with_a_loopback_listener() {
+		let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+		let port = other.local_addr().unwrap().port();
+		let config = envd::EnvdConfig { port, ..envd::EnvdConfig::default() };
+		let Err(err) = start_envd(config) else {
+			panic!("envd started behind another listener");
+		};
+		assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
 	}
 }

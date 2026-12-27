@@ -48,7 +48,7 @@ struct PtySessionState {
 	cols:       u16,
 	rows:       u16,
 	exec:       Option<String>,
-	/// The request's `env`, on top of the agent's own.
+	/// [`platform::session_env`] of the request's `env`.
 	env:        Vec<(String, String)>,
 	created_at: u64,
 	binding:    Option<proto::PtyBinding>,
@@ -343,7 +343,7 @@ impl<W: Write + Send + 'static> Agent<W> {
 			cols,
 			rows,
 			exec,
-			env,
+			env: platform::session_env(env),
 			created_at,
 			binding: Some(binding),
 			scrollback: proto::Scrollback::new(proto::PTY_SCROLLBACK_LIMIT),
