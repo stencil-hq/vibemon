@@ -97,5 +97,5 @@ Keep the lock on unless you need memory pauses. CI jobs never do. With the lock 
 | Docker, nested VMs | Not available in the guest |
 | Network rules | As for Linux sandboxes on a Mac node ([Networking](networking.md#macos-user-mode-nat)). Template builds reach the internet, but not private networks or the Mac itself |
 | Guest reboot | The sandbox keeps running, with its files, token and default user. Processes are gone, and the start command does not run again |
-| File watching | In a watch over more than 4,096 entries, writes to a file that stays open are reported only when it is closed |
+| File watching | In a watch over more than 4,096 entries, writes to a file that stays open are reported only when it is closed. All watches of a sandbox together cover at most 524,288 files and directories; a watch that needs more fails with an error |
 | Sandbox logs | Empty. The guest agent logs to `/var/log/vmon-agent.log` inside the guest |

@@ -120,7 +120,7 @@ node-local ones are proxied to the owning node. Point the SDK's
 | `SendInput` / `StreamInput` / `CloseStdin` | STDIN frames | Implemented. |
 | `SendSignal` | KILL frame | SIGTERM/SIGKILL by pid. |
 | `filesystem.Filesystem/Stat`, `ListDir(depth)`, `MakeDir`, `Move`, `Remove` | partial (no move/depth/owner) | Full `EntryInfo` (owner, group, permissions, symlink target, mtime). |
-| `WatchDir` (stream), `CreateWatcher`/`GetWatcherEvents`/`RemoveWatcher` | ❌ | inotify-backed watchers (recursive optional). |
+| `WatchDir` (stream), `CreateWatcher`/`GetWatcherEvents`/`RemoveWatcher` | ❌ | inotify-backed watchers, FSEvents on macOS (recursive optional). |
 | `GET /health`, `GET /envs`, `GET /metrics` | ❌ | Implemented. |
 | `POST /init` | ❌ | Env vars, access token, default user/workdir, clock set, sandbox/template IDs, volume mounts, CA bundle. |
 | `GET /files`, `POST /files`, `POST /files/compose` | `fs_read`/`fs_write` (buffered, no HTTP) | Streaming download (gzip), multipart + octet-stream upload, signatures, xattr metadata, compose. |

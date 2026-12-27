@@ -15,8 +15,12 @@ use std::{
 
 use core_foundation_sys::{
 	array::{CFArrayCreate, CFArrayRef, kCFTypeArrayCallBacks},
-	base::{CFAllocatorRef, CFIndex, CFRelease, kCFAllocatorDefault},
-	string::{CFStringCreateWithBytes, kCFStringEncodingUTF8},
+	base::{CFAllocatorRef, CFIndex, CFRange, CFRelease, kCFAllocatorDefault},
+	string::{
+		CFStringCreateMutableCopy, CFStringCreateWithBytes, CFStringFold, CFStringGetCharacters,
+		CFStringGetLength, CFStringNormalize, CFStringRef, kCFCompareCaseInsensitive,
+		kCFStringEncodingUTF8, kCFStringNormalizationFormD,
+	},
 };
 use parking_lot::Mutex;
 use tokio::{
@@ -51,6 +55,7 @@ const NETWORK_FS: [&[u8]; 7] =
 	[b"nfs", b"smbfs", b"afpfs", b"webdav", b"virtiofs", b"macfuse", b"osxfuse"];
 
 type Batch = Vec<(PathBuf, u32)>;
+type Events = Vec<(PathBuf, EventType)>;
 
 type StreamCallback = unsafe extern "C" fn(
 	stream: *const c_void,
@@ -150,6 +155,39 @@ unsafe extern "C" fn deliver(
 
 const unsafe extern "C" fn nothing(_context: *mut c_void) {}
 
+/// A new CF string the caller releases; null unless `bytes` is UTF-8.
+fn cf_string(bytes: &[u8]) -> CFStringRef {
+	// SAFETY: `bytes` is readable for its length; a failure returns null.
+	unsafe {
+		CFStringCreateWithBytes(
+			kCFAllocatorDefault,
+			bytes.as_ptr(),
+			bytes.len() as CFIndex,
+			kCFStringEncodingUTF8,
+			0,
+		)
+	}
+}
+
+/// `name` without case and Unicode form, which APFS ignores by default.
+pub fn fold(name: &str) -> Vec<u16> {
+	let original = cf_string(name.as_bytes());
+	// SAFETY: a `str` is UTF-8, so `original` is a string; the copy is changed
+	// and read only here, `units` has room for all of it, and both are released
+	// once.
+	unsafe {
+		let folded = CFStringCreateMutableCopy(kCFAllocatorDefault, 0, original);
+		CFRelease(original.cast());
+		CFStringNormalize(folded, kCFStringNormalizationFormD);
+		CFStringFold(folded, kCFCompareCaseInsensitive, std::ptr::null());
+		let length = CFStringGetLength(folded);
+		let mut units = vec![0; length as usize];
+		CFStringGetCharacters(folded, CFRange { location: 0, length }, units.as_mut_ptr());
+		CFRelease(folded.cast());
+		units
+	}
+}
+
 /// A started `FSEvents` stream on its own serial queue.
 struct Stream {
 	raw:      *mut c_void,
@@ -166,17 +204,7 @@ impl Stream {
 		// SAFETY: no preconditions.
 		let since = unsafe { FSEventsGetCurrentEventId() };
 		let delivery = Box::new(Delivery { batches, dropped: AtomicBool::new(false), since });
-		let bytes = root.as_os_str().as_bytes();
-		// SAFETY: `bytes` is readable for its length; a failure returns null.
-		let path = unsafe {
-			CFStringCreateWithBytes(
-				kCFAllocatorDefault,
-				bytes.as_ptr(),
-				bytes.len() as CFIndex,
-				kCFStringEncodingUTF8,
-				0,
-			)
-		};
+		let path = cf_string(root.as_os_str().as_bytes());
 		if path.is_null() {
 			return Err(io::Error::new(io::ErrorKind::InvalidInput, "path is not UTF-8"));
 		}
@@ -254,7 +282,7 @@ pub struct Backend {
 	poll:      Interval,
 	/// The comparison running on the blocking pool. Kept here, so a caller that
 	/// stops waiting loses none of its events.
-	comparing: Option<JoinHandle<Vec<(PathBuf, EventType)>>>,
+	comparing: Option<JoinHandle<io::Result<Events>>>,
 }
 
 impl Backend {
@@ -280,7 +308,7 @@ impl Backend {
 	}
 
 	/// Wait for one batch of notifications (which may amount to no change).
-	pub async fn next_changes(&mut self) -> io::Result<Vec<(PathBuf, EventType)>> {
+	pub async fn next_changes(&mut self) -> io::Result<Events> {
 		if self.comparing.is_none() {
 			self.comparing = tokio::select! {
 				batch = self.batches.recv() => {
@@ -289,7 +317,7 @@ impl Backend {
 				},
 				_ = self.poll.tick() => {
 					let snapshot = self.snapshot.clone();
-					Some(tokio::task::spawn_blocking(move || snapshot.lock().written()))
+					Some(tokio::task::spawn_blocking(move || Ok(snapshot.lock().written())))
 				},
 			};
 		}
@@ -298,11 +326,11 @@ impl Backend {
 		};
 		let events = comparing.await;
 		self.comparing = None;
-		events.map_err(io::Error::other)
+		events.map_err(io::Error::other)?
 	}
 
 	/// Start comparing what `batch` names with the snapshot.
-	fn compare(&mut self, mut batch: Batch) -> JoinHandle<Vec<(PathBuf, EventType)>> {
+	fn compare(&mut self, mut batch: Batch) -> JoinHandle<io::Result<Events>> {
 		let mut lost = self.stream.delivery.dropped.swap(false, Ordering::Acquire);
 		if lost || batch.iter().any(|&(_, flags)| flags & LOST_EVENTS != 0) {
 			// One rescan answers for every batch already waiting.
@@ -324,11 +352,11 @@ impl Backend {
 		let snapshot = self.snapshot.clone();
 		tokio::task::spawn_blocking(move || {
 			let mut snapshot = snapshot.lock();
-			let mut events = snapshot.apply(&changes);
+			let mut events = snapshot.apply(&changes)?;
 			if lost {
-				events.extend(snapshot.rescan());
+				events.extend(snapshot.rescan()?);
 			}
-			events
+			Ok(events)
 		})
 	}
 }
@@ -355,4 +383,29 @@ pub fn is_network_mount(path: &Path) -> bool {
 	// SAFETY: the kernel NUL-terminates the type name within its array.
 	let kind = unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) };
 	st.f_flags & libc::MNT_LOCAL as u32 == 0 || NETWORK_FS.contains(&kind.to_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::fold;
+
+	#[test]
+	fn names_fold_as_apfs_compares_them() {
+		for (a, b) in [
+			("é", "e\u{301}"),
+			("É", "e\u{301}"),
+			("ß", "SS"),
+			("Σ", "ς"),
+			("İ", "i\u{307}"),
+			("ﬁ", "FI"),
+			("Ω", "\u{2126}"),
+			("ᾳ", "αι"),
+		] {
+			assert_eq!(fold(a), fold(b), "{a} {b}");
+		}
+		for (a, b) in [("日", "本"), ("é", "è"), ("é", "e"), ("ı", "I"), ("ア", "あ"), ("Ａ", "A")]
+		{
+			assert_ne!(fold(a), fold(b), "{a} {b}");
+		}
+	}
 }

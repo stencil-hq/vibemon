@@ -10,14 +10,17 @@
 //! only when its directory lists it in that spelling.
 
 use std::{
-	collections::{BTreeMap, HashMap, HashSet},
-	ffi::{OsStr, OsString},
+	collections::{BTreeMap, HashMap, HashSet, btree_map::Entry},
+	ffi::OsString,
 	io,
 	os::unix::fs::MetadataExt,
 	path::{Path, PathBuf},
+	sync::atomic::{AtomicUsize, Ordering},
 };
 
 use super::EventType;
+#[cfg(target_os = "macos")]
+use super::os::fold;
 
 // `kFSEventStreamEventFlagItem*` from `FSEvents.h`.
 pub const ITEM_CREATED: u32 = 0x0100;
@@ -26,9 +29,19 @@ pub const ITEM_RENAMED: u32 = 0x0800;
 pub const ITEM_MODIFIED: u32 = 0x1000;
 /// Made by `clonefile`, which reports a directory but nothing below it.
 pub const ITEM_CLONED: u32 = 0x0040_0000;
+/// `Item{InodeMeta,FinderInfo,ChangeOwner}`; `chmod` sets the last. Without
+/// `XattrMod`, which macOS also sets when a file is only truncated.
+const ITEM_ATTRIBUTES: u32 = 0x0400 | 0x2000 | 0x4000;
 
 /// The largest snapshot [`Snapshot::written`] looks through.
 const POLLED_PATHS: usize = 4096;
+
+/// The most entries all snapshots of this process hold together, some 190 MB.
+/// As with inotify's `max_user_watches`, a watch that needs more fails.
+const MAX_ENTRIES: usize = 1 << 19;
+
+/// How many of [`MAX_ENTRIES`] are free.
+static FREE_ENTRIES: AtomicUsize = AtomicUsize::new(MAX_ENTRIES);
 
 /// What `lstat` said about one path.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,6 +55,11 @@ struct Item {
 	size:    u64,
 	mtime:   (i64, i64),
 	ctime:   (i64, i64),
+	/// Recorded because its directory was moved or cloned in, with neither its
+	/// creation nor a write reported since. A notification may still come for a
+	/// change this already includes, so its flags count even where nothing
+	/// differs.
+	unseen:  bool,
 }
 
 impl Item {
@@ -55,7 +73,56 @@ impl Item {
 			size:    meta.size(),
 			mtime:   (meta.mtime(), meta.mtime_nsec()),
 			ctime:   (meta.ctime(), meta.ctime_nsec()),
+			unseen:  false,
 		})
+	}
+}
+
+fn too_many_entries() -> io::Error {
+	io::Error::other(format!("too many files watched (limit {MAX_ENTRIES} over all watchers)"))
+}
+
+/// Recorded entries by path, counted against a limit shared between snapshots.
+struct Items {
+	map:  BTreeMap<PathBuf, Item>,
+	free: &'static AtomicUsize,
+}
+
+impl Items {
+	fn insert(&mut self, rel: PathBuf, item: Item) -> io::Result<()> {
+		match self.map.entry(rel) {
+			Entry::Occupied(mut known) => {
+				known.insert(item);
+			},
+			Entry::Vacant(new) => {
+				self
+					.free
+					.try_update(Ordering::Relaxed, Ordering::Relaxed, |free| free.checked_sub(1))
+					.map_err(|_| too_many_entries())?;
+				new.insert(item);
+			},
+		}
+		Ok(())
+	}
+
+	/// Drop `rel` and everything below it.
+	fn forget(&mut self, rel: &Path) {
+		let below: Vec<PathBuf> = self
+			.map
+			.range(rel.to_owned()..)
+			.take_while(|(path, _)| path.starts_with(rel))
+			.map(|(path, _)| path.clone())
+			.collect();
+		for path in &below {
+			self.map.remove(path);
+		}
+		self.free.fetch_add(below.len(), Ordering::Relaxed);
+	}
+}
+
+impl Drop for Items {
+	fn drop(&mut self) {
+		self.free.fetch_add(self.map.len(), Ordering::Relaxed);
 	}
 }
 
@@ -65,18 +132,26 @@ pub type Events = Vec<(PathBuf, EventType)>;
 type Ids = HashSet<(u64, u64)>;
 
 /// What every spelling of a path shares on a volume that ignores case and
-/// Unicode form: its directory and, for an ASCII name, the name in lower case.
-/// Names beyond ASCII are all taken to be spellings of one another.
-type Spelling<'a> = (Option<&'a Path>, Option<Vec<u8>>);
+/// Unicode form: its directory and the folded name.
+type Spelling<'a> = (Option<&'a Path>, Vec<u16>);
 
 fn spelling(rel: &Path) -> Spelling<'_> {
-	let name = rel.file_name().map(OsStr::as_encoded_bytes);
-	(
-		rel.parent(),
-		name
-			.filter(|name| name.is_ascii())
-			.map(<[u8]>::to_ascii_lowercase),
-	)
+	let name = rel.file_name().unwrap_or_default();
+	let folded = match name.to_str() {
+		Some(name) if !name.is_ascii() => fold(name),
+		_ => name
+			.as_encoded_bytes()
+			.iter()
+			.map(|byte| byte.to_ascii_lowercase().into())
+			.collect(),
+	};
+	(rel.parent(), folded)
+}
+
+/// Linux only runs the tests, on volumes where every spelling is its own name.
+#[cfg(not(target_os = "macos"))]
+fn fold(name: &str) -> Vec<u16> {
+	name.encode_utf16().collect()
 }
 
 /// One [`Snapshot::apply`]: what it was told of and what it looked up.
@@ -160,21 +235,29 @@ const fn gone(flags: u32) -> EventType {
 pub struct Snapshot {
 	root:      PathBuf,
 	recursive: bool,
-	items:     BTreeMap<PathBuf, Item>,
+	items:     Items,
+	/// Directories moved or cloned in, and whether [`Snapshot::written`] has run
+	/// since; the second time drops them. What was removed from one before its
+	/// contents were recorded is still to be reported.
+	arrived:   HashMap<PathBuf, bool>,
 }
 
 impl Snapshot {
 	/// Record `root`, which must be canonical.
 	pub fn take(root: &Path, recursive: bool) -> io::Result<Self> {
-		let mut snapshot = Self { root: root.to_owned(), recursive, items: BTreeMap::new() };
-		snapshot.items.insert(PathBuf::new(), Item::read(root)?);
-		scan(root, Path::new(""), recursive, &mut snapshot.items);
-		Ok(snapshot)
+		Self::take_within(&FREE_ENTRIES, root, recursive)
+	}
+
+	fn take_within(free: &'static AtomicUsize, root: &Path, recursive: bool) -> io::Result<Self> {
+		let mut items = Items { map: BTreeMap::new(), free };
+		items.insert(PathBuf::new(), Item::read(root)?)?;
+		walk(root, Path::new(""), recursive, &mut |rel, item| items.insert(rel, item))?;
+		Ok(Self { root: root.to_owned(), recursive, items, arrived: HashMap::new() })
 	}
 
 	/// Events for `changes`: relative paths with their `FSEvents` flags, in
-	/// the order they were reported.
-	pub fn apply(&mut self, changes: &[(PathBuf, u32)]) -> Events {
+	/// the order they were reported. Fails once there is too much to record.
+	pub fn apply(&mut self, changes: &[(PathBuf, u32)]) -> io::Result<Events> {
 		let mut index = HashMap::new();
 		let mut merged: Vec<(&Path, u32)> = Vec::with_capacity(changes.len());
 		for (rel, flags) in changes {
@@ -186,7 +269,7 @@ impl Snapshot {
 		}
 		let had = merged
 			.iter()
-			.filter_map(|(rel, _)| self.items.get(*rel))
+			.filter_map(|(rel, _)| self.items.map.get(*rel))
 			.map(|item| item.id)
 			.collect();
 		let mut look = Look {
@@ -199,82 +282,83 @@ impl Snapshot {
 			vanished: HashMap::new(),
 		};
 		let mut out = Vec::new();
-		self.replaced_directories(&mut look, &mut out);
+		self.replaced_directories(&mut look, &mut out)?;
 		for at in 0..look.changes.len() {
 			let (rel, flags) = look.changes[at];
-			self.change(rel, flags, &mut look, &mut out);
+			self.change(rel, flags, &mut look, &mut out)?;
 		}
-		out
+		Ok(out)
 	}
 
 	/// Directories replaced under their names go first, outer before inner:
 	/// what was in one went with it, and what is below the name now is new.
-	fn replaced_directories(&mut self, look: &mut Look<'_>, out: &mut Events) {
+	fn replaced_directories(&mut self, look: &mut Look<'_>, out: &mut Events) -> io::Result<()> {
 		let mut replaced: Vec<(&Path, u32)> = look
 			.changes
 			.iter()
 			.copied()
-			.filter(|(rel, _)| {
-				!rel.as_os_str().is_empty()
-					&& self.items.get(*rel).is_some_and(|old| {
-						old.is_dir
-							&& Item::read(&self.root.join(rel))
-								.is_ok_and(|new| new.id != old.id || !new.is_dir)
-					})
-			})
+			.filter(|(rel, _)| self.is_replaced_directory(rel))
 			.collect();
 		replaced.sort_unstable_by_key(|&(rel, _)| rel);
 		for (dir, flags) in replaced {
-			// Gone before an outer one was replaced.
-			if !self.items.contains_key(dir) {
+			// Went with an outer one; what is recorded now came with the new one.
+			if !self.is_replaced_directory(dir) {
 				continue;
 			}
-			for &(rel, below) in &look.changes {
-				if below & ITEM_REMOVED != 0
-					&& rel != dir
+			for (rel, below) in &mut look.changes {
+				if *below & ITEM_REMOVED != 0
+					&& *rel != dir
 					&& rel.starts_with(dir)
-					&& self.items.contains_key(rel)
+					&& self.items.map.contains_key(*rel)
 				{
-					out.push((rel.to_owned(), gone(below)));
-					self.forget(rel);
+					out.push((rel.to_path_buf(), gone(*below)));
+					self.items.forget(rel);
+					// Reported here, so not a removal from the new directory.
+					*below &= !ITEM_REMOVED;
 				}
 			}
-			self.change(dir, flags, look, out);
+			self.change(dir, flags, look, out)?;
 		}
+		Ok(())
+	}
+
+	/// Whether something else is now where a directory was recorded.
+	fn is_replaced_directory(&self, rel: &Path) -> bool {
+		!rel.as_os_str().is_empty()
+			&& self.items.map.get(rel).is_some_and(|old| {
+				old.is_dir
+					&& Item::read(&self.root.join(rel)).is_ok_and(|new| new.id != old.id || !new.is_dir)
+			})
 	}
 
 	/// Compare everything, after notifications were lost.
-	pub fn rescan(&mut self) -> Events {
-		let mut current = BTreeMap::new();
+	pub fn rescan(&mut self) -> io::Result<Events> {
+		let mut changes = Vec::new();
+		// Both sides are in path order, so they are compared as they are read
+		// rather than from a second copy of the tree.
+		let mut recorded = self.items.map.iter().peekable();
+		let mut free = self.items.free.load(Ordering::Relaxed);
+		let mut compare = |rel: PathBuf, now: Item| {
+			while let Some((gone, _)) = recorded.next_if(|(known, _)| **known < rel) {
+				changes.push((gone.clone(), ITEM_REMOVED));
+				free += 1;
+			}
+			if let Some((_, old)) = recorded.next_if(|(known, _)| **known == rel) {
+				if now == (Item { unseen: false, ..*old }) {
+					return Ok(());
+				}
+			} else {
+				// `apply` would fail; do not gather more than it can record.
+				free = free.checked_sub(1).ok_or_else(too_many_entries)?;
+			}
+			changes.push((rel, ITEM_MODIFIED));
+			Ok(())
+		};
 		if let Ok(root) = Item::read(&self.root) {
-			current.insert(PathBuf::new(), root);
-			scan(&self.root, Path::new(""), self.recursive, &mut current);
+			compare(PathBuf::new(), root)?;
+			walk(&self.root, Path::new(""), self.recursive, &mut compare)?;
 		}
-		let mut differing: Vec<PathBuf> = self
-			.items
-			.iter()
-			.filter(|(rel, item)| current.get(*rel) != Some(item))
-			.map(|(rel, _)| rel.clone())
-			.chain(
-				current
-					.keys()
-					.filter(|rel| !self.items.contains_key(*rel))
-					.cloned(),
-			)
-			.collect();
-		differing.sort();
-		let changes: Vec<_> = differing
-			.into_iter()
-			.map(|rel| {
-				// What the scan did not list may still answer to another spelling.
-				let flags = if current.contains_key(&rel) {
-					ITEM_MODIFIED
-				} else {
-					ITEM_REMOVED
-				};
-				(rel, flags)
-			})
-			.collect();
+		changes.extend(recorded.map(|(gone, _)| (gone.clone(), ITEM_REMOVED)));
 		self.apply(&changes)
 	}
 
@@ -283,10 +367,14 @@ impl Snapshot {
 	/// tree too large to look through reports them at the close alone.
 	pub fn written(&mut self) -> Events {
 		let mut out = Vec::new();
-		if self.items.len() > POLLED_PATHS {
+		// A full interval on, their notifications have come.
+		self
+			.arrived
+			.retain(|_, waited| !std::mem::replace(waited, true));
+		if self.items.map.len() > POLLED_PATHS {
 			return out;
 		}
-		for (rel, item) in &mut self.items {
+		for (rel, item) in &mut self.items.map {
 			if !item.is_file {
 				continue;
 			}
@@ -295,19 +383,26 @@ impl Snapshot {
 			};
 			if now.id == item.id && (now.size != item.size || now.mtime != item.mtime) {
 				(item.size, item.mtime, item.ctime) = (now.size, now.mtime, now.ctime);
+				item.unseen = false;
 				out.push((rel.clone(), EventType::Write));
 			}
 		}
 		out
 	}
 
-	fn change(&mut self, rel: &Path, flags: u32, look: &mut Look<'_>, out: &mut Events) {
+	fn change(
+		&mut self,
+		rel: &Path,
+		flags: u32,
+		look: &mut Look<'_>,
+		out: &mut Events,
+	) -> io::Result<()> {
 		// Once the watched directory is gone, so is the watch.
-		if !self.items.contains_key(Path::new("")) {
-			return;
+		if !self.items.map.contains_key(Path::new("")) {
+			return Ok(());
 		}
 		if !self.recursive && rel.components().nth(1).is_some() {
-			return;
+			return Ok(());
 		}
 		let is_root = rel.as_os_str().is_empty();
 		let name = if is_root { Path::new(".") } else { rel };
@@ -317,7 +412,7 @@ impl Snapshot {
 			Item::read(&self.root.join(rel))
 		}
 		.ok();
-		let recorded = self.items.get(rel).copied();
+		let recorded = self.items.map.get(rel).copied();
 		let moved = flags & (ITEM_REMOVED | ITEM_RENAMED) != 0;
 		// A recorded name is spelled right unless something may have renamed it.
 		let now = found
@@ -325,32 +420,38 @@ impl Snapshot {
 		// Perhaps another spelling of a recorded name that is gone.
 		if recorded.is_none() && now.is_none() && moved && self.gone_as_spelled(rel, flags, look, out)
 		{
-			return;
+			return Ok(());
 		}
+		// Made in or moved into a directory after that arrived.
+		let is_new = |old: Item| old.unseen && flags & (ITEM_CREATED | ITEM_RENAMED) != 0;
 		let mut emit = |ty| out.push((name.to_owned(), ty));
 		match (recorded, now) {
-			(Some(old), Some(new)) if old.id == new.id && old.is_dir == new.is_dir => {
+			(Some(old), Some(new)) if old.id == new.id && old.is_dir == new.is_dir && !is_new(old) => {
 				let content = new.is_file
-					&& (new.size != old.size || (new.mtime != old.mtime && flags & ITEM_MODIFIED != 0));
+					&& (new.size != old.size
+						|| (flags & ITEM_MODIFIED != 0 && (old.unseen || new.mtime != old.mtime)));
 				// A directory's times also move when its entries change.
 				let attributes = new.perms != old.perms
-					|| (!content && new.ctime != old.ctime && (!new.is_dir || new.mtime == old.mtime));
+					|| (!content
+						&& ((old.unseen && flags & ITEM_ATTRIBUTES != 0)
+							|| (new.ctime != old.ctime && (!new.is_dir || new.mtime == old.mtime))));
 				if attributes {
 					emit(EventType::Chmod);
 				}
 				if content {
 					emit(EventType::Write);
 				}
-				self.items.insert(rel.to_owned(), new);
+				let unseen = old.unseen && !content;
+				self.items.insert(rel.to_owned(), Item { unseen, ..new })?;
 			},
 			(old, Some(new)) => {
 				let renamed = flags & ITEM_RENAMED != 0;
 				if let Some(old) = old {
 					// Replaced under the same name.
 					if old.is_dir {
-						self.forget(rel);
+						self.items.forget(rel);
 					}
-					if renamed && look.is_reported_at(&self.root, old.id) {
+					if renamed && old.id != new.id && look.is_reported_at(&self.root, old.id) {
 						emit(EventType::Rename);
 					} else if !renamed && flags & ITEM_REMOVED != 0 {
 						emit(EventType::Remove);
@@ -363,23 +464,35 @@ impl Snapshot {
 				if new.is_file && new.size > 0 && !moved_in {
 					emit(EventType::Write);
 				}
-				self.items.insert(rel.to_owned(), new);
+				self.items.insert(rel.to_owned(), new)?;
 				// A directory moved or cloned in brings contents that nothing else
 				// reports; entries of a new one are reported one by one.
 				if new.is_dir && self.recursive && flags & (ITEM_RENAMED | ITEM_CLONED) != 0 {
-					scan(&self.root, rel, true, &mut self.items);
+					let items = &mut self.items;
+					walk(&self.root, rel, true, &mut |path, item| {
+						// Entries already looked at keep what was reported of them.
+						if items.map.contains_key(&path) {
+							return Ok(());
+						}
+						items.insert(path, Item { unseen: true, ..item })
+					})?;
+					self.arrived.insert(rel.to_owned(), false);
 				}
 			},
 			(Some(_), None) => {
 				emit(gone(flags));
-				self.forget(rel);
+				self.items.forget(rel);
 			},
-			// Came and went between two looks. A name found under another spelling,
-			// or one the look also reports in another, is not a file of its own.
+			// Came and went between two looks, or arrived with its directory and
+			// went. A name found under another spelling, or one the look also
+			// reports in another, is not a file of its own.
 			(None, None) => {
-				if found.is_none() && flags & ITEM_CREATED != 0 && moved && !look.is_reported_twice(rel)
-				{
-					emit(EventType::Create);
+				let created = flags & ITEM_CREATED != 0;
+				let arrived = || rel.ancestors().any(|dir| self.arrived.contains_key(dir));
+				if found.is_none() && moved && (created || arrived()) && !look.is_reported_twice(rel) {
+					if created {
+						emit(EventType::Create);
+					}
 					if flags & ITEM_MODIFIED != 0 {
 						emit(EventType::Write);
 					}
@@ -387,6 +500,7 @@ impl Snapshot {
 				}
 			},
 		}
+		Ok(())
 	}
 
 	/// Report under its recorded name each entry that `rel` may be a spelling
@@ -404,6 +518,7 @@ impl Snapshot {
 		if !look.vanished.contains_key(parent) {
 			let vanished = self
 				.items
+				.map
 				.range(parent.to_owned()..)
 				.map(|(path, _)| path)
 				.take_while(|path| path.starts_with(parent))
@@ -419,48 +534,45 @@ impl Snapshot {
 		let wanted = spelling(rel);
 		let mut reported = false;
 		for known in &look.vanished[parent] {
-			if spelling(known) == wanted && self.items.contains_key(known) {
+			if self.items.map.contains_key(known) && spelling(known) == wanted {
 				out.push((known.clone(), gone(flags)));
-				self.forget(known);
+				self.items.forget(known);
 				reported = true;
 			}
 		}
 		reported
 	}
-
-	/// Drop `rel` and everything below it.
-	fn forget(&mut self, rel: &Path) {
-		if rel.as_os_str().is_empty() {
-			self.items.clear();
-			return;
-		}
-		let below: Vec<PathBuf> = self
-			.items
-			.range(rel.to_owned()..)
-			.take_while(|(path, _)| path.starts_with(rel))
-			.map(|(path, _)| path.clone())
-			.collect();
-		for path in below {
-			self.items.remove(&path);
-		}
-	}
 }
 
-/// Record the entries of `root/rel`, skipping what vanishes or is unreadable.
-fn scan(root: &Path, rel: &Path, recursive: bool, items: &mut BTreeMap<PathBuf, Item>) {
+/// Visit the entries of `root/rel` in path order until `visit` fails, skipping
+/// what vanishes or is unreadable.
+fn walk(
+	root: &Path,
+	rel: &Path,
+	recursive: bool,
+	visit: &mut impl FnMut(PathBuf, Item) -> io::Result<()>,
+) -> io::Result<()> {
 	let Ok(entries) = std::fs::read_dir(root.join(rel)) else {
-		return;
+		return Ok(());
 	};
-	for entry in entries.filter_map(Result::ok) {
-		let child = rel.join(entry.file_name());
+	let mut names: Vec<OsString> = entries
+		.filter_map(Result::ok)
+		.map(|entry| entry.file_name())
+		.collect();
+	names.sort_unstable();
+	for name in names {
+		let child = rel.join(name);
 		let Ok(item) = Item::read(&root.join(&child)) else {
 			continue;
 		};
 		if item.is_dir && recursive {
-			scan(root, &child, true, items);
+			visit(child.clone(), item)?;
+			walk(root, &child, true, visit)?;
+		} else {
+			visit(child, item)?;
 		}
-		items.insert(child, item);
 	}
+	Ok(())
 }
 
 #[cfg(test)]
@@ -496,7 +608,7 @@ mod tests {
 			.iter()
 			.map(|(rel, flags)| (PathBuf::from(rel), *flags))
 			.collect();
-		named(snapshot.apply(&changes))
+		named(snapshot.apply(&changes).unwrap())
 	}
 
 	fn named(events: Events) -> Vec<(String, EventType)> {
@@ -582,6 +694,90 @@ mod tests {
 	}
 
 	#[test]
+	fn changes_in_a_directory_that_just_arrived_are_reported() {
+		let tree = Tree::new("arrived");
+		let outside = Tree::new("arrived-outside");
+		fs::create_dir(outside.path("in")).unwrap();
+		for name in ["chmod", "gone", "late", "left", "still", "written"] {
+			fs::write(outside.path("in").join(name), "1").unwrap();
+		}
+		let mut snapshot = Snapshot::take(&tree.0, true).unwrap();
+
+		fs::rename(outside.path("in"), tree.path("in")).unwrap();
+		fs::write(tree.path("in/written"), "2").unwrap();
+		fs::set_permissions(tree.path("in/chmod"), fs::Permissions::from_mode(0o700)).unwrap();
+		fs::remove_file(tree.path("in/gone")).unwrap();
+		fs::remove_file(tree.path("in/late")).unwrap();
+		fs::rename(tree.path("in/left"), tree.path("in/right")).unwrap();
+		fs::create_dir(tree.path("in/new")).unwrap();
+		fs::write(tree.path("in/new/file"), "1").unwrap();
+		assert_eq!(
+			apply(&mut snapshot, &[
+				("in", ITEM_RENAMED),
+				("in/written", ITEM_MODIFIED),
+				("in/chmod", 0x4000),
+				("in/gone", ITEM_REMOVED),
+				("in/left", ITEM_RENAMED),
+				("in/right", ITEM_RENAMED),
+			]),
+			expect(&[
+				("in", Create),
+				("in/written", Write),
+				("in/chmod", Chmod),
+				("in/gone", Remove),
+				("in/left", Rename),
+				("in/right", Create),
+			])
+		);
+		// The look at the directory was ahead of these notifications.
+		let late = [("in/new", ITEM_CREATED), ("in/new/file", ITEM_CREATED | ITEM_MODIFIED)];
+		assert_eq!(
+			apply(&mut snapshot, &late),
+			expect(&[("in/new", Create), ("in/new/file", Create), ("in/new/file", Write)])
+		);
+		assert_eq!(apply(&mut snapshot, &late), expect(&[]));
+		assert_eq!(
+			apply(&mut snapshot, &[("in/late", ITEM_REMOVED)]),
+			expect(&[("in/late", Remove)])
+		);
+	}
+
+	#[test]
+	fn removals_from_a_replaced_directory_do_not_touch_the_one_moved_in() {
+		let tree = Tree::new("swapped");
+		let aside = Tree::new("swapped-aside");
+		for dir in [tree.path("in"), aside.path("in")] {
+			fs::create_dir_all(dir.join("sub")).unwrap();
+			fs::write(dir.join("sub/both"), "1").unwrap();
+		}
+		fs::write(tree.path("in/only"), "1").unwrap();
+		let mut snapshot = Snapshot::take(&tree.0, true).unwrap();
+		// Moved rather than removed, so no file system reuses its inodes.
+		fs::rename(tree.path("in"), aside.path("old")).unwrap();
+		fs::rename(aside.path("in"), tree.path("in")).unwrap();
+		assert_eq!(
+			apply(&mut snapshot, &[
+				("in/sub/both", ITEM_REMOVED),
+				("in/sub", ITEM_REMOVED),
+				("in/only", ITEM_REMOVED),
+				("in", ITEM_REMOVED),
+				("in", ITEM_RENAMED),
+			]),
+			expect(&[
+				("in/sub/both", Remove),
+				("in/sub", Remove),
+				("in/only", Remove),
+				("in", Create),
+			])
+		);
+		fs::write(tree.path("in/sub/both"), "22").unwrap();
+		assert_eq!(
+			apply(&mut snapshot, &[("in/sub/both", ITEM_MODIFIED)]),
+			expect(&[("in/sub/both", Write)])
+		);
+	}
+
+	#[test]
 	fn a_replaced_directory_goes_before_what_is_in_it() {
 		let tree = Tree::new("replaced");
 		let aside = Tree::new("replaced-aside");
@@ -636,6 +832,42 @@ mod tests {
 	}
 
 	#[test]
+	fn unrelated_unicode_names_are_not_spellings_of_one_another() {
+		let tree = Tree::new("unicode");
+		fs::write(tree.path("月"), "1").unwrap();
+		let mut snapshot = Snapshot::take(&tree.0, false).unwrap();
+		fs::remove_file(tree.path("月")).unwrap();
+		let brief = ITEM_CREATED | ITEM_REMOVED;
+		assert_eq!(
+			apply(&mut snapshot, &[("日", brief), ("本", brief)]),
+			expect(&[("日", Create), ("日", Remove), ("本", Create), ("本", Remove)])
+		);
+		assert_eq!(apply(&mut snapshot, &[("月", ITEM_REMOVED)]), expect(&[("月", Remove)]));
+	}
+
+	#[test]
+	fn a_snapshot_fails_past_the_limit_and_returns_its_entries() {
+		static FREE: AtomicUsize = AtomicUsize::new(4);
+
+		let tree = Tree::new("limit");
+		fs::create_dir(tree.path("d")).unwrap();
+		fs::write(tree.path("d/a"), "").unwrap();
+		let mut first = Snapshot::take_within(&FREE, &tree.0, true).unwrap();
+		assert!(Snapshot::take_within(&FREE, &tree.0, true).is_err());
+		// The failed one holds nothing: there is room for one more entry.
+		fs::write(tree.path("d/b"), "").unwrap();
+		assert_eq!(apply(&mut first, &[("d/b", ITEM_CREATED)]), expect(&[("d/b", Create)]));
+		fs::write(tree.path("d/c"), "").unwrap();
+		assert!(first.apply(&[("d/c".into(), ITEM_CREATED)]).is_err());
+		assert!(first.rescan().is_err());
+		// Removed entries make room.
+		fs::remove_file(tree.path("d/a")).unwrap();
+		assert_eq!(named(first.rescan().unwrap()), expect(&[("d/a", Remove), ("d/c", Create)]));
+		drop(first);
+		assert_eq!(FREE.load(Ordering::Relaxed), 4);
+	}
+
+	#[test]
 	fn a_cloned_directory_is_known_with_its_contents() {
 		let tree = Tree::new("cloned");
 		let mut snapshot = Snapshot::take(&tree.0, true).unwrap();
@@ -676,7 +908,7 @@ mod tests {
 		let mut snapshot = Snapshot::take(&tree.path("w"), true).unwrap();
 		fs::remove_file(tree.path("w/goes")).unwrap();
 		fs::write(tree.path("w/new"), "").unwrap();
-		assert_eq!(named(snapshot.rescan()), expect(&[("goes", Remove), ("new", Create)]));
+		assert_eq!(named(snapshot.rescan().unwrap()), expect(&[("goes", Remove), ("new", Create)]));
 
 		fs::remove_dir_all(tree.path("w")).unwrap();
 		assert_eq!(apply(&mut snapshot, &[("", ITEM_REMOVED)]), expect(&[(".", Remove)]));
