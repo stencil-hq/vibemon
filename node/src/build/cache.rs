@@ -609,6 +609,12 @@ mod tests {
 		restoring.restore(&out).unwrap();
 		assert_eq!(std::fs::read(&out).unwrap(), layer(1));
 		drop(restoring);
+		// Clearly older than the next one: Linux stamps new files with a clock
+		// that lags the one uses are recorded with by some milliseconds.
+		std::fs::File::open(cache.inner.dir.join("a").join(LAYER))
+			.unwrap()
+			.set_modified(SystemTime::UNIX_EPOCH)
+			.unwrap();
 		store_bytes(&cache, dir.path(), "c", &layer(4)).await;
 		assert!(!cache.contains("a") && cache.contains("c"), "unpinned, it is evicted again");
 	}

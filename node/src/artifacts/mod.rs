@@ -1206,7 +1206,8 @@ mod tests {
 			ArtifactStore::new(data.path(), host(), "s".into(), reqwest::Client::new()).unwrap();
 		let dir = store.build_dir("b1").unwrap();
 		std::fs::create_dir_all(dir.join(SNAPSHOT)).unwrap();
-		std::fs::write(dir.join(ROOTFS), b"rootfs").unwrap();
+		// Enough that hashing it outlasts the one poll below.
+		std::fs::write(dir.join(ROOTFS), vec![1u8; 32 << 20]).unwrap();
 		std::fs::write(dir.join(SNAPSHOT).join("current-generation"), b"1").unwrap();
 		store.commit("b1", meta("b1")).await.unwrap();
 		store.manifest("b1").await.unwrap().unwrap();
