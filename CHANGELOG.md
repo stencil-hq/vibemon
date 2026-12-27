@@ -62,6 +62,7 @@ All notable changes to this project are recorded here.
 - GPUs of VMs that a node restart cut off while they booted are quarantined, like those of other unclean exits
 - Linux sandboxes on a Mac get the network rules of an upgraded node when it adopts them, not only after their next resume
 - Creates and resumes may take 8 minutes instead of 5
+- Dependencies: upgraded `serde_json` to 1.0.157, `url` to 2.5.9, `quinn-udp` to 0.5.16, and `rustix` to 1.1.7 past new RustSec advisories (RUSTSEC-2026-0486, -0538, -0592, -0649, -0650, -0659), and replaced the yanked `pin-project-lite` 0.2.17
 - Peers can fetch a large build whose artifact manifest the holder has not hashed yet: hashing keeps going when the requesting peer gives up after 30 s, instead of starting over with every request and never finishing
 - Regenerating a template snapshot on a node of another CPU type no longer rewrites the template's raw disk image in place, which broke sandboxes and paused sandboxes whose disks sit on that image; the regenerated boot writes to an overlay over it
 - Placement spreads sandboxes over the cluster by each node's advertised `--max-vcpus` and `--max-memory-mb` instead of its overcommitted ceilings, and a node holding the template stops winning once it has handed out its cores or memory: before, every CI job of a release landed on the largest node, overloading it while the others sat idle. A burst of creates also counts the sandboxes the driver just placed, which the nodes' gossiped usage shows only seconds later
